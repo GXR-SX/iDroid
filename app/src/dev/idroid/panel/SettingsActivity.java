@@ -196,6 +196,8 @@ public final class SettingsActivity extends Activity {
                     v -> InstallActivity.pick(this));
             row(g, getString(R.string.ipa_history), getString(R.string.ipa_history_detail),
                     v -> { Installer.recover(this); InstallHistory.show(this); });
+            row(g, getString(R.string.net_check), getString(R.string.net_check_detail),
+                    v -> NetworkCheck.show(this, current));
         }
         if (current == Device.PHONE && MainActivity.hasPip(this)) {
             android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
@@ -205,6 +207,16 @@ public final class SettingsActivity extends Activity {
                     (button, checked) -> {
                         prefs.edit().putBoolean(MainActivity.PIP, checked).apply();
                         button.post(this::render);  // (not inside the switch's own callback)
+                    });
+        }
+        if (current == Device.PHONE && android.os.Build.VERSION.SDK_INT >= 30) {
+            android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
+            boolean on = prefs.getBoolean(MainActivity.NAV_BAR, false);
+            ui.switchRow(g, getString(R.string.settings_nav_bar),
+                    getString(on ? R.string.settings_nav_bar_on : R.string.settings_nav_bar_off), on,
+                    (button, checked) -> {
+                        prefs.edit().putBoolean(MainActivity.NAV_BAR, checked).apply();
+                        button.post(this::render);
                     });
         }
         if (current == Device.WATCH) {
@@ -224,7 +236,7 @@ public final class SettingsActivity extends Activity {
             LinearLayout screen = group(getString(R.string.phone_display));
             row(screen, getString(R.string.phone_zoom), getString(R.string.phone_points, display.points),
                     v -> chooseDisplay(prefs, display, true));
-            row(screen, getString(R.string.phone_quality), display.scale + "× · " + display.mode(),
+            row(screen, getString(R.string.phone_quality), qualityLabel(display),
                     v -> chooseDisplay(prefs, display, false));
             // The default is worth knowing only while these still are; a choice just made says what it takes.
             ui.footer(screen, hint != null ? hint : getString(R.string.display_next_boot));
@@ -239,6 +251,10 @@ public final class SettingsActivity extends Activity {
         bar.leftMargin = bar.rightMargin = dp(16);
         bar.bottomMargin = dp(12);
         g.addView(brightness, bar);
+        Gpu.RefreshMode refresh = Gpu.RefreshMode.current(this);
+        LinearLayout rate = group(null);
+        row(rate, getString(R.string.settings_refresh), getString(refresh.detail), v -> chooseRefreshMode(refresh));
+        ui.footer(rate, Device.current(this).words(getString(R.string.display_next_boot)));
         if (Gpu.carriesTurnip(this)) {
             Gpu.TurnipMode mode = Gpu.TurnipMode.current(this);
             LinearLayout gpu = group(null);
@@ -256,6 +272,10 @@ public final class SettingsActivity extends Activity {
                                 | android.content.Intent.FLAG_ACTIVITY_CLEAR_TOP
                                 | android.content.Intent.FLAG_ACTIVITY_SINGLE_TOP));
             });
+            android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
+            ui.switchRow(guest, getString(R.string.nav_button), getString(R.string.nav_button_detail),
+                    prefs.getBoolean(QuickButton.ENABLED, false),
+                    (button, checked) -> prefs.edit().putBoolean(QuickButton.ENABLED, checked).apply());
             row(guest, getString(R.string.clip_title), getString(R.string.clip_detail), v -> GuestClipboard.menu(this));
         }
         if (current.ios()) {
@@ -449,6 +469,15 @@ public final class SettingsActivity extends Activity {
         }
     }
 
+    private void chooseRefreshMode(Gpu.RefreshMode current) {
+        Gpu.RefreshMode[] modes = Gpu.RefreshMode.values();
+        String[] labels = new String[modes.length];
+        for (int i = 0; i < modes.length; i++) labels[i] = getString(modes[i].label);
+        ui.choose(getString(R.string.settings_refresh), labels, current.ordinal(), which -> {
+            modes[which].save(this);
+            render();
+        });
+    }
     private void chooseTurnipMode(Gpu.TurnipMode current) {
         Gpu.TurnipMode[] modes = Gpu.TurnipMode.values();
         String[] labels = new String[modes.length];
@@ -488,15 +517,20 @@ public final class SettingsActivity extends Activity {
                 .show();
     }
 
+    private String qualityLabel(PhoneDisplay mode) {
+        return mode.quality == PhoneDisplay.AUTO ? getString(R.string.phone_quality_auto)
+                : mode.scale + "× · " + mode.mode();
+    }
+
     private void chooseDisplay(android.content.SharedPreferences prefs, PhoneDisplay current, boolean zoom) {
-        int[] choices = zoom ? PhoneDisplay.WIDTHS : new int[]{2, 3};
+        int[] choices = zoom ? PhoneDisplay.WIDTHS : new int[]{2, 3, PhoneDisplay.AUTO};
         String[] labels = new String[choices.length];
         int checked = 0;
         for (int i = 0; i < choices.length; i++) {
             int n = choices[i];
-            if (n == (zoom ? current.points : current.scale)) checked = i;
-            PhoneDisplay mode = zoom ? new PhoneDisplay(n, current.scale) : new PhoneDisplay(current.points, n);
-            labels[i] = zoom ? getString(R.string.phone_points, n) : n + "× · " + mode.mode();
+            if (n == (zoom ? current.points : current.quality)) checked = i;
+            labels[i] = zoom ? getString(R.string.phone_points, n)
+                    : qualityLabel(new PhoneDisplay(current.points, n));
         }
         ui.choose(getString(zoom ? R.string.phone_zoom : R.string.phone_quality), labels, checked, which -> {
             prefs.edit().putInt(zoom ? PhoneDisplay.WIDTH : PhoneDisplay.SCALE, choices[which]).apply();

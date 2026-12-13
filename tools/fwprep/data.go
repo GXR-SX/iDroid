@@ -15,34 +15,15 @@ import (
 	"github.com/blacktop/go-plist"
 )
 
-// prepareData makes what the restore process makes on a device and the firmware image does
-// not carry, in the Data volume (/private/var) of root and beside it. It may run again on
-// a root that has booted (scripts/prepare-data.sh runs it before every boot from a
-// computer): what the system has made since is kept, except where it says otherwise.
-// lockscreen leaves the phone's lock screen as the firmware has it.
-func prepareData(root, ikernel string, lockscreen bool) error {
+// ensureStorePaths creates the directories and default config files needed by
+// Apple ID / iCloud / App Store / APNs daemons if absent, leaving any existing
+// credentials or user-modified configs untouched.
+func ensureStorePaths(root string) error {
 	v := filepath.Join(root, "private/var")
-	// The xART gigalocker SEP makes at restore, named after the platform UUID (gethostuuid).
-	if err := os.MkdirAll(filepath.Join(root, "private/xarts"), 0o755); err != nil {
-		return err
-	}
-	if err := touch(filepath.Join(root, "private/xarts/6B0E3C9A-1D27-4F2A-9C11-D27A00000001.gl")); err != nil {
-		return err
-	}
-	for _, d := range []string{"tmp", "vm", "boot", "containers/Shared/SystemGroup", "containers/Data/System",
-		"containers/Bundle/Application", "mobile/Library/Preferences", "mobile/Library/Caches",
-		"mobile/Library/ApplePushService", "mobile/Media",
-		"root/Library/Preferences", "root/Library/Caches", "db/timezone", "run/lockdown", "logs/CrashReporter",
-		"installd/Library/Caches", "keybags", "hakios_sapd/adi", "hakios/fairplay"} {
+	for _, d := range []string{"hakios_sapd/adi", "hakios/fairplay", "mobile/Library/ApplePushService"} {
 		if err := os.MkdirAll(filepath.Join(v, d), 0o755); err != nil {
 			return err
 		}
-	}
-	if err := os.Chmod(filepath.Join(v, "tmp"), 0o777|os.ModeSticky); err != nil {
-		return err
-	}
-	if err := os.Chmod(filepath.Join(v, "keybags"), 0o700); err != nil {
-		return err
 	}
 	for _, d := range []string{"hakios_sapd", "hakios_sapd/adi", "hakios",
 		"mobile", "mobile/Library", "mobile/Library/ApplePushService"} {
@@ -53,16 +34,6 @@ func prepareData(root, ikernel string, lockscreen bool) error {
 	if err := os.Chmod(filepath.Join(v, "hakios/fairplay"), 0o700); err != nil {
 		return err
 	}
-	localtime := filepath.Join(v, "db/timezone/localtime")
-	os.Remove(localtime)
-	if err := os.Symlink("/usr/share/zoneinfo/UTC", localtime); err != nil {
-		return err
-	}
-
-	if err := makeDisk(root, ikernel); err != nil {
-		return err
-	}
-
 	// Default Anisette server and CDP guard configuration for iCloud/App Store daemons;
 	// keep any user-modified values on re-run.
 	for _, cfg := range []struct {
@@ -80,6 +51,49 @@ func prepareData(root, ikernel string, lockscreen bool) error {
 		} else if err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+// prepareData makes what the restore process makes on a device and the firmware image does
+// not carry, in the Data volume (/private/var) of root and beside it. It may run again on
+// a root that has booted (scripts/prepare-data.sh runs it before every boot from a
+// computer): what the system has made since is kept, except where it says otherwise.
+// lockscreen leaves the phone's lock screen as the firmware has it.
+func prepareData(root, ikernel string, lockscreen bool) error {
+	v := filepath.Join(root, "private/var")
+	// The xART gigalocker SEP makes at restore, named after the platform UUID (gethostuuid).
+	if err := os.MkdirAll(filepath.Join(root, "private/xarts"), 0o755); err != nil {
+		return err
+	}
+	if err := touch(filepath.Join(root, "private/xarts/6B0E3C9A-1D27-4F2A-9C11-D27A00000001.gl")); err != nil {
+		return err
+	}
+	for _, d := range []string{"tmp", "vm", "boot", "containers/Shared/SystemGroup", "containers/Data/System",
+		"containers/Bundle/Application", "mobile/Library/Preferences", "mobile/Library/Caches",
+		"mobile/Media", "root/Library/Preferences", "root/Library/Caches", "db/timezone",
+		"run/lockdown", "logs/CrashReporter", "installd/Library/Caches", "keybags"} {
+		if err := os.MkdirAll(filepath.Join(v, d), 0o755); err != nil {
+			return err
+		}
+	}
+	if err := os.Chmod(filepath.Join(v, "tmp"), 0o777|os.ModeSticky); err != nil {
+		return err
+	}
+	if err := os.Chmod(filepath.Join(v, "keybags"), 0o700); err != nil {
+		return err
+	}
+	if err := ensureStorePaths(root); err != nil {
+		return err
+	}
+	localtime := filepath.Join(v, "db/timezone/localtime")
+	os.Remove(localtime)
+	if err := os.Symlink("/usr/share/zoneinfo/UTC", localtime); err != nil {
+		return err
+	}
+
+	if err := makeDisk(root, ikernel); err != nil {
+		return err
 	}
 
 	// The persona manifest restore leaves for usermanagerd: version 1, no users yet (it

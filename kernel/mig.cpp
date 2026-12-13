@@ -4,21 +4,27 @@
 
 #include <cstdio>
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <sys/sysinfo.h>
 #include <sys/uio.h>
 #include <unistd.h>
+#include <time.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstring>
 #include <vector>
 
+#include "identity.h"
 #include "log.h"
+#include "maps_reader.h"
 #include "vm.h"
 #include "threads.h"
 #include "ipc.h"
 #include "proc.h"
 #include "memobj.h"
 #include "iokit.h"
+#include "isa_compat.h"
 #include "signals.h"
 #include "trap.h"
 #include "gen/mig_names.inc"
@@ -168,10 +174,80 @@ class Reply {
 };
 
 int ncpu() { return static_cast<int>(sysconf(_SC_NPROCESSORS_CONF)); }
+
+// mach/processor_info.h and mach/machine.h: four cumulative natural_t
+// counters per processor, in user, system, idle, nice order.
+void processor_load(uint32_t* ticks, int count) {
+  if (FILE* stat = fopen("/proc/stat", "re")) {
+    char line[512];
+    while (fgets(line, sizeof line, stat)) {
+      int cpu;
+      unsigned long long user, nice, system, idle, wait, irq, soft;
+      if (sscanf(line, "cpu%d %llu %llu %llu %llu %llu %llu %llu", &cpu, &user, &nice,
+                 &system, &idle, &wait, &irq, &soft) != 8 || cpu < 0 || cpu >= count) continue;
+      auto* row = ticks + cpu * 4;
+      row[0] = user;
+      row[1] = system + irq + soft;
+      row[2] = idle + wait;
+      row[3] = nice;
+    }
+    fclose(stat);
+    return;
+  }
+  // Android apps often cannot read /proc/stat. cpuidle exposes aggregate
+  // idle residency in microseconds, but cannot split busy time by privilege.
+  timespec ts{};
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  uint64_t elapsed = ts.tv_sec * 1000000ull + ts.tv_nsec / 1000;
+  for (int cpu = 0; cpu < count; ++cpu) {
+    uint64_t idle = 0;
+    int state = 0;
+    for (;; ++state) {
+      char path[128];
+      snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpuidle/state%d/time", cpu, state);
+      FILE* f = fopen(path, "re");
+      if (!f) break;
+      unsigned long long us;
+      int got = fscanf(f, "%llu", &us);
+      fclose(f);
+      if (got != 1) break;
+      idle += us;
+    }
+    if (state && idle <= elapsed) {
+      ticks[cpu * 4] = (elapsed - idle) / 10000;
+      ticks[cpu * 4 + 2] = idle / 10000;
+    }
+  }
+}
 uint64_t memsize() {
   struct sysinfo si;
   sysinfo(&si);
   return static_cast<uint64_t>(si.totalram) * si.mem_unit;
+}
+
+// HOST_VM_INFO64 reports counts in guest pages (16 KiB), even on 4 KiB hosts.
+uint32_t vm_stats(int32_t* out, uint32_t cap) {
+  uint32_t v[40] = {};
+  FILE* f = fopen("/proc/meminfo", "re");
+  if (f) {
+    char line[128], key[32];
+    unsigned long long kb = 0;
+    while (fgets(line, sizeof line, f)) {
+      if (sscanf(line, "%31s %llu", key, &kb) != 2) continue;
+      uint32_t pages = static_cast<uint32_t>(kb / 16);
+      if (!strcmp(key, "MemFree:")) v[0] = pages;
+      else if (!strcmp(key, "Active:")) v[1] = pages;
+      else if (!strcmp(key, "Inactive:")) v[2] = pages;
+      else if (!strcmp(key, "Unevictable:") || !strcmp(key, "SUnreclaim:") ||
+               !strcmp(key, "KernelStack:") || !strcmp(key, "PageTables:")) v[3] += pages;
+      else if (!strcmp(key, "Active(file):") || !strcmp(key, "Inactive(file):")) v[34] += pages;
+      else if (!strcmp(key, "Active(anon):") || !strcmp(key, "Inactive(anon):")) v[35] += pages;
+    }
+    fclose(f);
+  }
+  uint32_t n = cap < 40 ? cap : 40;
+  memcpy(out, v, n * 4);
+  return n;
 }
 
 // host_info / host_statistics flavors, as integer_t arrays.
@@ -220,16 +296,20 @@ uint32_t task_info(int task, int32_t flavor, int32_t* out, uint32_t cap) {
   memset(out, 0, cap * 4);
   switch (flavor) {
     case 15: {  // TASK_AUDIT_TOKEN: auid euid egid ruid rgid pid asid pidversion
+      if (cap < 8) return 0;
       int32_t pid = ipc::pid_of_task(task);
       proc::Cred cr{};
       if (pid < 0 || !proc::cred_of_pid(pid, &cr)) return 0;
-      int32_t v[8] = {-1, static_cast<int32_t>(cr.euid), static_cast<int32_t>(cr.egid), static_cast<int32_t>(cr.ruid),
-                      static_cast<int32_t>(cr.rgid), pid, proc::asid_of_pid(pid), 1};
+      int32_t asid = proc::asid_of_pid(pid);
+      int32_t v[8] = {trap::audit_auid_of(asid), static_cast<int32_t>(cr.euid), static_cast<int32_t>(cr.egid),
+                      static_cast<int32_t>(cr.ruid), static_cast<int32_t>(cr.rgid), pid, asid, 1};
       memcpy(out, v, 32);
       return 8;
     }
     case 17:  // TASK_DYLD_INFO: all_image_info_addr, size, format (none registered)
       return cap < 5 ? cap : 5;
+    case 25:  // TASK_WAIT_STATE_INFO (osfmk/mach/task_info.h: 2 u64 + 4 u32 = 8 words)
+      return cap < 8 ? 0 : 8;
     case 20: {  // MACH_TASK_BASIC_INFO
       uint64_t v[5] = {memsize(), 64ull << 20, 64ull << 20, 0, 0};
       memcpy(out, v, 40);
@@ -278,13 +358,104 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
                uint32_t* out_size, uint64_t* reply_notifier) {
   Reply r(rq, out, cap);
   uint32_t& n = *out_size;
+  auto resolve_task = [&]() -> int {
+    if (kind == Kobj::kTask) return static_cast<int>(rq.kobj_data);
+    if (kind == Kobj::kTaskInfo) {
+      int32_t want_pid = static_cast<int32_t>(rq.kobj_data >> 32);
+      int want_task = static_cast<int>(static_cast<uint32_t>(rq.kobj_data));
+      return (want_pid > 0 && proc::task_of_pid(want_pid) == want_task &&
+              ipc::pid_of_task(want_task) == want_pid)
+                 ? want_task
+                 : -1;
+    }
+    return -1;
+  };
+  if ((kind == Kobj::kTaskInfo && rq.id != gen::MIG_task_info_from_user &&
+       rq.id != gen::MIG_mach_port_space_basic_info && rq.id != gen::MIG_mach_vm_region_recurse) ||
+      (kind == Kobj::kProcessorSet && rq.id != gen::MIG_processor_set_statistics)) {
+    n = r.simple(MIG_BAD_ID);
+    return 0;
+  }
   int32_t buf[128];
   switch (rq.id) {
+    case gen::MIG_host_processor_sets: {
+      if ((kind != Kobj::kHost && kind != Kobj::kHostPriv) ||
+          (identity::ios() && proc::cred().euid != 0)) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
+      // A single processor set. Its name exposes only aggregate statistics.
+      static thread_local uint32_t name;
+      name = ipc::kobject_port(Kobj::kProcessorSet, 0);
+      uint32_t one = 1;
+      n = r.ool_ports(&name, one, MACH_MSG_TYPE_MOVE_SEND, &one, 4);
+      return 0;
+    }
+    case gen::MIG_processor_set_statistics: {
+      if (kind != Kobj::kProcessorSet || rq.data_size < 8 ||
+          arg<int32_t>(rq, 0) != 4 || arg<uint32_t>(rq, 4) < 4) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
+      // osfmk/mach/processor_info.h: processor_set_load_info (count, task_count, thread_count, load_average, mach_factor).
+      uint32_t load[5] = {4};
+      ipc::processor_set_counts(load[1], load[2]);
+      n = r.simple(KERN_SUCCESS, load, sizeof load);
+      return 0;
+    }
+    case gen::MIG_mach_port_space_basic_info: {
+      if (kind != Kobj::kTask && kind != Kobj::kTaskInfo) {
+        n = r.simple(MIG_BAD_ID);
+        return 0;
+      }
+      int task = resolve_task();
+      if (task < 0 || (task != ipc::current_task() && proc::cred().euid != 0)) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
+      // osfmk/mach_debug/ipc_info.h: ipc_info_space_basic_t (6 natural_t words).
+      uint32_t info[6] = {};
+      if (!ipc::port_space_basic_info(task, info[1], info[3])) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
+      n = r.simple(KERN_SUCCESS, info, sizeof info);
+      return 0;
+    }
+    case gen::MIG_host_processor_info: {
+      // mach_host.defs: one out-of-line array, then processor and word counts.
+      if (rq.data_size < 4) { n = r.simple(KERN_INVALID_ARGUMENT); return 0; }
+      int32_t flavor = arg<int32_t>(rq, 0);
+      int count = ncpu();
+      if (count <= 0 || (flavor != 1 && flavor != 2)) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
+      // The IPC layer copies the descriptor after serve() returns.
+      static thread_local std::vector<uint32_t> words;
+      if (flavor == 1) {  // PROCESSOR_BASIC_INFO
+        words.clear();
+        for (int i = 0; i < count; ++i)
+          words.insert(words.end(), {0x0100000c, 2, 1, uint32_t(i), uint32_t(i == 0)});
+      } else {  // PROCESSOR_CPU_LOAD_INFO
+        words.assign(count * 4, 0);
+        processor_load(words.data(), count);
+      }
+      ReplySpec sp;
+      sp.has_ool = true;
+      sp.ool = words.data();
+      sp.ool_len = words.size() * sizeof(uint32_t);
+      sp.u32(count);
+      sp.u32(words.size());
+      n = r.spec(sp);
+      return 0;
+    }
     case gen::MIG_host_info: case gen::MIG_host_statistics64_from_user: case gen::MIG_host_statistics_from_user: {
       int32_t flavor = arg<int32_t>(rq, 0);
       uint32_t cnt = arg<uint32_t>(rq, 4);
       if (cnt > 128) cnt = 128;
-      uint32_t got = host_info(flavor, buf, cnt);
+      uint32_t got = rq.id == gen::MIG_host_statistics64_from_user && flavor == 4
+                         ? vm_stats(buf, cnt) : host_info(flavor, buf, cnt);
       // reply: NDR, RetCode, count, data
       uint8_t payload[4 + 128 * 4];
       memcpy(payload, &got, 4);
@@ -333,7 +504,16 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       int32_t flavor = arg<int32_t>(rq, 0);
       uint32_t cnt = arg<uint32_t>(rq, 4);
       if (cnt > 128) cnt = 128;
-      uint32_t got = task_info(static_cast<int>(rq.kobj_data), flavor, buf, cnt);
+      int task = static_cast<int>(rq.kobj_data);
+      if (kind == Kobj::kTaskInfo) {
+        int32_t want_pid = static_cast<int32_t>(rq.kobj_data >> 32);
+        int want_task = static_cast<int>(static_cast<uint32_t>(rq.kobj_data));
+        task = (want_pid > 0 && proc::task_of_pid(want_pid) == want_task &&
+                ipc::pid_of_task(want_task) == want_pid)
+                   ? want_task
+                   : -1;
+      }
+      uint32_t got = task < 0 ? 0 : task_info(task, flavor, buf, cnt);
       if (!got) {  // the task is gone
         n = r.simple(KERN_INVALID_ARGUMENT);
         return 0;
@@ -625,6 +805,8 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       int kr = (target_task != ipc::current_task())
                    ? memobj::remap_remote(target_task, &addr, size, mask, flags, src, copy, &cur, &max)
                    : memobj::remap(&addr, size, mask, flags, src, copy, &cur, &max);
+      if (!kr && cur == 5 /* read + execute */ && target_task == ipc::current_task())
+        isa_compat::note_copy(src, addr, size);
       if (kr) {
         n = r.simple(kr);
       } else {
@@ -636,14 +818,22 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       }
       return 0;
     }
+    case gen::MIG_mach_vm_region_recurse:
     case gen::MIG_mach_vm_region: {
-      // (address, flavor, infoCnt) -> address, size, info, object_name: the first mapped
-      // region at or above address in the caller's space, from the host's map (a region
-      // here is one host mapping; the PROT_NONE reservation counts as unmapped).
+      // (address, flavor/depth, infoCnt) -> address, size, [depth,] info, [object_name]:
+      // the first mapped region at or above address from the host's map (a region here
+      // is one host mapping; the PROT_NONE reservation counts as unmapped).
       uint64_t want = arg<uint64_t>(rq, 0);
       int32_t flavor = arg<int32_t>(rq, 8);
       uint32_t cnt = arg<uint32_t>(rq, 12);
-      if (static_cast<int>(rq.kobj_data) != ipc::current_task() || (flavor != 9 && flavor != 10)) {
+      bool recurse = rq.id == gen::MIG_mach_vm_region_recurse;
+      if (recurse && ((kind != Kobj::kTask && kind != Kobj::kTaskInfo) || rq.data_size < 16 || cnt < 12)) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
+      int target_task = resolve_task();
+      bool self_task = (target_task == ipc::current_task() && target_task >= 0);
+      if ((!recurse && (kind != Kobj::kTask || !self_task || (flavor != 9 && flavor != 10))) || target_task < 0) {
         ILOG(kMissing, "mach_vm_region task %llu flavor %d", (unsigned long long)rq.kobj_data, flavor);
         n = r.simple(KERN_INVALID_ARGUMENT);
         return 0;
@@ -651,38 +841,93 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       uint64_t lo = 0, hi = 0, off = 0;
       int prot = 0;
       bool shared = false;
-      int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
-      if (fd >= 0) {
-        static thread_local char text[1 << 16];
-        static thread_local char line[512];
-        size_t have = 0, ll = 0;
-        bool found = false;
-        while (!found) {
-          ssize_t got = read(fd, text, sizeof text);
-          if (got <= 0) break;
-          have = static_cast<size_t>(got);
-          for (size_t i = 0; i < have && !found; ++i) {
-            if (text[i] != '\n') { if (ll < sizeof line - 1) line[ll++] = text[i]; continue; }
-            line[ll] = 0;
-            ll = 0;
-            unsigned long long a = 0, b2 = 0, o = 0;
-            char perm[8] = {};
-            if (sscanf(line, "%llx-%llx %7s %llx", &a, &b2, perm, &o) != 4) continue;
-            if (b2 <= want || b2 <= vm::kGuestLo || a >= vm::kGuestHi) continue;
-            if (perm[0] == '-' && perm[1] == '-' && perm[2] == '-') continue;
-            lo = a < vm::kGuestLo ? vm::kGuestLo : a;
-            hi = b2;
-            off = o;
-            prot = (perm[0] == 'r' ? 1 : 0) | (perm[1] == 'w' ? 2 : 0) | (perm[2] == 'x' ? 4 : 0);
-            prot = memobj::logical_prot(lo, prot);
-            shared = perm[3] == 's';
-            found = true;
+      if (self_task) {
+        memobj::Region region;
+        if (!memobj::region(want, &region)) { n = r.simple(1); return 0; }  // KERN_INVALID_ADDRESS: nothing above
+        lo = region.lo;
+        hi = region.hi;
+        off = region.offset;
+        prot = region.prot;
+        shared = region.shared;
+      } else {
+        int32_t target_pid = ipc::pid_of_task(target_task);
+        if (proc::cred().euid != 0) {
+          proc::Cred tc{};
+          if (identity::ios() || target_pid <= 0 || !proc::cred_of_pid(target_pid, &tc) ||
+              tc.euid != proc::cred().euid) {
+            n = r.simple(KERN_INVALID_ARGUMENT);
+            return 0;
           }
         }
-        close(fd);
+        int hp = proc::host_pid_of(target_pid);
+        if (hp <= 0) { n = r.simple(KERN_INVALID_ARGUMENT); return 0; }
+        char maps_path[64];
+        snprintf(maps_path, sizeof maps_path, "/proc/%d/maps", hp);
+        int fd = open(maps_path, O_RDONLY | O_CLOEXEC);
+        if (fd >= 0) {
+          memobj::MapsReader reader(want, vm::kGuestLo, vm::guest_hi());
+          static thread_local char text[1 << 16];
+          for (;;) {
+            ssize_t got = read(fd, text, sizeof text);
+            if (got <= 0) break;
+            if (reader.take(text, static_cast<size_t>(got))) {
+              lo = reader.lo;
+              hi = reader.hi;
+              off = reader.offset;
+              prot = reader.prot;
+              shared = reader.shared;
+              break;
+            }
+          }
+          close(fd);
+        }
+        if (!hi) { n = r.simple(1); return 0; }  // KERN_INVALID_ADDRESS: nothing above
       }
-      if (!hi) { n = r.simple(1); return 0; }  // KERN_INVALID_ADDRESS: nothing above
       ReplySpec sp;
+      if (recurse) {
+        // Linux exposes a flat address space. Return a leaf at depth zero.
+        // osfmk/mach/vm_region.h: vm_region_submap_info_64 v0 (16 words) / short (12 words),
+        // packed to four-byte alignment.
+        uint32_t info[16] = {};
+        info[0] = prot;
+        info[1] = 7;
+        info[2] = 1;
+        memcpy(info + 3, &off, 8);
+        // Short info omits the four per-page counts.
+        uint32_t words = cnt < 16 ? 12 : 16;
+        if (words == 16 && self_task) {
+          long host_page = sysconf(_SC_PAGESIZE);
+          if (host_page > 0 && vm::kPage >= static_cast<uint64_t>(host_page)) {
+            uint64_t per = vm::kPage / static_cast<uint64_t>(host_page);
+            uint64_t scan_lo = vm::round_down(lo);
+            uint64_t scan_hi = vm::round_up(hi);
+            uint64_t max_bytes = 64ull << 20;
+            if (scan_hi > scan_lo && scan_hi - scan_lo > max_bytes) scan_hi = scan_lo + max_bytes;
+            uint32_t resident = 0;
+            unsigned char vec[1024];
+            uint64_t chunk_bytes = ((sizeof vec / per) * per) * static_cast<uint64_t>(host_page);
+            for (uint64_t cur = scan_lo; cur < scan_hi; cur += chunk_bytes) {
+              size_t len = static_cast<size_t>(std::min(chunk_bytes, scan_hi - cur));
+              if (::mincore(reinterpret_cast<void*>(cur), len, vec) != 0) break;
+              size_t hpages = len / static_cast<size_t>(host_page);
+              for (size_t i = 0; i + per <= hpages; i += per) {
+                bool in = false;
+                for (uint64_t k = 0; k < per; ++k) in |= (vec[i + k] & 1) != 0;
+                if (in) ++resident;
+              }
+            }
+            info[6] = resident;  // pages_resident
+          }
+        }
+        info[words - 5] = (shared ? 4u : 2u) << 24;  // SM_SHARED / SM_PRIVATE
+        sp.u64(lo);
+        sp.u64(hi - lo);
+        sp.u32(0);
+        sp.u32(words);
+        sp.append(info, words * 4);
+        n = r.spec(sp);
+        return 0;
+      }
       sp.ports.push_back(0);  // object_name: always null
       sp.u64(lo);
       sp.u64(hi - lo);

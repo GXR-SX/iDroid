@@ -45,6 +45,35 @@ var pauthCases = []struct {
 	{"ret", 0xD65F03C0, 0},
 }
 
+func TestHostOptions(t *testing.T) {
+	hw := func(bits ...uint64) func(uint64) bool {
+		return func(bit uint64) bool {
+			return slices.Contains(bits, bit)
+		}
+	}
+	for _, c := range []struct {
+		name    string
+		goos    string
+		goarch  string
+		hwcap   func(uint64) bool
+		ldar    bool
+		noPauth bool
+	}{
+		{"Android without RCpc or PAuth", "android", "arm64", hw(), true, true},
+		{"Android with both", "android", "arm64", hw(hwcapLRCPC, hwcapPACA), false, false},
+		{"Android without RCpc", "android", "arm64", hw(hwcapPACA), true, false},
+		{"Android without PAuth", "android", "arm64", hw(hwcapLRCPC), false, true},
+		{"Linux without RCpc or PAuth", "linux", "arm64", hw(), true, true},
+		{"a Mac: the defaults", "darwin", "arm64", hw(), false, false},
+		{"not arm64", "android", "386", hw(), false, false},
+	} {
+		got := hostOptions(c.goos, c.goarch, c.hwcap)
+		if got != (Options{Ldar: c.ldar, NoPauth: c.noPauth}) {
+			t.Errorf("%s: got %+v, want Ldar %v NoPauth %v", c.name, got, c.ldar, c.noPauth)
+		}
+	}
+}
+
 func TestPlainPauth(t *testing.T) {
 	for _, c := range pauthCases {
 		if got := plainPauth(c.in); got != c.want {
@@ -366,6 +395,32 @@ func TestApplyCodePatches(t *testing.T) {
 	if got := le.Uint32(b[0x1040:]); got != 0x11111111 {
 		t.Errorf("the first patch was made before the second failed: %#08x", got)
 	}
+
+	// A patch that knows the replaced code by its digest alone: made where it is that code, left
+	// where it is made already, and refused, with the ones before it, where it is other code.
+	activePatches = []codePatch{
+		{addr: 0x10040, expect: []uint32{0x11111111}, words: []uint32{0xAAAAAAAA}},
+		{addr: 0x20040, sum: "044039e6fba2f8009382a5e2da0792ca603f8f397963d58975e179f836b480d2", words: []uint32{0xBBBBBBBB, 0xCCCCCCCC}},
+	}
+	reset("")
+	b = patchCacheFile(0x48)
+	for _, run := range []string{"first", "second"} {
+		if n, err := applyCodePatches(b); n != 2 || err != nil {
+			t.Fatalf("the %s run made %d patches, %v, want 2", run, n, err)
+		}
+		if got, want := words(b, 0x2040, 0x2044), []uint32{0xBBBBBBBB, 0xCCCCCCCC}; !slices.Equal(got, want) {
+			t.Errorf("the %s run: got %#08x, want %#08x", run, got, want)
+		}
+	}
+	b = patchCacheFile(0x48)
+	le.PutUint32(b[0x2044:], 0x44444444)
+	if _, err := applyCodePatches(b); err == nil {
+		t.Fatal("a patch over other code than its digest's was made")
+	}
+	if got := words(b, 0x1040, 0x2040, 0x2044); !slices.Equal(got, []uint32{0x11111111, 0x22222222, 0x44444444}) {
+		t.Errorf("a refused patch left %#08x", got)
+	}
+	activePatches[1] = codePatch{addr: 0x20040, expect: []uint32{0x22222222, 0x33333333}, words: []uint32{0xBBBBBBBB, 0xCCCCCCCC}}
 
 	// What a cache with a list of its own replaced, for ikernel to put back for a GPU.
 	reset("5d2c3c24243038ad87c8de1e45cab89c")
