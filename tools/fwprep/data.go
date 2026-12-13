@@ -30,9 +30,10 @@ func prepareData(root, ikernel string, lockscreen bool) error {
 		return err
 	}
 	for _, d := range []string{"tmp", "vm", "boot", "containers/Shared/SystemGroup", "containers/Data/System",
-		"containers/Bundle/Application", "mobile/Library/Preferences", "mobile/Library/Caches", "mobile/Media",
+		"containers/Bundle/Application", "mobile/Library/Preferences", "mobile/Library/Caches",
+		"mobile/Library/ApplePushService", "mobile/Media",
 		"root/Library/Preferences", "root/Library/Caches", "db/timezone", "run/lockdown", "logs/CrashReporter",
-		"installd/Library/Caches", "keybags"} {
+		"installd/Library/Caches", "keybags", "hakios_sapd/adi", "hakios/fairplay"} {
 		if err := os.MkdirAll(filepath.Join(v, d), 0o755); err != nil {
 			return err
 		}
@@ -43,6 +44,15 @@ func prepareData(root, ikernel string, lockscreen bool) error {
 	if err := os.Chmod(filepath.Join(v, "keybags"), 0o700); err != nil {
 		return err
 	}
+	for _, d := range []string{"hakios_sapd", "hakios_sapd/adi", "hakios",
+		"mobile", "mobile/Library", "mobile/Library/ApplePushService"} {
+		if err := os.Chmod(filepath.Join(v, d), 0o755); err != nil {
+			return err
+		}
+	}
+	if err := os.Chmod(filepath.Join(v, "hakios/fairplay"), 0o700); err != nil {
+		return err
+	}
 	localtime := filepath.Join(v, "db/timezone/localtime")
 	os.Remove(localtime)
 	if err := os.Symlink("/usr/share/zoneinfo/UTC", localtime); err != nil {
@@ -51,6 +61,25 @@ func prepareData(root, ikernel string, lockscreen bool) error {
 
 	if err := makeDisk(root, ikernel); err != nil {
 		return err
+	}
+
+	// Default Anisette server and CDP guard configuration for iCloud/App Store daemons;
+	// keep any user-modified values on re-run.
+	for _, cfg := range []struct {
+		rel  string
+		body string
+	}{
+		{"hakios_sapd/anisette_url.txt", "http://127.0.0.1:6969\n"},
+		{"hakios_sapd/cdpd_guard.txt", "1\n"},
+	} {
+		p := filepath.Join(v, cfg.rel)
+		if _, err := os.Lstat(p); os.IsNotExist(err) {
+			if err := writeFileAtomic(p, []byte(cfg.body)); err != nil {
+				return err
+			}
+		} else if err != nil {
+			return err
+		}
 	}
 
 	// The persona manifest restore leaves for usermanagerd: version 1, no users yet (it

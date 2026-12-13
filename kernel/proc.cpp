@@ -90,6 +90,7 @@ struct Proc {
   int32_t asid;                   // audit session id (default 100000, inherited)
   bool task_gone;                 // its task (port space) has been destroyed
   bool sandboxed;                 // a sandbox profile was applied to it (inherited); see set_sandboxed
+  bool injected;                  // DYLD_INSERT_LIBRARIES active (csops clears RESTRICT/REQUIRE_LV)
   uint32_t child_exited;          // nonzero when a child exited (for lock-free SIGCHLD autoreap)
   char container[512];            // sandbox data container path, if containerized
   char pending_container[512];    // issued to this pid, not inherited on fork or spawn
@@ -185,11 +186,19 @@ bool only_matches(const char* gpath) {
   return false;
 }
 
-// The strings added to a program's environment, into `out` (room for 17): the --guest-env
+static std::vector<InjectRule>& inject_rules_storage() {
+  static auto* rules = new std::vector<InjectRule>();
+  return *rules;
+}
+static bool g_inject_loaded = false;
+
+// The strings added to a program's environment, into `out` (room for `cap`): the --guest-env
 // ones, or none of them when --only names other programs (some daemons do not survive a
-// changed environment), and the panel's, which every program gets. Returns how many.
-int guest_env(const char* gpath, const char** out) {
+// changed environment), the panel's, which every program gets, and any matching dylibs
+// from /usr/libexec/idroid-inject.conf. Returns how many.
+int guest_env(const char* gpath, const char** out, int cap, std::string& dyld_env) {
   int n = 0;
+  std::string dyld_libs;
   if (only_matches(gpath))
     for (int i = 0; i < g_nguest_env; ++i) {
       // A later --guest-env of the same name replaces this one (ikernel.args, which follows
@@ -199,20 +208,30 @@ int guest_env(const char* gpath, const char** out) {
       bool replaced = false;
       for (int j = i + 1; j < g_nguest_env && !replaced; ++j)
         replaced = strncmp(g_guest_env[i], g_guest_env[j], len) == 0;
-      if (!replaced) out[n++] = g_guest_env[i];
+      if (!replaced) {
+        if (strncmp(g_guest_env[i], "DYLD_INSERT_LIBRARIES=", 22) == 0)
+          dyld_libs = merge_dyld_insert(dyld_libs, g_guest_env[i] + 22);
+        else if (n < cap)
+          out[n++] = g_guest_env[i];
+      }
     }
-  if (g_panel_env) out[n++] = g_panel_env;
+  if (g_panel_env && n < cap) out[n++] = g_panel_env;
+  const std::string conf_libs = match_guest_inject_dylibs(gpath);
+  if (!conf_libs.empty()) dyld_libs = merge_dyld_insert(dyld_libs, conf_libs);
+  if (!dyld_libs.empty() && n < cap) {
+    dyld_env = "DYLD_INSERT_LIBRARIES=" + dyld_libs;
+    out[n++] = dyld_env.c_str();
+  }
   return n;
 }
 
-// `extra`: strings appended to the copy (--guest-env, for every program's environment).
-char** copy_strings(uint64_t arr, const char* const* extra = nullptr, int nextra = 0) {
+// Copies a NULL-terminated guest string array into the host heap.
+char** copy_strings(uint64_t arr) {
   const uint64_t* v = reinterpret_cast<const uint64_t*>(arr);
   size_t n = 0;
   while (v && v[n]) ++n;
-  char** r = static_cast<char**>(calloc(n + nextra + 1, sizeof(char*)));
+  char** r = static_cast<char**>(calloc(n + 1, sizeof(char*)));
   for (size_t i = 0; i < n; ++i) r[i] = strdup(reinterpret_cast<const char*>(v[i]));
-  for (int i = 0; i < nextra; ++i) r[n + i] = strdup(extra[i]);
   return r;
 }
 
@@ -310,8 +329,19 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   for (int i = 0; i < nenv; ++i) envp[i] = strdup(envp_in[i]);
 
   snprintf(g_exe_path, 1024, "%s", path_buf);
-  snprintf(self().path, sizeof self().path, "%s", path_buf);
-  set_comm(self(), path_buf);
+  {
+    bool has_inject = false;
+    for (int i = 0; i < nenv; ++i) {
+      if (strncmp(envp[i], "DYLD_INSERT_LIBRARIES=", 22) == 0 && envp[i][22] != '\0') {
+        has_inject = true;
+        break;
+      }
+    }
+    shm::Hold h(g->lock);
+    snprintf(self().path, sizeof self().path, "%s", path_buf);
+    set_comm(self(), path_buf);
+    self().injected = has_inject;
+  }
   {
     // The host thread name shows the guest program in ps/top (15 characters).
     const char* base = strrchr(path_buf, '/');
@@ -412,6 +442,7 @@ bool protected_daemon(const char* path) {
       "/usr/libexec/idroid-installd",
       "/usr/libexec/idroid-dns",
       "/usr/libexec/cameracaptured",
+      "/usr/libexec/redwood_anisetted",
   };
   const std::string_view p(path);
   for (std::string_view prot : kProtectedPaths)
@@ -432,7 +463,9 @@ bool protected_daemon(const char* path) {
       "syslogd",              "bluetoothd",          "wifid",            "WirelessRadioManager",
       "PerfPowerServices",    "seld",                "aonsensed",        "dhcp6d",
       "sntpd",                "ClarityBoard",        "checkerboard",     "idroid-installd",
-      "idroid-dns",           "cameracaptured",
+      "idroid-dns",           "cameracaptured",      "redwood_anisetted", "apsd",
+      "akd",                  "cloudd",              "SecureBackupDaemon", "com.apple.sbd",
+      "appstored",            "installd",
   };
   for (std::string_view k : kCore)
     if (base == k) return true;
@@ -690,9 +723,11 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     }
   }
   char** argv = copy_strings(a[3]);
-  const char* added[17];
-  const int nadded = guest_env(gpath, added);
-  char** envp = copy_strings(a[4], added, nadded);
+  const char* added[32];
+  std::string dyld_env;
+  const int nadded = guest_env(gpath, added, 32, dyld_env);
+  bool will_inject = false;
+  char** envp = build_merged_env(reinterpret_cast<const char* const*>(a[4]), added, nadded, &will_inject);
   if (!spawn_container[0] && envp) {
     // Fallback when launchd/runningboardd passes the app's Data container via
     // CFFIXED_USER_HOME or HOME without sandbox_spawnattrs_setcontainer.
@@ -719,14 +754,12 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     pid = self().pid;
     slot = self().task;
     pslot = g_self;
-    if (have_persona) {
+    {
       shm::Hold h(g->lock);
-      adopt_persona(self(), persona);
-    }
-    if (spawn_sandbox) self().sandboxed = true;
-    if (spawn_container[0]) {
-      shm::Hold h(g->lock);
-      snprintf(self().container, sizeof self().container, "%s", spawn_container);
+      if (have_persona) adopt_persona(self(), persona);
+      if (spawn_sandbox) self().sandboxed = true;
+      if (spawn_container[0]) snprintf(self().container, sizeof self().container, "%s", spawn_container);
+      self().injected = will_inject;
     }
   } else {
     if (guest_sigchld_autoreap()) reap_auto_reaped_children();
@@ -750,6 +783,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     p.persona = self().persona;
     p.asid = self().asid ? self().asid : 100000;
     p.sandboxed = self().sandboxed || spawn_sandbox;
+    p.injected = will_inject;
     if (spawn_container[0]) snprintf(p.container, sizeof p.container, "%s", spawn_container);
     else memcpy(p.container, self().container, sizeof p.container);
     if (have_persona) adopt_persona(p, persona);
@@ -941,6 +975,7 @@ trap::Sys fork() {
     p.persona = self().persona;
     p.asid = self().asid ? self().asid : 100000;
     p.sandboxed = self().sandboxed;
+    p.injected = self().injected;
     memcpy(p.container, self().container, sizeof p.container);
     p.task = slot;
     snprintf(p.path, sizeof p.path, "%s", self().path);
@@ -992,9 +1027,15 @@ trap::Sys execve(trap::Ctx& c, const uint64_t* a) {
   char path_copy[1024];
   snprintf(path_copy, sizeof path_copy, "%s", gpath);
   char** argv = copy_strings(a[1]);
-  const char* added[17];
-  const int nadded = guest_env(gpath, added);
-  char** envp = copy_strings(a[2], added, nadded);
+  const char* added[32];
+  std::string dyld_env;
+  const int nadded = guest_env(gpath, added, 32, dyld_env);
+  bool will_inject = false;
+  char** envp = build_merged_env(reinterpret_cast<const char* const*>(a[2]), added, nadded, &will_inject);
+  {
+    shm::Hold h(g->lock);
+    self().injected = will_inject;
+  }
   // Other threads of the old image end with it (exec keeps only the calling thread).
   threads::kill_others();
   threads::reset_after_fork();
@@ -1031,6 +1072,41 @@ int assume_identity(uint32_t uid, uint32_t gid) {
   t_cred = {uid, uid, uid, gid, gid, gid};
   t_assumed_by = self().pid;
   return 0;
+}
+
+void load_inject_conf() {
+  g_inject_loaded = true;
+  auto& rules = inject_rules_storage();
+  rules.clear();
+  char hp[path::kMax];
+  if (path::resolve("/usr/libexec/idroid-inject.conf", true, hp) != 0) return;
+  FILE* f = fopen(hp, "rb");
+  if (!f) return;
+  std::string content;
+  char buf[4096];
+  while (size_t got = fread(buf, 1, sizeof buf, f)) {
+    content.append(buf, got);
+    if (content.size() >= 256 * 1024) break;
+  }
+  fclose(f);
+  rules = parse_inject_conf(content);
+}
+
+std::string match_guest_inject_dylibs(const char* gpath) {
+  if (!gpath || !gpath[0]) return {};
+  if (!g_inject_loaded) load_inject_conf();
+  const auto& rules = inject_rules_storage();
+  if (rules.empty()) return {};
+  return match_inject_dylibs(rules, gpath, [](const char* dylib) {
+    char hp[path::kMax];
+    return path::resolve(dylib, true, hp) == 0 && access(hp, R_OK) == 0;
+  });
+}
+
+bool injected(int32_t pid) {
+  shm::Hold h(g->lock);
+  Proc* p = by_pid(pid ? pid : self().pid);
+  return p && p->injected;
 }
 
 // The Sandbox policy. Profiles are not evaluated here, so nothing is ever denied; what is

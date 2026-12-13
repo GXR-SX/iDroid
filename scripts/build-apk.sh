@@ -136,7 +136,14 @@ else
 fi
 # GuestFiles installs the bundled daemons in /usr/libexec and registers their jobs.
 mkdir -p "$O/assets/daemons"
-for daemon in build/guest-installer/idroid-installd build/guest-dns/idroid-dns; do
+for daemon in \
+  build/guest-installer/idroid-installd \
+  build/guest-dns/idroid-dns \
+  build/guest-store/redwood_anisetted \
+  build/guest-store/redwood_fpdec \
+  build/guest-store/redwood_bio_ctl \
+  build/guest-store/libidroid_store.dylib \
+  build/guest-store/idroid-inject.conf; do
   if [ -f "$daemon" ]; then
     cp "$daemon" "$O/assets/daemons/"
   else

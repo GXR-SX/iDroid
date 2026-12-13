@@ -165,6 +165,7 @@ int main(int argc, char** argv) {
   log_init();
   if (scratch) path::set_shm_parent(scratch);
   path::set_root(root);
+  proc::load_inject_conf();
   if (display) {
     if (!identity::configure_display(display)) usage();
     // 和 --panel 共用显示时序更新，避免缩放后仍上报固件的原始尺寸。
@@ -222,5 +223,12 @@ int main(int argc, char** argv) {
   int gargc = 0;
   for (int k = i; k < argc && gargc < 63; ++k) gargv[gargc++] = argv[k];
   gargv[gargc] = nullptr;
+  const std::string inject_libs = proc::match_guest_inject_dylibs(program);
+  if (!inject_libs.empty()) {
+    const std::string dyld_var = "DYLD_INSERT_LIBRARIES=" + inject_libs;
+    const char* extra[1] = {dyld_var.c_str()};
+    char** merged = proc::build_merged_env(envs, extra, 1);
+    proc::exec_image(program, gargv, merged);
+  }
   proc::exec_image(program, gargv, envs);
 }

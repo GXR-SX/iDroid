@@ -15,14 +15,14 @@ import (
 // Bump whenever launchdDisabledLabels, launchdDisabledAppExtensions, or
 // launchdCoreKeepLabels changes so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v12\n"
+const launchdPruneVersion = "p1-2-v13\n"
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
 // Apple Watch/Vision companion services, always-crashing daemons, background telemetry /
 // proactive / Duet schedulers, and non-essential system services (HomeKit, Siri/AI,
-// cellular/telephony, iCloud/Apple ID/Store/Wallet, Find My/Health, Screen Time/MDM,
-// Continuity/AirDrop, widgets/Spotlight) that no foreground iOS app depends on.
+// cellular/telephony, Find My/Health, Screen Time/MDM, Continuity/AirDrop,
+// widgets/Spotlight) that no foreground iOS app depends on.
 //
 // Daemons whose live clients retry-loop on bootstrap_look_up or break Home Screen boot
 // (bluetoothd, wifid, WirelessRadioManager, PerfPowerServices, seld, aonsensed,
@@ -156,31 +156,19 @@ var launchdDisabledLabels = []string{
 	"com.apple.sociallayerd",
 	"com.apple.cmfsyncagent",
 
-	// iCloud / Push / Apple ID / Store / TV / Books / GameCenter / Wallet / Finance.
-	"com.apple.cloudd",
-	"com.apple.apsd",
+	// Backup / TV / Books / GameCenter / Finance (iCloud / Push / Apple ID / Store / PassKit
+	// stay enabled on demand or eagerly).
 	"com.apple.syncdefaultsd",
 	"com.apple.backupd",
-	"com.apple.appleaccountd",
 	"com.apple.appleidsetupd",
-	"com.apple.akd",
-	"com.apple.cdpd",
-	"com.apple.ind",
-	"com.apple.followupd",
 	"com.apple.ndoagent",
 	"com.apple.devicecheckd",
 	"com.apple.adid",
-	"com.apple.amsengagementd",
-	"com.apple.amsaccountsd",
-	"com.apple.appstored",
-	"com.apple.itunesstored",
 	"com.apple.bookassetd",
-	"com.apple.jetpackassetd",
 	"com.apple.watchlistd",
 	"com.apple.videosubscriptionsd",
 	"com.apple.gamed",
 	"com.apple.gamepolicyd",
-	"com.apple.passd",
 	"com.apple.financed",
 	"com.apple.seserviced",
 	"com.apple.frauddefensed",
@@ -199,7 +187,6 @@ var launchdDisabledLabels = []string{
 	"com.apple.UsageTrackingAgent",
 	"com.apple.FamilyControlsAgent",
 	"com.apple.ManagedSettingsAgent",
-	"com.apple.familycircled",
 	"com.apple.askpermissiond",
 	"com.apple.dmd",
 	"com.apple.deviceconfigurationd",
@@ -303,6 +290,20 @@ var launchdReenabledLabels = []string{
 	"com.apple.photoanalysisd",
 	"com.apple.siriactionsd",
 	"com.apple.linkd",
+	"com.apple.akd",
+	"com.apple.appleaccountd",
+	"com.apple.apsd",
+	"com.apple.appstored",
+	"com.apple.itunesstored",
+	"com.apple.cloudd",
+	"com.apple.cdpd",
+	"com.apple.ind",
+	"com.apple.followupd",
+	"com.apple.familycircled",
+	"com.apple.amsaccountsd",
+	"com.apple.amsengagementd",
+	"com.apple.jetpackassetd",
+	"com.apple.passd",
 }
 
 // Poster (wallpaper) AppExtensions removed from launchd.plist's AppExtensions table. None:
@@ -371,7 +372,9 @@ var launchdCoreKeepLabels = map[string]bool{
 	"com.apple.PerfPowerServices":              true,
 	"com.apple.seld":                           true,
 	"com.apple.aonsensed":                      true,
+	"com.apple.apsd":                           true,
 	"dev.idroid.installd":                      true,
+	"com.redwood.anisetted":                    true,
 }
 
 // pruneLaunchdCache rewrites /System/Library/xpc/launchd.plist (the firmware's sole job
@@ -531,6 +534,7 @@ func pruneLaunchdDocFor(doc map[string]any, watch bool) {
 const installerJobKey = "/System/Library/LaunchDaemons/dev.idroid.installd.plist"
 const dnsJobKey = "/System/Library/LaunchDaemons/dev.idroid.dns.plist"
 const mdnsJobKey = "/System/Library/LaunchDaemons/com.apple.mDNSResponder.plist"
+const anisettedJobKey = "/System/Library/LaunchDaemons/com.redwood.anisetted.plist"
 
 func installerJob() map[string]any {
 	return map[string]any{
@@ -540,6 +544,16 @@ func installerJob() map[string]any {
 		"RunAtLoad":        true,
 		"KeepAlive":        true,
 		"ProcessType":      "Background",
+	}
+}
+
+func anisettedJob() map[string]any {
+	return map[string]any{
+		"Label":            "com.redwood.anisetted",
+		"ProgramArguments": []any{"/usr/libexec/redwood_anisetted"},
+		"UserName":         "root",
+		"RunAtLoad":        true,
+		"KeepAlive":        true,
 	}
 }
 
@@ -580,8 +594,8 @@ func ensureOwnJobs(root string) error {
 }
 
 // ownJobs puts iDroid's jobs into a cache's LaunchDaemons: the installer always, the DNS
-// stand-in where its binary is (and mDNSResponder then gives up its service). Says whether
-// anything changed.
+// stand-in and redwood_anisetted where their binaries are (mDNSResponder gives up its
+// service to idroid-dns). Says whether anything changed.
 func ownJobs(root string, lds map[string]any) bool {
 	want := installerJob()
 	changed := !reflect.DeepEqual(lds[installerJobKey], want)
@@ -608,6 +622,15 @@ func ownJobs(root string, lds map[string]any) bool {
 	} else if os.IsNotExist(err) && lds[dnsJobKey] != nil && services != nil {
 		delete(lds, dnsJobKey)
 		services[service] = true
+		changed = true
+	}
+	_, anisetteErr := os.Stat(filepath.Join(root, "usr/libexec/redwood_anisetted"))
+	if anisetteErr == nil {
+		job := anisettedJob()
+		changed = changed || !reflect.DeepEqual(lds[anisettedJobKey], job)
+		lds[anisettedJobKey] = job
+	} else if os.IsNotExist(anisetteErr) && lds[anisettedJobKey] != nil {
+		delete(lds, anisettedJobKey)
 		changed = true
 	}
 	return changed

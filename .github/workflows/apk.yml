@@ -91,6 +91,14 @@ jobs:
             build/gpu/bundle-mac/reims-graphics.bundle
           key: bundle-${{ hashFiles('gpu/sources.lock', 'gpu/patches/**', 'gpu/bundle/**', 'gpu/env.sh', 'scripts/build-gpu.sh', '.github/workflows/apk.yml') }}
 
+      - uses: actions/cache@v6
+        with:
+          path: |
+            work/src/apple-auth
+            work/src/mbedtls
+          key: store-src-${{ hashFiles('scripts/build-store.sh', 'guest/store/apple-auth-store-v1-md.patch') }}
+          restore-keys: store-src-
+
       - name: GPU sources
         run: |
           # Working copies kept from another pin or other patches (restore-keys) get the patches
@@ -128,6 +136,8 @@ jobs:
           scripts/build-audio.sh
           scripts/build-installer.sh
           scripts/build-dns.sh
+      - name: Store, Anisette and FairPlay daemons (iOS)
+        run: scripts/build-store.sh
       - name: GPU library, Metal bundle, host
         env:
           BUNDLE: ${{ steps.bundle.outputs.cache-hit != 'true' && 'bundle' || '' }}
