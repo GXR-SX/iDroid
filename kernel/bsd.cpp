@@ -67,6 +67,7 @@ bool net_ctl_fd(int fd);
 Sys net_ctl_write(int fd, const void* buf, size_t len);
 bool net_ioctl(int fd, uint32_t cmd, uint64_t arg, Sys* out);
 bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out);
+Sys fsctl_call(int n, const uint64_t* a);
 const char* mount_point(int32_t fsid);
 bool lookup_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap);
 bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out);
@@ -2201,16 +2202,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       return Sys::ok(len);
     }
     case B_crossarch_trap: return Sys::fail(d::ENOTSUP_);
-    case B_fsctl: case B_ffsctl: {
-      // (path or fd, request, data, options): file-system private requests (APFS 'J'
-      // group, ...). Reads answer zeroes: no snapshot, sealed state or device status.
-      uint32_t req = static_cast<uint32_t>(a[1]);
-      uint32_t len = (req >> 16) & 0x1FFF;
-      ILOG(kMissing, "%s request %#x ('%c' %u, %u bytes): zeroes", bsd_name(n), req,
-           static_cast<char>((req >> 8) & 0xFF), req & 0xFF, len);
-      if ((req & 0x40000000u) && a[2] && len) memset(gp<uint8_t>(a[2]), 0, len);
-      return Sys::ok();
-    }
+    case B_fsctl: case B_ffsctl: return fsctl_call(n, a);
     case B_proc_info: return proc_info(c, a);
     case B_proc_info_extended_id: return proc_info_extended_id(c, a);
     default: {

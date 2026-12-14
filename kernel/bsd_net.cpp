@@ -1284,7 +1284,9 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
         if (!get) return Sys::ok();
         policy = true;
         break;
-      default: return Sys::fail(d::ENOPROTOOPT_);
+      default:
+        ILOG(kMissing, "sockopt %s SOL_SOCKET opt %#x (%s)", get ? "get" : "set", opt, g_exe_path);
+        return Sys::fail(d::ENOPROTOOPT_);
     }
   } else if (level == IPPROTO_IP && opt == 3) {
     opt = IP_TOS;
@@ -1293,6 +1295,7 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
   } else if (level == IPPROTO_IPV6 && opt == 27) {
     opt = IPV6_V6ONLY;
   } else if (!out_if) {
+    ILOG(kMissing, "sockopt %s level %d opt %#x (%s)", get ? "get" : "set", level, opt, g_exe_path);
     return Sys::fail(d::ENOPROTOOPT_);
   }
   // Darwin arm64 struct timeval has 32-bit tv_usec + 4-byte padding; Linux uses 64-bit tv_usec.
@@ -2028,6 +2031,31 @@ Sys resolve4(const uint64_t* a) {
   return Sys::ok();
 }
 
+bool is_loopback_addr(const sockaddr_storage& ss) {
+  if (ss.ss_family == AF_INET) {
+    uint32_t ip = ntohl(reinterpret_cast<const sockaddr_in&>(ss).sin_addr.s_addr);
+    return (ip >> 24) == 127;
+  }
+  if (ss.ss_family == AF_INET6)
+    return IN6_IS_ADDR_LOOPBACK(&reinterpret_cast<const sockaddr_in6&>(ss).sin6_addr);
+  return ss.ss_family == AF_UNIX;
+}
+
+bool quic_udp443_blocked(int fd, const Address& dst) {
+  if (is_loopback_addr(dst.storage)) return false;
+  uint16_t dst_port = 0;
+  if (dst.storage.ss_family == AF_INET)
+    dst_port = reinterpret_cast<const sockaddr_in&>(dst.storage).sin_port;
+  else if (dst.storage.ss_family == AF_INET6)
+    dst_port = reinterpret_cast<const sockaddr_in6&>(dst.storage).sin6_port;
+  else
+    return false;
+  if (dst_port != htons(443)) return false;
+  int type = 0;
+  socklen_t length = sizeof type;
+  return getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &length) == 0 && type == SOCK_DGRAM;
+}
+
 bool net_call(int n, const uint64_t* a, Sys* out) {
   int fd = a[0];
   switch (n) {
@@ -2061,26 +2089,10 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       if ((ep.srcif && ep.srcif != kInterfaceIndex) || a[5]) { *out = Sys::fail(d::ENOTSUP_); return true; }
       Address dst, src;
       int e = dst.read(ep.dst, ep.dst_len);
-      // WebKit, cloudd, and nsurlsessiond can stall or loop on UDP 443 QUIC without NECP
-      // flow registrations or functional HTTP/3 paths. Let TCP candidates win immediately.
-      if (!e) {
-        uint16_t dst_port = 0;
-        if (dst.storage.ss_family == AF_INET)
-          dst_port = reinterpret_cast<const sockaddr_in*>(dst.ptr())->sin_port;
-        else if (dst.storage.ss_family == AF_INET6)
-          dst_port = reinterpret_cast<const sockaddr_in6*>(dst.ptr())->sin6_port;
-        if (dst_port == htons(443)) {
-          const std::string_view exe(g_exe_path);
-          const size_t slash = exe.rfind('/');
-          const std::string_view base = slash == std::string_view::npos ? exe : exe.substr(slash + 1);
-          if (base == "com.apple.WebKit.Networking" || base == "cloudd" || base == "nsurlsessiond") {
-            int type;
-            socklen_t length = sizeof type;
-            if (!getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &length) && type == SOCK_DGRAM)
-              e = d::err(ENETUNREACH);
-          }
-        }
-      }
+      // iOS apps and daemons (WebKit, cloudd, nsurlsessiond, AppStore, amsengagementd) stall
+      // or hit ENOPROTOOPT on UDP 443 QUIC without NECP flow registrations or functional
+      // HTTP/3 paths. Refuse non-loopback UDP 443 connects so TCP candidates win immediately.
+      if (!e && quic_udp443_blocked(fd, dst)) e = d::err(ENETUNREACH);
       if (!e && ep.src) {
         e = src.read(ep.src, ep.src_len, true);
         bool done = false;
@@ -2110,6 +2122,7 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       else {
         bool done = false;
         if ((e = lo_route(fd, addr, n == B_bind, &done))) *out = Sys::fail(e);
+        else if (n != B_bind && quic_udp443_blocked(fd, addr)) *out = Sys::fail(d::err(ENETUNREACH));
         else if (done) *out = Sys::ok();
         else *out = n == B_bind ? host(bind(fd, addr.ptr(), addr.len)) : lo_connected(fd, addr, connect_socket(fd, addr));
       }

@@ -32,6 +32,7 @@
 #include "trap.h"
 #include "proc.h"
 #include "shm.h"
+#include "vm.h"
 #include "gen/trap_names.inc"
 
 namespace idroid { extern char g_exe_path[1024]; }
@@ -328,16 +329,51 @@ void record_inode_path(int32_t fsid, uint64_t ino, const char* guest_path) {
   s.seq.store(v + 2, std::memory_order_release);
 }
 
-constexpr uint64_t kFsoptNoFollow = 0x1, kFsoptUtimesNull = 0x400, kFsoptNoFollowAny = 0x800,
-                   kFsoptResolveBeneath = 0x1000;
+constexpr const char kSyncRootXattr[] = "user.idroid.sync_root";
+
+bool has_sync_root_xattr(const char* host_path, int fd, bool follow = false) {
+  uint32_t v = 0;
+  ssize_t r = fd >= 0 ? fgetxattr(fd, kSyncRootXattr, &v, sizeof v)
+            : follow  ? getxattr(host_path, kSyncRootXattr, &v, sizeof v)
+                      : lgetxattr(host_path, kSyncRootXattr, &v, sizeof v);
+  if (r <= 0) return false;
+  if (r < static_cast<ssize_t>(sizeof v)) return reinterpret_cast<const uint8_t*>(&v)[0] != 0;
+  return v != 0;
+}
+
+uint64_t find_sync_root_inode(const char* guest_path) {
+  char cur[path::kMax];
+  size_t len = strlen(guest_path);
+  if (len == 0 || len >= sizeof cur) return 0;
+  memcpy(cur, guest_path, len + 1);
+  Mount orig_mnt = mount_of(cur);
+  for (;;) {
+    char hp[path::kMax];
+    if (path::resolve(cur, true, hp) == 0) {
+      struct stat st{};
+      if (stat(hp, &st) == 0 && S_ISDIR(st.st_mode) && has_sync_root_xattr(hp, -1, true))
+        return strcmp(cur, orig_mnt.on) == 0 ? 2ull : static_cast<uint64_t>(st.st_ino);
+    }
+    Mount mnt = mount_of(cur);
+    if (strcmp(cur, orig_mnt.on) == 0 || strcmp(cur, mnt.on) == 0 || strcmp(cur, "/") == 0) break;
+    char* slash = strrchr(cur, '/');
+    if (!slash) break;
+    if (slash == cur) cur[1] = 0;
+    else *slash = 0;
+  }
+  return 0;
+}
+
+constexpr uint64_t kFsoptNoFollow = 0x1, kFsoptAttrCmnExtended = 0x20, kFsoptUtimesNull = 0x400,
+                   kFsoptNoFollowAny = 0x800, kFsoptResolveBeneath = 0x1000;
 
 Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist, uint64_t buf,
                    uint64_t size, uint64_t options, int fd = -1, bool dir_only = false) {
   uint32_t al[6];  // bitmapcount|reserved, common, vol, dir, file, fork
   memcpy(al, gp<uint8_t>(alist), 24);
-  uint32_t common = al[1], vol = al[2], dir = al[3], file = al[4];
+  uint32_t common = al[1], vol = al[2], dir = al[3], file = al[4], fork = al[5];
   ILOG(kTrap, "  getattrlist %s common %#x vol %#x dir %#x file %#x fork %#x opts %#llx size %llu", guest_path, common,
-       vol, dir, file, al[5], (unsigned long long)options, (unsigned long long)size);
+       vol, dir, file, fork, (unsigned long long)options, (unsigned long long)size);
   const bool nofollow = !dir_only && (options & (kFsoptNoFollow | kFsoptNoFollowAny)) != 0;
   struct stat st;
   int r = fd >= 0 ? fstat(fd, &st) : nofollow ? lstat(host_path, &st) : stat(host_path, &st);
@@ -347,18 +383,22 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
   bool need_mode = (common & 0x20000u) != 0;
   d::apply_guest_mode(st, host_path, fd, !nofollow, need_owner, need_mode);
   bool returned = common & 0x80000000u;
+  const bool cmn_ext = (options & kFsoptAttrCmnExtended) != 0;
   const uint32_t kCmnKnown = 0x7FFFFFFFu, kDirKnown = 0x3F, kFileKnown = 0x37FF & ~0x800u;
+  const uint32_t kCmnExtKnown = 0x7FCu;
+  const uint32_t fork_known = cmn_ext ? kCmnExtKnown : 0;
   uint32_t vol_known = 0x80000000u | 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x80 | 0x100 |
                        0x200 | 0x400 | 0x800 | 0x1000 | 0x2000 | 0x4000 | 0x8000 | 0x10000 | 0x20000 | 0x40000 |
                        0x80000 | 0x100000 | 0x200000 | 0x400000 | 0x800000 | 0x10000000 | 0x20000000 | 0x40000000;
-  if (!returned && ((common & ~kCmnKnown) || (dir & ~kDirKnown) || (file & ~kFileKnown) || (vol & ~vol_known))) {
-    ILOG(kMissing, "getattrlist %s: unsupported attrs common %#x vol %#x dir %#x file %#x", guest_path,
-         common & ~kCmnKnown, vol & ~vol_known, dir & ~kDirKnown, file & ~kFileKnown);
+  if (!returned && ((common & ~kCmnKnown) || (dir & ~kDirKnown) || (file & ~kFileKnown) || (vol & ~vol_known) ||
+                    (fork & ~fork_known))) {
+    ILOG(kMissing, "getattrlist %s: unsupported attrs common %#x vol %#x dir %#x file %#x fork %#x", guest_path,
+         common & ~kCmnKnown, vol & ~vol_known, dir & ~kDirKnown, file & ~kFileKnown, fork & ~fork_known);
     return Sys::fail(d::EINVAL_);
   }
   bool is_dir = S_ISDIR(st.st_mode);
   uint32_t rc = common & kCmnKnown, rv = vol & vol_known, rd = is_dir ? dir & kDirKnown : 0,
-           rf = is_dir ? 0 : file & kFileKnown;
+           rf = is_dir ? 0 : file & kFileKnown, rk = fork & fork_known;
   // Size of the fixed part, to place variable data after it.
   uint32_t fixed = 4 + (returned ? 20 : 0);
   for (int b = 0; b < 31; ++b)
@@ -376,6 +416,9 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
   static const uint8_t kFile[14] = {4, 8, 8, 4, 4, 4, 4, 4, 8, 8, 8, 0, 8, 8};
   for (int b = 0; b < 14; ++b)
     if (rf & (1u << b)) fixed += kFile[b];
+  static const uint8_t kCmnExt[11] = {0, 0, 8, 8, 8, 8, 4, 8, 8, 8, 8};
+  for (int b = 0; b < 11; ++b)
+    if (rk & (1u << b)) fixed += kCmnExt[b];
 
   AttrOut o{gp<uint8_t>(buf), static_cast<uint32_t>(size), 4, fixed, false};
   // ATTR_CMN_ERROR comes right after the returned set, out of bit order, and only when
@@ -384,7 +427,7 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
   // its four bytes stay counted in the fixed part (XNU's attr_pack_common).
   const bool error_packed = (rc & 0x20000000u) && (!returned || (options & 0x8 /*FSOPT_PACK_INVAL_ATTRS*/));
   if (returned) {
-    uint32_t set[5] = {(error_packed ? rc : rc & ~0x20000000u) | 0x80000000u, rv, rd, rf, 0};
+    uint32_t set[5] = {(error_packed ? rc : rc & ~0x20000000u) | 0x80000000u, rv, rd, rf, rk};
     o.put(set, 20);
   }
   if (error_packed) o.put32(0);
@@ -558,6 +601,47 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
         case 0x80: o.put32(1); break;
         case 0x100: o.ref("", 0); break;
         case 0x1000: case 0x2000: o.put64(0); break;
+      }
+    }
+  }
+  if (rk) {
+    for (int b = 2; b < 11; ++b) {
+      if (!(rk & (1u << b))) continue;
+      switch (1u << b) {
+        case 0x4: {  // ATTR_CMNEXT_RELPATH
+          const char* rel = guest_path;
+          size_t ml = strlen(mnt.on);
+          if (ml > 1 && strncmp(guest_path, mnt.on, ml) == 0) rel = guest_path + ml;
+          while (*rel == '/') ++rel;
+          o.ref(rel, strlen(rel) + 1);
+          break;
+        }
+        case 0x8:    // ATTR_CMNEXT_PRIVATESIZE
+          o.put64(S_ISREG(st.st_mode) ? static_cast<uint64_t>(st.st_blocks) * 512 : 0);
+          break;
+        case 0x10:   // ATTR_CMNEXT_LINKID
+        case 0x100:  // ATTR_CMNEXT_CLONEID
+          o.put64(static_cast<uint64_t>(st.st_ino));
+          break;
+        case 0x20:   // ATTR_CMNEXT_NOFIRMLINKPATH
+          o.ref(guest_path, strlen(guest_path) + 1);
+          break;
+        case 0x40:   // ATTR_CMNEXT_REALDEVID
+          o.put32(static_cast<uint32_t>(d::dev_from_linux(st.st_dev)));
+          break;
+        case 0x80: { // ATTR_CMNEXT_REALFSID
+          int32_t f[2] = {mnt.fsid, 0x1a};
+          o.put(f, 8);
+          break;
+        }
+        case 0x200: { // ATTR_CMNEXT_EXT_FLAGS
+          uint64_t ef = (is_dir && has_sync_root_xattr(host_path, fd, !nofollow)) ? 0x4ull /*EF_IS_SYNC_ROOT*/ : 0ull;
+          o.put64(ef);
+          break;
+        }
+        case 0x400:  // ATTR_CMNEXT_RECURSIVE_GENCOUNT
+          o.put64(0);
+          break;
       }
     }
   }
@@ -1322,7 +1406,8 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
           uint64_t left = a[3] - used;
           alignas(8) uint8_t rec[8192];
           Sys r = do_getattrlist(ch, cg, a[1], reinterpret_cast<uint64_t>(rec), sizeof rec - 8,
-                                 1 /*NOFOLLOW*/ | (a[4] & 0x8 /*FSOPT_PACK_INVAL_ATTRS*/));
+                                 1 /*NOFOLLOW*/ | (a[4] & (0x8 /*FSOPT_PACK_INVAL_ATTRS*/ |
+                                                           0x20 /*FSOPT_ATTR_CMN_EXTENDED*/)));
           uint32_t len = 0;
           memcpy(&len, rec, 4);
           // Records are 8-byte aligned and their length includes the padding (fts walks
@@ -1470,6 +1555,113 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     default:
       return false;
   }
+}
+
+Sys fsctl_call(int n, const uint64_t* a) {
+  uint32_t req = static_cast<uint32_t>(a[1]);
+  uint32_t len = (req >> 16) & 0x1FFF;
+  uint64_t data = a[2];
+  auto check_buf = [&](uint32_t need) -> int {
+    if (!data || !vm::range_in_guest(data, need)) return d::EFAULT_;
+    return 0;
+  };
+  switch (req) {
+    case 0x80044a48u:  // APFSIOC_SYNC_ROOT_SET_FLAG
+    case 0x40044a48u:  // APFSIOC_SYNC_ROOT_GET_FLAG
+    case 0x40084a4au:  // APFSIOC_GET_SYNC_ROOT_ID
+    case 0x40084a73u:  // APFSIOC_GET_SYNC_ROOT
+    case 0xc0284a20u:  // APFSIOC_GET_DIR_STATS
+    case 0x80084a02u:  // APFSIOC_MAINTAIN_DIR_STATS
+      break;
+    default:
+      ILOG(kMissing, "%s request %#x ('%c' %u, %u bytes): zeroes", bsd_name(n), req,
+           static_cast<char>((req >> 8) & 0xFF), req & 0xFF, len);
+      if ((req & 0x40000000u) && data && len) {
+        if (!vm::range_in_guest(data, len)) return Sys::fail(d::EFAULT_);
+        memset(gp<uint8_t>(data), 0, len);
+      }
+      return Sys::ok();
+  }
+
+  char hp[path::kMax], gpth_resolved[path::kMax];
+  struct stat st{};
+  int fd = -1;
+  bool follow = true;
+  if (n == B_ffsctl) {
+    fd = static_cast<int>(a[0]);
+    if (int e = fd_guest_path(fd, gpth_resolved)) return Sys::fail(e);
+    if (fstat(fd, &st) != 0) return Sys::fail(d::err(errno));
+    if (int e = path::resolve(gpth_resolved, true, hp)) return Sys::fail(e);
+  } else {
+    const char* gpth = gstr(a[0]);
+    if (!gpth) return Sys::fail(d::EFAULT_);
+    follow = (a[3] & 1 /*FSOPT_NOFOLLOW*/) == 0;
+    if (int e = at_path(d::AT_FDCWD_, gpth, follow, hp, gpth_resolved)) return Sys::fail(e);
+    int sr = follow ? stat(hp, &st) : lstat(hp, &st);
+    if (sr != 0) return Sys::fail(d::err(errno));
+  }
+
+  switch (req) {
+    case 0x80044a48u: {  // APFSIOC_SYNC_ROOT_SET_FLAG
+      if (int e = check_buf(4)) return Sys::fail(e);
+      if (!S_ISDIR(st.st_mode)) return Sys::fail(d::ENOTDIR_);
+      uint32_t flag = 0;
+      memcpy(&flag, gp<uint8_t>(data), 4);
+      if (flag) {
+        uint32_t v = 1;
+        int r = fd >= 0 ? fsetxattr(fd, kSyncRootXattr, &v, sizeof v, 0)
+                        : lsetxattr(hp, kSyncRootXattr, &v, sizeof v, 0);
+        if (r != 0) return Sys::fail(d::err(errno));
+      } else {
+        int r = fd >= 0 ? fremovexattr(fd, kSyncRootXattr)
+                        : lremovexattr(hp, kSyncRootXattr);
+        if (r != 0 && errno != ENODATA && errno != ENOENT) return Sys::fail(d::err(errno));
+      }
+      return Sys::ok();
+    }
+    case 0x40044a48u: {  // APFSIOC_SYNC_ROOT_GET_FLAG
+      if (int e = check_buf(4)) return Sys::fail(e);
+      uint32_t flag = (S_ISDIR(st.st_mode) && has_sync_root_xattr(hp, fd, follow)) ? 1u : 0u;
+      memcpy(gp<uint8_t>(data), &flag, 4);
+      return Sys::ok();
+    }
+    case 0x40084a4au:    // APFSIOC_GET_SYNC_ROOT_ID
+    case 0x40084a73u: {  // APFSIOC_GET_SYNC_ROOT
+      if (int e = check_buf(8)) return Sys::fail(e);
+      uint64_t root_id = find_sync_root_inode(gpth_resolved);
+      memcpy(gp<uint8_t>(data), &root_id, 8);
+      return Sys::ok();
+    }
+    case 0xc0284a20u: {  // APFSIOC_GET_DIR_STATS
+      if (int e = check_buf(40)) return Sys::fail(e);
+      struct DirStats {
+        uint64_t num_children;
+        uint64_t total_size;
+        uint64_t chained_key;
+        uint64_t gen_count;
+        uint64_t reserved;
+      } ds{};
+      if (S_ISDIR(st.st_mode)) {
+        if (DIR* dd = opendir(hp)) {
+          int dfd = dirfd(dd);
+          while (dirent* e = readdir(dd)) {
+            if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+            ++ds.num_children;
+            struct stat est{};
+            if (fstatat(dfd, e->d_name, &est, AT_SYMLINK_NOFOLLOW) == 0 && S_ISREG(est.st_mode))
+              ds.total_size += static_cast<uint64_t>(est.st_size);
+          }
+          closedir(dd);
+        }
+        ds.gen_count = 1;
+      }
+      memcpy(gp<uint8_t>(data), &ds, sizeof ds);
+      return Sys::ok();
+    }
+    case 0x80084a02u:  // APFSIOC_MAINTAIN_DIR_STATS
+      return Sys::ok();
+  }
+  return Sys::ok();
 }
 
 }  // namespace idroid::trap

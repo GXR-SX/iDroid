@@ -385,6 +385,36 @@ int main() {
     close(ctl);
   }
 
+  // Non-loopback UDP 443 connect and connectx must fail immediately with ENETUNREACH
+  // so HTTP/3 / QUIC falls back to TCP cleanly, while loopback UDP 443 stays allowed.
+  {
+    constexpr int kDarwinENetUnreach = 51;
+    auto u = call(B_socket, {2 /*AF_INET*/, SOCK_DGRAM, 0});
+    int ufd = int(u.v0);
+    check("UDP socket for QUIC block test", !u.err && ufd >= 0);
+    if (ufd >= 0) {
+      darwin_in(kAddr, htons(443), htonl(0x01010101u));
+      auto rc = call(B_connect, {static_cast<uint64_t>(ufd), G(kAddr), 16});
+      check("connect UDP 443 non-loopback returns ENETUNREACH", rc.err == kDarwinENetUnreach);
+
+      struct Endpoints {
+        uint32_t srcif;
+        uint64_t src;
+        uint32_t src_len;
+        uint64_t dst;
+        uint32_t dst_len;
+      } ep{0, 0, 0, G(kAddr), 16};
+      memcpy(gmem + kData, &ep, sizeof ep);
+      auto rcx = call(B_connectx, {static_cast<uint64_t>(ufd), G(kData), 0, 0, 0, 0, 0, 0});
+      check("connectx UDP 443 non-loopback returns ENETUNREACH", rcx.err == kDarwinENetUnreach);
+
+      darwin_in(kAddr, htons(443), htonl(INADDR_LOOPBACK));
+      auto rl = call(B_connect, {static_cast<uint64_t>(ufd), G(kAddr), 16});
+      check("connect UDP 443 loopback not blocked by QUIC filter", rl.err != kDarwinENetUnreach);
+      close(ufd);
+    }
+  }
+
   if (failures) {
     fprintf(stderr, "socktest: %d failed\n", failures);
     return 1;
