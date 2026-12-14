@@ -6775,6 +6775,16 @@ hook_nserror_init(__attribute__((ns_consumed)) id self, SEL _cmd, id domain, NSI
 				    strstr(ds, "Alert") != NULL || strstr(ds, "XPC") != NULL ||
 				    strstr(ds, "AMS") != NULL || strstr(ds, "Mach") != NULL ||
 				    (strcmp(ds, "NSPOSIXErrorDomain") == 0 && code != 2));
+			} else if (g_is_preferences) {
+				emit = (strstr(ds, "AA") != NULL || strstr(ds, "AK") != NULL ||
+				    strstr(ds, "Auth") != NULL || strstr(ds, "FM") != NULL ||
+				    strstr(ds, "Find") != NULL || strstr(ds, "CDP") != NULL ||
+				    strstr(ds, "AMS") != NULL || strstr(ds, "CFNetwork") != NULL ||
+				    strstr(ds, "Network") != NULL || strstr(ds, "NE") != NULL ||
+				    (strcmp(ds, "NSURLErrorDomain") == 0 && code != -999) ||
+				    strcmp(ds, "NSOSStatusErrorDomain") == 0 ||
+				    (strcmp(ds, "NSCocoaErrorDomain") == 0 && code != 4 && code != 260 && code != 516) ||
+				    (strcmp(ds, "NSPOSIXErrorDomain") == 0 && code != 2 && code != 17));
 			}
 		}
 		if (emit && __atomic_fetch_add(&g_nserror_diag_cnt, 1u, __ATOMIC_RELAXED) < 128u) {
@@ -6830,7 +6840,7 @@ static void
 rw_install_nserror_diag_hooks(void)
 {
 	static bool done_err = false;
-	bool want = g_is_fp_diag_only || g_is_akd || strcmp(g_proc, "bird") == 0 ||
+	bool want = g_is_fp_diag_only || g_is_akd || g_is_preferences || strcmp(g_proc, "bird") == 0 ||
 	    g_is_accountsd || g_is_appstore || g_is_appstored || g_is_ams_ui_proc ||
 	    g_is_authkit_ui || strcmp(g_proc, "amsaccountsd") == 0 ||
 	    strcmp(g_proc, "itunesstored") == 0;
@@ -16440,6 +16450,7 @@ redwood_store26_init(void)
 		return;
 	}
 	if (g_is_preferences) {
+		rw_install_nserror_diag_hooks();
 		rw_install_all_objc_hooks();
 		if (rw_store_should_log_boot_banner(false, false, g_store_verbose)) {
 			rw_format_boot_hooks(hooks_buf, sizeof(hooks_buf));
