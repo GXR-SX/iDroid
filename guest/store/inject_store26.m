@@ -82,6 +82,8 @@ static char g_proc[64] = "unknown";
 static NSString *g_storefront = nil;
 static bool g_is_appstore = false;
 static bool g_is_appstored = false;
+static bool g_is_ams_ui_proc = false;
+static bool g_is_authkit_ui = false;
 static bool g_is_store_proc = false;
 static bool g_is_accountsd = false;
 static bool g_is_appleaccountd = false;
@@ -3698,6 +3700,42 @@ rw_log_tee_appstored(const char *line, size_t len)
 	pthread_mutex_unlock(&g_store_log_mu);
 }
 
+#define RW_APPSTORE_DIAG_LOG_PATH "/private/var/tmp/appstore_diag.log"
+#define RW_APPSTORE_DIAG_MAX_BYTES 131072LL
+
+static pthread_mutex_t g_appstore_diag_mu = PTHREAD_MUTEX_INITIALIZER;
+static NSUncaughtExceptionHandler *g_prev_uncaught_handler = NULL;
+static volatile int g_uncaught_installed = 0;
+
+static bool
+rw_store_should_tee_appstore_diag(void)
+{
+	return g_is_appstore || g_is_ams_ui_proc || g_is_authkit_ui ||
+	    strcmp(g_proc, "amsaccountsd") == 0 ||
+	    strcmp(g_proc, "amsengagementd") == 0 ||
+	    strcmp(g_proc, "storekitd") == 0 ||
+	    strcmp(g_proc, "itunesstored") == 0;
+}
+
+static void
+rw_appstore_diag_append(const char *line, size_t len)
+{
+	if (!rw_store_should_tee_appstore_diag() || line == NULL || len == 0u) {
+		return;
+	}
+	pthread_mutex_lock(&g_appstore_diag_mu);
+	int fd = rw_open_retry(RW_APPSTORE_DIAG_LOG_PATH,
+	    O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0644);
+	if (fd >= 0) {
+		struct stat st;
+		if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size < RW_APPSTORE_DIAG_MAX_BYTES) {
+			rw_write_all_fd(fd, line, len);
+		}
+		close(fd);
+	}
+	pthread_mutex_unlock(&g_appstore_diag_mu);
+}
+
 static void
 rw_log(const char *fmt, ...)
 {
@@ -3734,6 +3772,43 @@ rw_log(const char *fmt, ...)
 	}
 	if (g_is_appstored) {
 		rw_log_tee_appstored(line, (size_t)n);
+	} else {
+		rw_appstore_diag_append(line, (size_t)n);
+	}
+}
+
+static void
+rw_store_uncaught_exception(NSException *exception)
+{
+	const char *ename = (exception != nil && exception.name.UTF8String != NULL)
+	    ? exception.name.UTF8String : "(nil)";
+	const char *ereason = (exception != nil && exception.reason.UTF8String != NULL)
+	    ? exception.reason.UTF8String : "(nil)";
+	rw_log("redwood_store[%s]: UNCAUGHT NSException name=%.80s reason=%.240s\n",
+	    g_proc, ename, ereason);
+	NSArray<NSString *> *syms = exception != nil ? exception.callStackSymbols : nil;
+	NSUInteger cnt = syms.count;
+	if (cnt > 12u) {
+		cnt = 12u;
+	}
+	for (NSUInteger i = 0u; i < cnt; i++) {
+		const char *s = syms[i].UTF8String != NULL ? syms[i].UTF8String : "";
+		rw_log("redwood_store[%s]:   frame[%lu]=%.240s\n", g_proc, (unsigned long)i, s);
+	}
+	if (g_prev_uncaught_handler != NULL) {
+		g_prev_uncaught_handler(exception);
+	}
+}
+
+static void
+rw_install_store_crash_diag(void)
+{
+	if (!(g_is_appstore || g_is_ams_ui_proc || g_is_authkit_ui)) {
+		return;
+	}
+	if (__atomic_exchange_n(&g_uncaught_installed, 1, __ATOMIC_ACQ_REL) == 0) {
+		g_prev_uncaught_handler = NSGetUncaughtExceptionHandler();
+		NSSetUncaughtExceptionHandler(rw_store_uncaught_exception);
 	}
 }
 
@@ -4019,6 +4094,14 @@ rw_sapd_sign(NSData *data)
 		rw_cb_ok(&g_sapd_cb_mu, &g_sapd_cb);
 	} else {
 		rw_cb_fail(&g_sapd_cb_mu, &g_sapd_cb, 2000LL, 16000LL);
+	}
+	if ((status != 200 || body.length == 0) &&
+	    (g_is_appstored || rw_store_should_tee_appstore_diag())) {
+		static uint32_t g_sapd_fail_log_cnt = 0u;
+		if (__atomic_fetch_add(&g_sapd_fail_log_cnt, 1u, __ATOMIC_RELAXED) < 4u) {
+			rw_log("redwood_store[%s]: sapd /sign unavailable (http=%ld len=%lu)\n",
+			    g_proc, status, (unsigned long)body.length);
+		}
 	}
 	return (status == 200 && body.length > 0) ? body : nil;
 }
@@ -5596,6 +5679,8 @@ static void rw_dd_capture_request_headers(id req);
 static void rw_dd_capture_response_cookies(id result);
 
 /* Capture storefront apiToken (non-accountsd) or rewrite accountsd /auth/v1/native on AMSURLSession */
+static uint32_t g_store_ams_url_log_cnt = 0u;
+static uint32_t g_store_ams_ok_log_cnt = 0u;
 static void (*orig_sess_create)(id, SEL, id, unsigned long long, id, id, id);
 static void
 hook_sess_create(id self, SEL _cmd, id req, unsigned long long sp, id activity, id h1, id h2)
@@ -5618,8 +5703,13 @@ hook_sess_create(id self, SEL _cmd, id req, unsigned long long sp, id activity, 
 			want_dd_cap = true;
 		}
 	}
-	if ((want_api_tok || want_dd_cap) && h2 != nil) {
+	bool want_diag = (g_is_appstore || g_is_ams_ui_proc ||
+	    strcmp(g_proc, "amsaccountsd") == 0 ||
+	    strcmp(g_proc, "amsengagementd") == 0);
+	if ((want_api_tok || want_dd_cap || want_diag) && h2 != nil) {
 		void (^origDone)(id, id) = [(void (^)(id, id))h2 copy];
+		NSString *hostCopy = [u.host copy];
+		NSString *pathCopy = [u.path copy];
 		void (^wrapped)(id, id) = ^(id result, id error) {
 			if (want_api_tok && result != nil && [result respondsToSelector:sel_registerName("data")]) {
 				NSData *d = ((NSData *(*)(id, SEL))objc_msgSend)(result, sel_registerName("data"));
@@ -5627,6 +5717,34 @@ hook_sess_create(id self, SEL _cmd, id req, unsigned long long sp, id activity, 
 			}
 			if (want_dd_cap && result != nil) {
 				rw_dd_capture_response_cookies(result);
+			}
+			if (want_diag) {
+				long http_st = 0L;
+				id resp = (result != nil && [result respondsToSelector:sel_registerName("response")])
+				    ? ((id (*)(id, SEL))objc_msgSend)(result, sel_registerName("response")) : nil;
+				if ([resp isKindOfClass:[NSHTTPURLResponse class]]) {
+					http_st = (long)[(NSHTTPURLResponse *)resp statusCode];
+				}
+				NSError *errObj = [error isKindOfClass:[NSError class]] ? (NSError *)error : nil;
+				if (errObj != nil || http_st != 200L) {
+					if (__atomic_fetch_add(&g_store_ams_url_log_cnt, 1u, __ATOMIC_RELAXED) < 40u) {
+						const char *edom = errObj != nil && errObj.domain.UTF8String != NULL
+						    ? errObj.domain.UTF8String : "none";
+						long ecode = errObj != nil ? (long)errObj.code : 0L;
+						const char *edesc = errObj != nil && errObj.localizedDescription.UTF8String != NULL
+						    ? errObj.localizedDescription.UTF8String : "";
+						rw_log("redwood_store[%s]: AMSURL %s%s -> http=%ld err=%s:%ld %.120s\n",
+						    g_proc,
+						    hostCopy.UTF8String != NULL ? hostCopy.UTF8String : "(nil)",
+						    pathCopy.UTF8String != NULL ? pathCopy.UTF8String : "",
+						    http_st, edom, ecode, edesc);
+					}
+				} else if (__atomic_fetch_add(&g_store_ams_ok_log_cnt, 1u, __ATOMIC_RELAXED) < 8u) {
+					rw_log("redwood_store[%s]: AMSURL %s%s -> http=200\n",
+					    g_proc,
+					    hostCopy.UTF8String != NULL ? hostCopy.UTF8String : "(nil)",
+					    pathCopy.UTF8String != NULL ? pathCopy.UTF8String : "");
+				}
 			}
 			origDone(result, error);
 		};
@@ -5664,6 +5782,11 @@ hook_fetch_media_token(id self, SEL _cmd)
 		if (result != nil) {
 			((void (*)(id, SEL, id))objc_msgSend)(ours, sel_registerName("finishWithResult:"), result);
 		} else {
+			NSError *errObj = [error isKindOfClass:[NSError class]] ? (NSError *)error : nil;
+			rw_log("redwood_store[AppStore]: fetchMediaToken orig failed err=%s:%ld %.120s\n",
+			    errObj != nil && errObj.domain.UTF8String ? errObj.domain.UTF8String : "none",
+			    errObj != nil ? (long)errObj.code : 0L,
+			    errObj != nil && errObj.localizedDescription.UTF8String ? errObj.localizedDescription.UTF8String : "");
 			/* Wait up to 12s on condvar (monotonic relative on Apple) for storefront apiToken */
 			dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
 				int64_t end_ms = rw_monotonic_ms() + 12000LL;
@@ -5700,8 +5823,10 @@ hook_fetch_media_token(id self, SEL _cmd)
 				if (!((BOOL (*)(id, SEL))objc_msgSend)(ours, sel_registerName("isFinished"))) {
 					id made = rw_make_media_token();
 					if (made != nil) {
+						rw_log("redwood_store[AppStore]: fetchMediaToken -> apiToken fallback OK\n");
 						((void (*)(id, SEL, id))objc_msgSend)(ours, sel_registerName("finishWithResult:"), made);
 					} else if ([ours respondsToSelector:sel_registerName("finishWithError:")]) {
+						rw_log("redwood_store[AppStore]: fetchMediaToken -> fallback 301 unavailable\n");
 						NSError *ferr = [error isKindOfClass:[NSError class]]
 						    ? (NSError *)error
 						    : [NSError errorWithDomain:@"AMSErrorDomain"
@@ -14914,6 +15039,11 @@ redwood_store26_init(void)
 
 	g_is_appstore = (strcmp(g_proc, "AppStore") == 0);
 	g_is_appstored = (strcmp(g_proc, "appstored") == 0);
+	g_is_ams_ui_proc = (strcmp(g_proc, "AMSUIAuthenticationViewService") == 0 ||
+	    strcmp(g_proc, "AMSEngagementViewService") == 0 ||
+	    strcmp(g_proc, "StoreKitUIService") == 0 ||
+	    strcmp(g_proc, "StoreKitUISceneService") == 0);
+	g_is_authkit_ui = (strcmp(g_proc, "AuthKitUIService") == 0);
 	if (g_is_appstored) {
 		rw_store_log_reset_on_boot();
 	}
@@ -15010,7 +15140,7 @@ redwood_store26_init(void)
 		}
 		return;
 	}
-	g_is_store_proc = g_is_appstore || g_is_accountsd ||
+	g_is_store_proc = g_is_appstore || g_is_accountsd || g_is_ams_ui_proc ||
 	    strcmp(g_proc, "appstored") == 0 ||
 	    strcmp(g_proc, "amsaccountsd") == 0 ||
 	    strcmp(g_proc, "amsengagementd") == 0 ||
@@ -15021,13 +15151,14 @@ redwood_store26_init(void)
 		rw_load_storefront();
 	}
 	g_needs_kc_compat = g_is_akd || g_is_accountsd || g_is_appleaccountd ||
-	    g_is_appstore ||
+	    g_is_appstore || g_is_ams_ui_proc || g_is_authkit_ui ||
 	    strcmp(g_proc, "itunesstored") == 0 ||
 	    strcmp(g_proc, "appstored") == 0 ||
 	    strcmp(g_proc, "amsaccountsd") == 0 ||
 	    strcmp(g_proc, "amsengagementd") == 0 ||
 	    strcmp(g_proc, "storekitd") == 0;
 
+	rw_install_store_crash_diag();
 	rw_install_all_objc_hooks();
 	if (g_wants_vfx) {
 		try_hook_metal_vfx();
@@ -15035,7 +15166,8 @@ redwood_store26_init(void)
 	install_akd_kc_hooks();
 	install_fp_ipc_hooks();
 	install_store_compat_mg_hooks();
-	if (rw_store_should_log_boot_banner(g_is_appstored, g_is_appstore, g_store_verbose)) {
+	if (rw_store_should_log_boot_banner(g_is_appstored, g_is_appstore, g_store_verbose) ||
+	    rw_store_should_tee_appstore_diag()) {
 		rw_format_boot_hooks(hooks_buf, sizeof(hooks_buf));
 		rw_log("redwood_store[%s]: loaded (store=%d appstore=%d akd=%d kc=%d sf=%s hooks=%s)\n",
 		    g_proc, g_is_store_proc ? 1 : 0, g_is_appstore ? 1 : 0, g_is_akd ? 1 : 0,
