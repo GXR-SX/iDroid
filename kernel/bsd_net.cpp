@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <climits>
 #include <cstdio>
 #include <cstring>
 #include <memory>
@@ -36,6 +37,7 @@
 #include "log.h"
 #include "proc.h"
 #include "torch.h"
+#include "wifi.h"
 #include "memobj.h"
 #include "path.h"
 #include "shm.h"
@@ -558,6 +560,7 @@ void handle_message(CtlSocket& s, const uint8_t* data, size_t len) {
 }
 
 }  // namespace ntstat
+}  // namespace
 
 // Local datagram sockets. Darwin puts a datagram straight into its receiver's buffer: where
 // that is full, the send fails at once with ENOBUFS, blocking socket or not (the datagram is
@@ -567,10 +570,12 @@ void handle_message(CtlSocket& s, const uint8_t* data, size_t len) {
 bool local_dgram(int fd) {
   int v = 0;
   socklen_t n = sizeof v;
-  if (getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &v, &n) != 0 || v != AF_UNIX) return false;
+  if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &v, &n) != 0 || v != SOCK_DGRAM) return false;
   n = sizeof v;
-  return getsockopt(fd, SOL_SOCKET, SO_TYPE, &v, &n) == 0 && v == SOCK_DGRAM;
+  return getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &v, &n) == 0 && v == AF_UNIX;
 }
+
+namespace {
 
 // A send's result: a full local datagram receiver is ENOBUFS (local_dgram()).
 Sys sent(bool dgram, long r) {
@@ -1156,6 +1161,13 @@ Sys open_socket(int domain, int type, int protocol) {
   if (domain == 17) return open_route_socket(type);  // Darwin PF_ROUTE
   // PF_SYSTEM: configd needs an event socket even when no events arrive.
   if (domain == 32 && protocol == 1) {
+    if (wifi::enabled()) {
+      int fd = wifi::open_kev_socket();
+      if (fd >= 0) {
+        set_inert_ctl(fd, false);
+        return Sys::ok(fd);
+      }
+    }
     int fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
     if (fd >= 0) set_inert_ctl(fd, false);
     return host(fd);
@@ -1259,51 +1271,107 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
   }
   const bool out_if = get && level == IPPROTO_IP && opt == kIpOutIf;
   bool nosigpipe = false;
-  bool policy = false;    // advisory Darwin options: set is accepted, get answers 0 int
-  bool zero_blob = false; // variable-size advisory blobs (e.g. NECP UUID/attributes)
-  bool nread = false;     // SO_NREAD -> FIONREAD
-  bool tcp_info = false;  // TCP_INFO / TCP_CONNECTION_INFO
+  bool policy = false;        // advisory int Darwin options: set is accepted, get answers 0
+  bool uuid_policy = false;   // NECP / delegation uuid_t (16-byte) options
+  bool bytes_policy = false;  // variable-length NECP attributes option
+  bool tcp_info = false;      // TCP_INFO / TCP_CONNECTION_INFO
   bool is_timeval = false;
+  bool is_linger_ticks = false;  // Darwin SO_LINGER (0x80): 1/100 s ticks <-> Linux seconds
+  bool is_linger_sec = false;    // Darwin SO_LINGER_SEC (0x1080): seconds
+  unsigned long ioctl_q = 0;  // FIONREAD / TIOCOUTQ for SO_NREAD / SO_NWRITE
   if (level == 0xffff) {
+    // Darwin SOL_SOCKET option numbers (XNU bsd/sys/socket.h & bsd/sys/socket_private.h).
+    constexpr int kSoReuseAddr = 0x0004;
+    constexpr int kSoKeepAlive = 0x0008;
+    constexpr int kSoBroadcast = 0x0020;
+    constexpr int kSoLinger = 0x0080;
+    constexpr int kSoOobInline = 0x0100;
+    constexpr int kSoReusePort = 0x0200;
+    constexpr int kSoSndBuf = 0x1001;
+    constexpr int kSoRcvBuf = 0x1002;
+    constexpr int kSoSndLowat = 0x1003;
+    constexpr int kSoRcvLowat = 0x1004;
+    constexpr int kSoSndTimeo = 0x1005;
+    constexpr int kSoRcvTimeo = 0x1006;
+    constexpr int kSoError = 0x1007;
+    constexpr int kSoType = 0x1008;
+    constexpr int kSoNread = 0x1020;
+    constexpr int kSoNoSigPipe = 0x1022;
+    constexpr int kSoNoAddrErr = 0x1023;
+    constexpr int kSoNwrite = 0x1024;
+    constexpr int kSoLingerSec = 0x1080;
+    constexpr int kSoRestrictions = 0x1081;
+    constexpr int kSoTrafficClass = 0x1086;
+    constexpr int kSoRecvTrafficClass = 0x1087;
+    constexpr int kSoOpportunistic = 0x1102;
+    constexpr int kSoRecvAnyIf = 0x1104;
+    constexpr int kSoTrafficMgtBackground = 0x1105;
+    constexpr int kSoDelegated = 0x1107;
+    constexpr int kSoDelegatedUuid = 0x1108;
+    constexpr int kSoNecpAttributes = 0x1109;
+    constexpr int kSoNecpClientUuid = 0x1111;
+    constexpr int kSoExtBkIdle = 0x1114;
+    constexpr int kSoNetServiceType = 0x1116;
+    constexpr int kSoNetSvcMarkingLevel = 0x1119;
+    constexpr int kSoNecpListenUuid = 0x1120;
+    constexpr int kSoNoWakeFromSleep = 0x10000;
+    constexpr int kSoNoApnFallbk = 0x20000;
     level = SOL_SOCKET;
     switch (opt) {
-      case 4: opt = SO_REUSEADDR; break;
-      case 8: opt = SO_KEEPALIVE; break;
-      case 0x20: opt = SO_BROADCAST; break;
-      case 0x200: opt = SO_REUSEPORT; break;
-      case 0x1001: opt = SO_SNDBUF; break;
-      case 0x1002: opt = SO_RCVBUF; break;
-      case 0x1005: opt = SO_SNDTIMEO; is_timeval = true; break;
-      case 0x1006: opt = SO_RCVTIMEO; is_timeval = true; break;
-      case 0x1007: opt = SO_ERROR; break;
-      case 0x1008: opt = SO_TYPE; break;
-      case 0x1020:
+      case kSoReuseAddr: opt = SO_REUSEADDR; break;
+      case kSoKeepAlive: opt = SO_KEEPALIVE; break;
+      case kSoBroadcast: opt = SO_BROADCAST; break;
+      case kSoLinger: opt = SO_LINGER; is_linger_ticks = true; break;
+      case kSoLingerSec: opt = SO_LINGER; is_linger_sec = true; break;
+      case kSoOobInline: opt = SO_OOBINLINE; break;
+      case kSoReusePort: opt = SO_REUSEPORT; break;
+      case kSoSndBuf: opt = SO_SNDBUF; break;
+      case kSoRcvBuf: opt = SO_RCVBUF; break;
+      case kSoSndLowat: opt = SO_SNDLOWAT; break;
+      case kSoRcvLowat: opt = SO_RCVLOWAT; break;
+      case kSoSndTimeo: opt = SO_SNDTIMEO; is_timeval = true; break;
+      case kSoRcvTimeo: opt = SO_RCVTIMEO; is_timeval = true; break;
+      case kSoError: opt = SO_ERROR; break;
+      case kSoType: opt = SO_TYPE; break;
+      case kSoNread:
         if (!get) return Sys::fail(d::ENOPROTOOPT_);
-        nread = true;
+        ioctl_q = FIONREAD;
         break;
-      case 0x1022:
+      case kSoNoSigPipe:
         if (!get) return Sys::ok();  // send uses MSG_NOSIGNAL
         nosigpipe = true;
         break;
-      // SO_RESTRICTIONS (interfaces a socket may not use) and SO_OPPORTUNISTIC (traffic
-      // that yields to others): Darwin's network policy, which the one interface here has
-      // nothing to apply to. lockdownd closes its listener where SO_RESTRICTIONS fails.
-      // Traffic class, QoS marking, sleep wake, and background/fallback hints are similarly
-      // advisory on the single Android network link.
-      case 0x1081: case 0x1083: case 0x1086: case 0x1087:
-      case 0x1102: case 0x1104: case 0x1105:
-      case 0x1113: case 0x1114: case 0x1115: case 0x1116: case 0x1117:
-      case 0x10000: case 0x20000:
+      case kSoNwrite:
+        if (!get) return Sys::fail(d::ENOPROTOOPT_);
+        ioctl_q = TIOCOUTQ;
+        break;
+      case kSoNoAddrErr:
+      case kSoRestrictions:
+      case 0x1083:
+      case kSoTrafficClass:
+      case kSoRecvTrafficClass:
+      case kSoOpportunistic:
+      case kSoRecvAnyIf:
+      case kSoTrafficMgtBackground:
+      case kSoDelegated:
+      case 0x1113:
+      case kSoExtBkIdle:
+      case 0x1115:
+      case kSoNetServiceType:
+      case 0x1117:
+      case kSoNetSvcMarkingLevel:
+      case kSoNoWakeFromSleep:
+      case kSoNoApnFallbk:
         if (!get) return Sys::ok();
         policy = true;
         break;
-      case 0x1109:  // SO_NECP_ATTRIBUTES
-      case 0x1111:  // SO_NECP_CLIENTUUID
-        if (!get) {
-          if (a[4] && !vm::range_in_guest(a[3], a[4])) return Sys::fail(d::EFAULT_);
-          return Sys::ok();
-        }
-        zero_blob = true;
+      case kSoDelegatedUuid:
+      case kSoNecpClientUuid:
+      case kSoNecpListenUuid:
+        uuid_policy = true;
+        break;
+      case kSoNecpAttributes:
+        bytes_policy = true;
         break;
       default:
         ILOG(kMissing, "sockopt %s SOL_SOCKET opt %#x (%s)", get ? "get" : "set", opt, g_exe_path);
@@ -1368,6 +1436,60 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
     ILOG(kMissing, "sockopt %s level %d opt %#x (%s)", get ? "get" : "set", level, opt, g_exe_path);
     return Sys::fail(d::ENOPROTOOPT_);
   }
+  if (is_linger_ticks || is_linger_sec) {
+    if (!get) {
+      if (a[4] != sizeof(linger)) return Sys::fail(d::EINVAL_);
+      if (!vm::range_in_guest(a[3], sizeof(linger))) return Sys::fail(d::EFAULT_);
+      linger l{};
+      memcpy(&l, gp<void>(a[3]), sizeof l);
+      if (l.l_onoff) {
+        if (l.l_linger < 0) return Sys::fail(d::EINVAL_);
+        if (is_linger_ticks && l.l_linger > 0) {
+          l.l_linger = (l.l_linger / 100) + ((l.l_linger % 100) ? 1 : 0);
+        }
+      } else {
+        l.l_linger = 0;
+      }
+      return host(setsockopt(fd, level, opt, &l, sizeof l));
+    }
+    if (!vm::range_in_guest(a[4], sizeof(socklen_t))) return Sys::fail(d::EFAULT_);
+    auto* len = gp<socklen_t>(a[4]);
+    if (*len < sizeof(linger)) return Sys::fail(d::EINVAL_);
+    if (!vm::range_in_guest(a[3], sizeof(linger))) return Sys::fail(d::EFAULT_);
+    linger l{};
+    socklen_t llen = sizeof l;
+    if (getsockopt(fd, level, opt, &l, &llen) < 0) return Sys::fail(d::err(errno));
+    if (is_linger_ticks && l.l_linger > 0) {
+      l.l_linger = l.l_linger > INT_MAX / 100 ? INT_MAX : l.l_linger * 100;
+    }
+    memcpy(gp<void>(a[3]), &l, sizeof l);
+    *len = sizeof l;
+    return Sys::ok();
+  }
+  if (uuid_policy) {
+    constexpr socklen_t kUuidSize = 16;
+    if (!get) {
+      if (a[4] != kUuidSize) return Sys::fail(d::EINVAL_);
+      if (!vm::range_in_guest(a[3], kUuidSize)) return Sys::fail(d::EFAULT_);
+      return Sys::ok();
+    }
+    if (!vm::range_in_guest(a[4], sizeof(socklen_t))) return Sys::fail(d::EFAULT_);
+    auto* len = gp<socklen_t>(a[4]);
+    if (*len < kUuidSize) return Sys::fail(d::EINVAL_);
+    if (!vm::range_in_guest(a[3], kUuidSize)) return Sys::fail(d::EFAULT_);
+    memset(gp<void>(a[3]), 0, kUuidSize);
+    *len = kUuidSize;
+    return Sys::ok();
+  }
+  if (bytes_policy) {
+    if (!get) {
+      if (a[4] && !vm::range_in_guest(a[3], a[4])) return Sys::fail(d::EFAULT_);
+      return Sys::ok();
+    }
+    if (!vm::range_in_guest(a[4], sizeof(socklen_t))) return Sys::fail(d::EFAULT_);
+    *gp<socklen_t>(a[4]) = 0;
+    return Sys::ok();
+  }
   // Darwin arm64 struct timeval has 32-bit tv_usec + 4-byte padding; Linux uses 64-bit tv_usec.
   struct DarwinTimeval { int64_t sec; int32_t usec; int32_t pad; };
   static_assert(sizeof(DarwinTimeval) == 16);
@@ -1398,12 +1520,11 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
   }
   if (!vm::range_in_guest(a[4], sizeof(socklen_t))) return Sys::fail(d::EFAULT_);
   auto* len = gp<socklen_t>(a[4]);
-  if (zero_blob || tcp_info) {
-    const socklen_t cap = tcp_info ? 512 : 4096;
-    const socklen_t out_len = std::min<socklen_t>(*len, cap);
+  if (tcp_info) {
+    const socklen_t out_len = std::min<socklen_t>(*len, 512);
     if (out_len && !vm::range_in_guest(a[3], out_len)) return Sys::fail(d::EFAULT_);
     if (out_len) memset(gp<void>(a[3]), 0, out_len);
-    if (tcp_info && out_len >= 1) {
+    if (out_len >= 1) {
       sockaddr_storage peer{};
       socklen_t size = sizeof peer;
       if (!getpeername(fd, reinterpret_cast<sockaddr*>(&peer), &size)) {
@@ -1413,17 +1534,17 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
     *len = out_len;
     return Sys::ok();
   }
-  if (out_if || nosigpipe || policy || nread || (level == SOL_SOCKET && opt == SO_ERROR)) {
+  if (out_if || nosigpipe || policy || ioctl_q || (level == SOL_SOCKET && opt == SO_ERROR)) {
     if (!vm::range_in_guest(a[3], sizeof(int))) return Sys::fail(d::EFAULT_);
     if (*len < sizeof(int)) return Sys::fail(d::EINVAL_);
     int value = 0;
     *len = sizeof value;
-    if (nosigpipe) {
+    if (ioctl_q) {
+      if (ioctl(fd, ioctl_q, &value) < 0) return Sys::fail(d::err(errno));
+    } else if (nosigpipe) {
       value = 1;
     } else if (policy) {
       value = 0;
-    } else if (nread) {
-      if (ioctl(fd, FIONREAD, &value) < 0) return Sys::fail(d::err(errno));
     } else if (out_if) {
       // Network.framework associates a connected socket with its NECP path.
       sockaddr_storage peer{};
@@ -1461,6 +1582,7 @@ struct NecpState {
   size_t nflows = 0;
   bool signalled = false;
   bool up = false;
+  uint32_t source = 0;  // the IPv4 source address the clients last heard of
   NecpClient client[4096];
   NecpFlow flow[16384];
   std::span<NecpClient> clients() { return {client, nclients.load()}; }
@@ -1543,12 +1665,17 @@ void stop_unused_route_watch() {
 }
 
 void refresh_route() {
-  bool up = net_ipv4_route();
+  const uint32_t source = net_ipv4_source();
+  const bool up = source != 0;
   for (auto& desc : g_necp) {
     auto& state = *desc.state;
     shm::Hold hold(state.lock);
-    if (up == state.up) continue;
+    // A VPN can take the default path without it going down: the route stays up
+    // while its source address changes. Compare that too, so clients re-evaluate
+    // their flows instead of keeping the old path.
+    if (up == state.up && source == state.source) continue;
     state.up = up;
+    state.source = source;
     for (auto& c : state.clients()) c.read = false;
     state.sync(desc.fds.front().number);
   }
@@ -1708,8 +1835,8 @@ Sys necp_action(const uint64_t* a) {
   state.sync(fd);
   return result;
 }
-// Minimal RFC 1035 IPv4 A-record resolver against /etc/resolv.conf for plain Linux hosts
-// (where Android's /dev/socket/dnsproxyd does not exist and static glibc NSS is unavailable).
+// Minimal RFC 1035 IPv4 A-record fallback for an unreachable Android resolver socket
+// or a plain Linux host without that socket and without static glibc NSS.
 void resolve4_linux_dns(const char* name, size_t name_len, uint8_t* out, size_t cap, size_t* len) {
   // A fully qualified name can have a final dot after its 253 characters.
   if (name_len && name[name_len - 1] == '.') --name_len;
@@ -1764,31 +1891,27 @@ void resolve4_linux_dns(const char* name, size_t name_len, uint8_t* out, size_t 
       ++nservers;
     }
   };
-  // The app publishes the default network's DNS servers (NetworkLink): on Android the
-  // resolver socket above is not connectable from an app UID, and there is no
-  // /etc/resolv.conf, so these are the only usable servers on phones. The companion
-  // app change withholds this file's servers while Private DNS is active on the
-  // default network, so strict Private DNS never falls back to plaintext UDP here.
-  {
-    char pathbuf[path::kMax + 32];
-    snprintf(pathbuf, sizeof pathbuf, "%s/../network-dns", path::root());
-    if (FILE* f = fopen(pathbuf, "r")) {
-      char line[128];
+  // An empty app-published list also carries policy (offline or Private DNS).
+  // Only a standalone root without the app's file uses /etc/resolv.conf.
+  char dns_path[path::kMax + 32];
+  snprintf(dns_path, sizeof dns_path, "%s/../network-dns", path::root());
+  if (FILE* f = fopen(dns_path, "r")) {
+    char line[128];
+    while (nservers < 4 && fgets(line, sizeof line, f)) {
+      char ip[96];
+      if (sscanf(line, " %95s", ip) == 1) add_server(ip);
+    }
+    fclose(f);
+  } else if (errno == ENOENT) {
+    if (FILE* f = fopen("/etc/resolv.conf", "r")) {
+      char line[256];
       while (nservers < 4 && fgets(line, sizeof line, f)) {
         char ip[96];
-        if (sscanf(line, " %95s", ip) == 1) add_server(ip);
+        if (sscanf(line, " nameserver %95s", ip) != 1) continue;
+        add_server(ip);
       }
       fclose(f);
     }
-  }
-  if (FILE* f = fopen("/etc/resolv.conf", "r")) {
-    char line[256];
-    while (nservers < 4 && fgets(line, sizeof line, f)) {
-      char ip[96];
-      if (sscanf(line, " nameserver %95s", ip) != 1) continue;
-      add_server(ip);
-    }
-    fclose(f);
   }
   if (nservers == 0) return;
 
@@ -1902,6 +2025,18 @@ bool net_route_fd(int fd) {
          !memcmp(&local, &peer, len);
 }
 
+// write and writev are sends too. Keep the whole vector in one datagram and
+// leave the descriptor's blocking mode alone for reads and other holders.
+Sys net_dgram_write(int fd, iovec* iov, int count) {
+  msghdr msg{};
+  msg.msg_iov = iov;
+  msg.msg_iovlen = count;
+  constexpr int flags = MSG_DONTWAIT | MSG_NOSIGNAL;
+  long r = sendmsg(fd, &msg, flags);
+  if (r < 0 && net_lo_reconnect(fd)) r = sendmsg(fd, &msg, flags);
+  return sent(true, r);
+}
+
 // A network-v4 file can outlive its publisher, e.g. a standalone guest
 // running against the app root. Check even when inotify is available.
 void necp_route_tick() {
@@ -1951,6 +2086,7 @@ Sys net_ctl_write(int fd, const void* buf, size_t len) {
 void net_fd_closed(int fd) {
   set_inert_ctl(fd, false);
   ctl_close(fd);
+  wifi::on_fd_closed(fd);
   if (!g_has_necp) return;
   std::lock_guard<std::mutex> lock(g_necp_lock);
   if (fd == g_route_source) {

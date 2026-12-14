@@ -723,19 +723,38 @@ func jobCmd(args []string) error {
 	// install. The disabled overrides first, then the cache, which is made again from .orig
 	// with iDroid's jobs in it and stamped only once written (pruneLaunchdCache does nothing
 	// where the stamp is this version): a step that fails leaves the next run to finish it.
+	if err := stageSystemApps(*root); err != nil {
+		return err
+	}
 	if err := disableDaemons(filepath.Join(*root, "private/var/db/com.apple.xpc.launchd"), isWatch(*root)); err != nil {
 		return err
 	}
 	if err := pruneLaunchdCache(*root); err != nil {
 		return err
 	}
-	if err := refreshWatchCachePatches(*root); err != nil {
+	if err := refreshCachePatches(*root); err != nil {
+		return err
+	}
+	if err := refreshSoftPacga(*root, pacgaByCore); err != nil {
 		return err
 	}
 	if !isWatch(*root) {
 		if err := ensureStorePaths(*root); err != nil {
 			return err
 		}
+		// Wi-Fi registration can retry next boot. A damaged preferences
+		// file must not prevent DNS registration or the CPU overlay refresh.
+		if err := syncWifiService(*root, true); err != nil {
+			fmt.Fprintf(os.Stderr, "fwprep: cannot refresh Wi-Fi service: %v\n", err)
+		}
 	}
-	return ensureOwnJobs(*root)
+	if err := ensureOwnJobs(*root); err != nil {
+		return err
+	}
+	if err := saveCPUOverlay(filepath.Join(*root, "private/preboot/Cryptexes/OS", iosCacheDir)); err != nil {
+		return err
+	}
+	// The app runs this before every boot.
+	clearSetAside(*root)
+	return nil
 }
