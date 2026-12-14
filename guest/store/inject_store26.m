@@ -4385,7 +4385,7 @@ rw_sapd_make_async_promise(id data, id (^fallbackBlock)(void), const char *label
 	[req setValue:@"application/octet-stream" forHTTPHeaderField:@"Content-Type"];
 
 	NSUInteger inLen = payload.length;
-	void (^fb)(void) = [fallbackBlock copy];
+	id (^fb)(void) = [fallbackBlock copy];
 	rw_sapd_sign_async_step(req, 0, ^(NSData *sig, long status) {
 		if (sig.length > 0) {
 			rw_log("redwood_store[%s]: %s %lu -> %lu B\n",
