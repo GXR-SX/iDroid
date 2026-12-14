@@ -15,7 +15,7 @@ import (
 // Bump whenever launchdDisabledLabels, launchdDisabledAppExtensions, or
 // launchdCoreKeepLabels changes so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v21\n"
+const launchdPruneVersion = "p1-2-v22\n"
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
@@ -329,6 +329,7 @@ var launchdReenabledLabels = append([]string{
 	"com.apple.generativeexperiencesd",
 	"com.apple.duetexpertd",
 	"com.apple.mobileassetd",
+	"com.apple.corespotlightservice",
 }, accountServiceLabels...)
 
 // Poster (wallpaper) AppExtensions removed from launchd.plist's AppExtensions table. None:
@@ -475,6 +476,17 @@ func pruneLaunchdCache(root string) error {
 	}
 	if err := writeFileAtomic(cachePath, out); err != nil {
 		return fmt.Errorf("write launchd.plist: %w", err)
+	}
+	// One-time cache invalidation when launchdPruneVersion advances so lsd re-scans
+	// system .appex bundles and newly re-enabled extension points cleanly.
+	for _, pat := range []string{
+		filepath.Join(root, "private/var/containers/Shared/SystemGroup/systemgroup.com.apple.lsd.iconscache/Library/Caches/com.apple.LaunchServices-*.csstore*"),
+		filepath.Join(root, "private/var/mobile/Library/Caches/com.apple.LaunchServices-*.csstore*"),
+	} {
+		matches, _ := filepath.Glob(pat)
+		for _, p := range matches {
+			_ = os.Remove(p)
+		}
 	}
 	return writeFileAtomic(stampPath, []byte(launchdPruneVersion))
 }

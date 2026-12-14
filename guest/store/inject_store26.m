@@ -6364,12 +6364,22 @@ rw_diag_format_resp_error(id result, NSError *errObj, char *buf, size_t cap)
 		rw_diag_collect_dict_keys(pdict, pkeys, sizeof(pkeys));
 		id ft = pdict[@"failureType"] ?: pdict[@"status"] ?: pdict[@"error"] ?: pdict[@"jingleDocType"];
 		id msg = pdict[@"customerMessage"] ?: pdict[@"errorMessage"] ?: pdict[@"message"];
+		id dlgObj = pdict[@"dialog"];
+		NSString *dlgs = @"";
+		if ([dlgObj isKindOfClass:[NSDictionary class]]) {
+			NSDictionary *dd = (NSDictionary *)dlgObj;
+			id dmsg = dd[@"explanation"] ?: dd[@"message"] ?: dd[@"title"];
+			if ([dmsg isKindOfClass:[NSString class]]) {
+				dlgs = (NSString *)dmsg;
+			}
+		}
 		NSString *fts = [ft respondsToSelector:@selector(description)] ? [ft description] : @"";
 		NSString *msgs = [msg isKindOfClass:[NSString class]] ? (NSString *)msg : @"";
-		snprintf(buf, cap, "ui=[%s] ar=%.64s dbg=%.96s pkeys=[%s] ft=%.32s msg=%.96s",
+		snprintf(buf, cap, "ui=[%s] ar=%.48s dbg=%.64s pkeys=[%s] ft=%.24s msg=%.64s dlg=%.80s",
 		    ukeys, ams_r, dbg_s, pkeys,
 		    fts.UTF8String != NULL ? fts.UTF8String : "",
-		    msgs.UTF8String != NULL ? msgs.UTF8String : "");
+		    msgs.UTF8String != NULL ? msgs.UTF8String : "",
+		    dlgs.UTF8String != NULL ? dlgs.UTF8String : "");
 		return;
 	}
 	if (pdata != nil && pdata.length > 0u && pdata.bytes != NULL) {

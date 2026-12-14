@@ -1932,6 +1932,14 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         if (args.out_ptr) memcpy(gp<uint8_t>(args.out_ptr), &out, 8);
         return Sys::ok();
       }
+      if (policy && strcmp(policy, "AMFI") == 0 && call == 96) {
+        // amfi_interface_query_bootarg_state: set non-enforcing flags (0x86) so ExtensionKit
+        // accepts /System/Library/xpc/extensions.plist without requiring AMFI IOKit verification.
+        if (!vm::range_in_guest(a[2], 8)) return Sys::fail(d::EFAULT_);
+        uint64_t state = 0x86;
+        memcpy(gp<uint8_t>(a[2]), &state, 8);
+        return Sys::ok();
+      }
       if (policy && strcmp(policy, "AMFI") == 0 && call == 102) {
         // amfi_launch_constraint_matches_process(audit token, lwcr, size, result): every
         // process satisfies every constraint. The result (0x404 bytes) starts with the code,

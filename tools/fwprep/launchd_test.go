@@ -304,6 +304,31 @@ func repruneOldRoot(t *testing.T, stamp string) {
 	if b, _ := os.ReadFile(filepath.Join(xpc, ".launchd.pruned")); string(b) != launchdPruneVersion {
 		t.Errorf("stamp = %q", b)
 	}
+	// Stale LaunchServices .csstore files are cleared once when launchdPruneVersion changes,
+	// and left untouched when the stamp already matches.
+	lsDir := filepath.Join(root, "private/var/containers/Shared/SystemGroup/systemgroup.com.apple.lsd.iconscache/Library/Caches")
+	if err := os.MkdirAll(lsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	csstore := filepath.Join(lsDir, "com.apple.LaunchServices-501-v2.csstore")
+	if err := os.WriteFile(csstore, []byte("stale"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := pruneLaunchdCache(root); err != nil {
+		t.Fatalf("stamped prune: %v", err)
+	}
+	if _, err := os.Stat(csstore); err != nil {
+		t.Fatalf("fresh csstore removed even though stamp already matched: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(xpc, ".launchd.pruned"), []byte("old-version\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := pruneLaunchdCache(root); err != nil {
+		t.Fatalf("upgrade prune: %v", err)
+	}
+	if _, err := os.Stat(csstore); !os.IsNotExist(err) {
+		t.Fatalf("stale csstore still exists after version bump: err=%v", err)
+	}
 }
 
 func TestPruneLaunchdCacheRebuildsZeroedOrMissing(t *testing.T) {

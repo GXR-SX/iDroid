@@ -26,6 +26,8 @@
 #include "shm.h"
 #include "vm.h"
 
+namespace idroid { extern char g_exe_path[1024]; }
+
 namespace idroid::ipc {
 namespace {
 
@@ -2681,10 +2683,17 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
         uint8_t right;
         if (!copyin(a.remote, remote_disp, &dest_id, &right) || !dest_id || dest_id == kDead) {
           Entry* de = entry(a.remote);
-          ILOG(kMissing, "ikernel: pid %d send id %#x to %#x: invalid dest (%s, was port %u)",
-               g->tasks[g_task].pid, a.id, a.remote,
-               !de ? "no such name" : de->dead_urefs ? "dead name" : "no send right",
-               de ? de->was_port : 0);
+          const char* slash = strrchr(g_exe_path, '/');
+          const char* base = slash ? slash + 1 : g_exe_path;
+          const char* why = !de ? "no such name" : de->dead_urefs ? "dead name" : "no send right";
+          const uint32_t wp = de ? de->was_port : 0;
+          if (strcmp(base, "bird") == 0) {
+            logf("ikernel: pid %d (%s) send id %#x to %#x: invalid dest (%s, was port %u)",
+                 g->tasks[g_task].pid, base, a.id, a.remote, why, wp);
+          } else {
+            ILOG(kMissing, "ikernel: pid %d send id %#x to %#x: invalid dest (%s, was port %u)",
+                 g->tasks[g_task].pid, a.id, a.remote, why, wp);
+          }
           send_err = MACH_SEND_INVALID_DEST;
         } else {
           Msg* m;
