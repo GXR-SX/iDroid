@@ -15,26 +15,20 @@ import (
 // Bump whenever launchdDisabledLabels, launchdDisabledAppExtensions, or
 // launchdCoreKeepLabels changes so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v17\n"
+const launchdPruneVersion = "p1-2-v18\n"
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
 // Apple Watch/Vision companion services, always-crashing daemons, background telemetry /
 // proactive / Duet schedulers, and non-essential system services (HomeKit, Siri/AI,
-// cellular/telephony, Find My/Health, Screen Time/MDM, Continuity/AirDrop,
+// cellular/telephony, Health, Screen Time/MDM, Continuity/AirDrop,
 // widgets/Spotlight) that no foreground iOS app depends on.
 //
 // Daemons whose live clients retry-loop on bootstrap_look_up or break Home Screen boot
 // (bluetoothd, wifid, WirelessRadioManager, PerfPowerServices, seld, aonsensed,
 // biometrickitd.pearl, mobileactivationd, manageddeviced, sleepd) are intentionally NOT here.
 var launchdDisabledLabels = []string{
-	// Absent SEP DRM, IOWatchdog, NVMe panic dump, CoreDevice TCP pairing. fairplayd is
-	// named for its SEP generation: H2 on the iPhone, A2 on the iPad. While launchd keeps
-	// its MachServices, a synchronous request to com.apple.fairplayd.versioned waits for an
-	// answer that never comes; locationd makes one on a queue its listener waits on, and
-	// every client asking locationd (Settings' Date & Time, Shortcuts) hangs with it.
-	"com.apple.fairplayd.H2",
-	"com.apple.fairplayd.A2",
+	// IOWatchdog, NVMe panic dump, CoreDevice TCP pairing.
 	"com.apple.watchdogd",
 	"com.apple.DumpPanic",
 	"com.apple.dt.remotepairingdeviced",
@@ -151,21 +145,17 @@ var launchdDisabledLabels = []string{
 	"com.apple.telephonyutilities.callservicesd",
 	"com.apple.callverificationd",
 	"com.apple.voicemail.vmd",
-	"com.apple.identityservicesd",
 	"com.apple.imagent",
 	"com.apple.transparencyd",
 	"com.apple.StatusKitAgent",
 	"com.apple.sociallayerd",
 	"com.apple.cmfsyncagent",
 
-	// Backup / TV / Books / GameCenter / Finance (iCloud / Push / Apple ID / Store / PassKit
-	// stay enabled on demand or eagerly).
-	"com.apple.syncdefaultsd",
+	// Backup / TV / Books / GameCenter / Finance (Apple Account / iCloud / Push / Store /
+	// FairPlay / PassKit stay enabled on demand or eagerly).
 	"com.apple.backupd",
-	"com.apple.appleidsetupd",
 	"com.apple.ndoagent",
 	"com.apple.devicecheckd",
-	"com.apple.adid",
 	"com.apple.bookassetd",
 	"com.apple.watchlistd",
 	"com.apple.videosubscriptionsd",
@@ -175,12 +165,9 @@ var launchdDisabledLabels = []string{
 	"com.apple.seserviced",
 	"com.apple.frauddefensed",
 
-	// Routine / Find My / Maps Push / Health.
+	// Routine / Maps Push / Health.
 	"com.apple.routined",
 	"com.apple.Maps.mapspushd",
-	"com.apple.findmy.findmylocated",
-	"com.apple.icloud.findmydeviced",
-	"com.apple.icloud.searchpartyd",
 	"com.apple.healthd",
 
 	// Screen Time / Family Controls / MDM / Device Configuration.
@@ -208,7 +195,6 @@ var launchdDisabledLabels = []string{
 	"com.apple.privacyaccountingd",
 	"com.apple.batteryintelligenced",
 	"com.apple.powerexperienced",
-	"com.apple.ctkd",
 	"com.apple.remoted",
 	"com.apple.centaurid",
 	"com.apple.networkserviceproxy",
@@ -227,6 +213,27 @@ var launchdDisabledLabels = []string{
 	"com.apple.contacts.postersyncd",
 	"com.apple.contacts.donation-agent",
 	"com.apple.assetsd.nebulad",
+}
+
+// On-demand Apple Account, iCloud, Find My, and FairPlay services restored on iOS and iPadOS;
+// watchOS keeps the previous disabled behavior via disabledLabels(true).
+var accountServiceLabels = []string{
+	"com.apple.cloudd",
+	"com.apple.apsd",
+	"com.apple.appleaccountd",
+	"com.apple.appleidsetupd",
+	"com.apple.akd",
+	"com.apple.cdpd",
+	"com.apple.followupd",
+	"com.apple.adid",
+	"com.apple.ctkd",
+	"com.apple.identityservicesd",
+	"com.apple.syncdefaultsd",
+	"com.apple.findmy.findmylocated",
+	"com.apple.icloud.findmydeviced",
+	"com.apple.icloud.searchpartyd",
+	"com.apple.fairplayd.H2",
+	"com.apple.fairplayd.A2",
 }
 
 // Daemons an earlier prune disabled that apps turned out to need: disableDaemons takes them
@@ -293,7 +300,7 @@ var launchdDisabledLabels = []string{
 //	com.apple.mobileassetd: duetexpertd has it make the data vault of its
 //	DuetExpertCenterAsset first (MAEnsureDataVault), and aborts when that fails: without
 //	mobileassetd duetexpertd ends on a breakpoint each time it starts.
-var launchdReenabledLabels = []string{
+var launchdReenabledLabels = append([]string{
 	"com.apple.videocodecd",
 	"com.apple.nanoregistryd",
 	"com.apple.nanoregistrylaunchd",
@@ -308,15 +315,9 @@ var launchdReenabledLabels = []string{
 	"com.apple.photoanalysisd",
 	"com.apple.siriactionsd",
 	"com.apple.linkd",
-	"com.apple.akd",
-	"com.apple.appleaccountd",
-	"com.apple.apsd",
 	"com.apple.appstored",
 	"com.apple.itunesstored",
-	"com.apple.cloudd",
-	"com.apple.cdpd",
 	"com.apple.ind",
-	"com.apple.followupd",
 	"com.apple.familycircled",
 	"com.apple.amsaccountsd",
 	"com.apple.amsengagementd",
@@ -326,7 +327,7 @@ var launchdReenabledLabels = []string{
 	"com.apple.generativeexperiencesd",
 	"com.apple.duetexpertd",
 	"com.apple.mobileassetd",
-}
+}, accountServiceLabels...)
 
 // Poster (wallpaper) AppExtensions removed from launchd.plist's AppExtensions table. None:
 // the wallpaper PosterBoard shows is whichever poster the Data volume has chosen, which can be
@@ -530,7 +531,8 @@ func disabledLabels(watch bool) []string {
 			out = append(out, l)
 		}
 	}
-	return append(out, watchDisabledLabels...)
+	out = append(out, watchDisabledLabels...)
+	return append(out, accountServiceLabels...)
 }
 
 func pruneLaunchdDoc(doc map[string]any) { pruneLaunchdDocFor(doc, false) }

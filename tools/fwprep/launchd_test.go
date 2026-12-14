@@ -160,7 +160,7 @@ func TestDNSJob(t *testing.T) {
 // v12 intelligentroutingd and generativeexperiencesd, v13 kept the iPad's fairplayd.A2, v14
 // the App Store's daemons, and v15 duetexpertd and mobileassetd.
 func TestJobRepruneOldRoot(t *testing.T) {
-	for _, stamp := range []string{"p1-2-v3\n", "p1-2-v7\n", "p1-2-v10\n", "p1-2-v11\n", "p1-2-v12\n", "p1-2-v13\n", "p1-2-v14\n", "p1-2-v15\n", ""} {
+	for _, stamp := range []string{"p1-2-v3\n", "p1-2-v7\n", "p1-2-v10\n", "p1-2-v11\n", "p1-2-v12\n", "p1-2-v13\n", "p1-2-v14\n", "p1-2-v15\n", "p1-2-v16\n", "p1-2-v17\n", ""} {
 		name := strings.TrimSpace(stamp)
 		if name == "" {
 			name = "unstamped"
@@ -208,6 +208,12 @@ func repruneOldRoot(t *testing.T, stamp string) {
 		"com.apple.intelligentroutingd", "com.apple.generativeexperiencesd",
 		"com.apple.amsaccountsd", "com.apple.appstored", "com.apple.itunesstored",
 		"com.apple.jetpackassetd", "com.apple.duetexpertd", "com.apple.mobileassetd",
+		"com.apple.cloudd", "com.apple.apsd", "com.apple.appleaccountd",
+		"com.apple.appleidsetupd", "com.apple.akd", "com.apple.cdpd",
+		"com.apple.followupd", "com.apple.adid", "com.apple.ctkd",
+		"com.apple.identityservicesd", "com.apple.syncdefaultsd",
+		"com.apple.findmy.findmylocated", "com.apple.icloud.findmydeviced",
+		"com.apple.icloud.searchpartyd", "com.apple.fairplayd.H2", "com.apple.fairplayd.A2",
 	}
 	jobKey := func(label string) string { return "/System/Library/LaunchDaemons/" + label + ".plist" }
 	original := map[string]any{
@@ -222,9 +228,9 @@ func repruneOldRoot(t *testing.T, stamp string) {
 			"RunAtLoad": true, "KeepAlive": true, "LaunchEvents": map[string]any{}}
 		overrides[label] = true
 	}
-	const fairplay = "com.apple.fairplayd.A2"
-	original[jobKey(fairplay)] = map[string]any{
-		"Label": fairplay, "MachServices": map[string]any{"com.apple.fairplayd.versioned": true}}
+	const keptOff = "com.apple.watchdogd"
+	original[jobKey(keptOff)] = map[string]any{
+		"Label": keptOff, "MachServices": map[string]any{"com.apple.watchdogd": true}}
 	const poster = "/System/Library/ExtensionKit/Extensions/CollectionsPoster.appex"
 	cache := filepath.Join(xpc, "launchd.plist")
 	if err := writePlist(cache+".orig", map[string]any{
@@ -259,6 +265,9 @@ func repruneOldRoot(t *testing.T, stamp string) {
 		t.Errorf("chronod job = %#v, want its RunAtLoad kept and its Mach service", job)
 	}
 	for _, label := range onDemand {
+		if label == "com.apple.apsd" {
+			continue // coreKeep preserves RunAtLoad/KeepAlive/LaunchEvents
+		}
 		want := map[string]any{"Label": label, "MachServices": map[string]any{label + ".example": true}}
 		if got := jobs[jobKey(label)]; !reflect.DeepEqual(got, want) {
 			t.Errorf("%s job = %#v, want its Mach services only on demand", label, got)
@@ -267,8 +276,8 @@ func repruneOldRoot(t *testing.T, stamp string) {
 	if jobs[installerJobKey] == nil {
 		t.Error("installer job missing")
 	}
-	if jobs[jobKey(fairplay)] != nil {
-		t.Error("fairplayd.A2 still holds its Mach services")
+	if jobs[jobKey(keptOff)] != nil {
+		t.Error("watchdogd still holds its Mach services")
 	}
 	if _, ok := doc["AppExtensions"].(map[string]any)[poster]; !ok {
 		t.Error("poster extension still pruned")
@@ -286,8 +295,8 @@ func repruneOldRoot(t *testing.T, stamp string) {
 			t.Errorf("%s still in disabled.plist", label)
 		}
 	}
-	if disabled[fairplay] != true {
-		t.Error("fairplayd.A2 not in disabled.plist")
+	if disabled[keptOff] != true {
+		t.Error("watchdogd not in disabled.plist")
 	}
 	if disabled["com.example.kept"] != true {
 		t.Error("unrelated disabled override was lost")
@@ -577,6 +586,37 @@ func TestBothRestoreFilesAreWrittenTogether(t *testing.T) {
 	second, _ := os.ReadFile(filepath.Join(dir, appsRestoreFile))
 	if got, want := string(second), "uuid "+uuid+"\n1c3c03cfc 00000004\n"; got != want {
 		t.Fatalf("the second file: got %q, want %q", got, want)
+	}
+}
+
+func TestWatchKeepsAccountServicesDisabled(t *testing.T) {
+	jobs := make(map[string]any)
+	for _, label := range accountServiceLabels {
+		if launchdCoreKeepLabels[label] {
+			continue
+		}
+		jobs[label] = map[string]any{"Label": label}
+	}
+	pruneLaunchdDocFor(map[string]any{"LaunchDaemons": jobs}, true)
+	if len(jobs) != 0 {
+		t.Fatalf("watchOS unexpectedly kept account jobs: %v", jobs)
+	}
+	db := t.TempDir()
+	if err := disableDaemons(db, true); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(filepath.Join(db, "disabled.plist"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var disabled map[string]any
+	if _, err := plist.Unmarshal(raw, &disabled); err != nil {
+		t.Fatal(err)
+	}
+	for _, label := range accountServiceLabels {
+		if disabled[label] != true {
+			t.Errorf("watchOS missing disabled override for %s", label)
+		}
 	}
 }
 

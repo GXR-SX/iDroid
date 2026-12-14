@@ -4039,14 +4039,24 @@ static volatile int g_fp_disk_cache = 0; /* 0=unprobed, 1=present, -1=absent */
 static bool
 rw_fp_daemon_files_present(void)
 {
-	/*
-	 * iDroid disables com.apple.fairplayd.H2 in /System/Library/xpc/launchd.plist
-	 * and /private/var/db/com.apple.xpc.launchd/disabled.plist while leaving
-	 * /System/Library/LaunchDaemons/ untouched on disk. Report absent unless
-	 * RW_FAIRPLAYD_FORCE_PROBE=1 overrides via g_fp_force_probe.
-	 */
-	(void)g_fp_disk_cache;
-	return false;
+	int cached = __atomic_load_n(&g_fp_disk_cache, __ATOMIC_ACQUIRE);
+	if (cached != 0) {
+		return cached > 0;
+	}
+	static const char *const k_paths[] = {
+		"/System/Library/LaunchDaemons/com.apple.fairplayd.H2.plist",
+		"/System/Library/LaunchDaemons/com.apple.fairplayd.plist",
+		"/System/Library/LaunchDaemons/com.apple.fairplayd.H2.dev.plist",
+	};
+	bool found = false;
+	for (size_t i = 0u; i < sizeof(k_paths) / sizeof(k_paths[0]); i++) {
+		if (access(k_paths[i], F_OK) == 0) {
+			found = true;
+			break;
+		}
+	}
+	__atomic_store_n(&g_fp_disk_cache, found ? 1 : -1, __ATOMIC_RELEASE);
+	return found;
 }
 
 static bool
@@ -5360,8 +5370,6 @@ rw_capture_api_token(NSData *data)
 	}
 }
 
-static bool rw_fetch_web_api_token(void);
-
 static id
 rw_make_media_token(void)
 {
@@ -5374,12 +5382,6 @@ rw_make_media_token(void)
 	strlcpy(buf, g_api_token, sizeof(buf));
 	pthread_mutex_unlock(&g_token_mu);
 
-	if (buf[0] == '\0' && pthread_main_np() == 0) {
-		(void)rw_fetch_web_api_token();
-		pthread_mutex_lock(&g_token_mu);
-		strlcpy(buf, g_api_token, sizeof(buf));
-		pthread_mutex_unlock(&g_token_mu);
-	}
 	if (buf[0] == '\0') {
 		return nil;
 	}
@@ -5976,173 +5978,7 @@ hook_sess_create(id self, SEL _cmd, id req, unsigned long long sp, id activity, 
 	}
 }
 
-static bool
-rw_is_jwt_char(unsigned char c)
-{
-	return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
-	    (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.';
-}
-
-static bool
-rw_extract_jwt_from_text(const uint8_t *bytes, size_t len, char *out, size_t out_sz)
-{
-	static const char kJwtPrefix[] = "eyJhbGciOi";
-	static const size_t kJwtPrefixLen = sizeof(kJwtPrefix) - 1u;
-	if (bytes == NULL || out == NULL || out_sz < 128u || len < 80u) {
-		return false;
-	}
-	for (size_t i = 0u; i + kJwtPrefixLen <= len; i++) {
-		if (bytes[i] != 'e' || memcmp(bytes + i, kJwtPrefix, kJwtPrefixLen) != 0) {
-			continue;
-		}
-		if (i > 0u && rw_is_jwt_char(bytes[i - 1u])) {
-			continue;
-		}
-		size_t j = i;
-		size_t dot1 = 0u;
-		size_t dot2 = 0u;
-		int dots = 0;
-		while (j < len && rw_is_jwt_char(bytes[j]) && (j - i) < out_sz) {
-			if (bytes[j] == '.') {
-				dots++;
-				if (dots == 1) {
-					dot1 = j - i;
-				} else if (dots == 2) {
-					dot2 = j - i;
-				}
-			}
-			j++;
-		}
-		size_t tok_len = j - i;
-		if (dots == 2 && tok_len >= 80u && tok_len < out_sz &&
-		    dot1 >= 12u && dot2 > dot1 + 12u && tok_len > dot2 + 16u) {
-			memcpy(out, bytes + i, tok_len);
-			out[tok_len] = '\0';
-			return true;
-		}
-		i = j;
-	}
-	return false;
-}
-
-static NSURLSession *
-rw_web_token_session(void)
-{
-	static NSURLSession *session = nil;
-	static dispatch_once_t onceToken;
-
-	dispatch_once(&onceToken, ^{
-		NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
-		cfg.timeoutIntervalForRequest = 10.0;
-		cfg.timeoutIntervalForResource = 12.0;
-		cfg.requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
-		cfg.HTTPShouldUsePipelining = NO;
-		cfg.HTTPShouldSetCookies = NO;
-		cfg.HTTPCookieStorage = nil;
-		cfg.URLCache = nil;
-		rw_apply_session_cfg_http3_optout(cfg);
-		session = [NSURLSession sessionWithConfiguration:cfg];
-	});
-	return session;
-}
-
-static void
-rw_cond_wait_ms(pthread_cond_t *cv, pthread_mutex_t *mu, int64_t wait_ms)
-{
-	if (wait_ms <= 0LL) {
-		return;
-	}
-#ifdef __APPLE__
-	struct timespec rel;
-	rel.tv_sec = (time_t)(wait_ms / 1000LL);
-	rel.tv_nsec = (long)((wait_ms % 1000LL) * 1000000LL);
-	(void)pthread_cond_timedwait_relative_np(cv, mu, &rel);
-#else
-	struct timespec ts;
-	struct timeval tv;
-	gettimeofday(&tv, NULL);
-	ts.tv_sec = tv.tv_sec + (time_t)(wait_ms / 1000LL);
-	ts.tv_nsec = tv.tv_usec * 1000L + (long)((wait_ms % 1000LL) * 1000000LL);
-	if (ts.tv_nsec >= 1000000000L) {
-		ts.tv_sec++;
-		ts.tv_nsec -= 1000000000L;
-	}
-	(void)pthread_cond_timedwait(cv, mu, &ts);
-#endif
-}
-
-static bool
-rw_fetch_web_api_token(void)
-{
-	static bool s_fetching = false;
-	static int64_t s_last_fail_ms = 0;
-
-	if (pthread_main_np() != 0) {
-		pthread_mutex_lock(&g_token_mu);
-		bool have = (g_api_token[0] != '\0');
-		pthread_mutex_unlock(&g_token_mu);
-		return have;
-	}
-
-	pthread_mutex_lock(&g_token_mu);
-	if (g_api_token[0] != '\0') {
-		pthread_mutex_unlock(&g_token_mu);
-		return true;
-	}
-	if (s_fetching) {
-		int64_t end_ms = rw_monotonic_ms() + 10000LL;
-		while (s_fetching && g_api_token[0] == '\0') {
-			int64_t rem_ms = end_ms - rw_monotonic_ms();
-			if (rem_ms <= 0LL) {
-				break;
-			}
-			rw_cond_wait_ms(&g_token_cv, &g_token_mu, rem_ms);
-		}
-		bool have = (g_api_token[0] != '\0');
-		pthread_mutex_unlock(&g_token_mu);
-		return have;
-	}
-	int64_t now_ms = rw_monotonic_ms();
-	if (s_last_fail_ms > 0 && (now_ms - s_last_fail_ms) < 30000LL) {
-		pthread_mutex_unlock(&g_token_mu);
-		return false;
-	}
-	s_fetching = true;
-	pthread_mutex_unlock(&g_token_mu);
-
-	NSMutableURLRequest *req = [NSMutableURLRequest
-	    requestWithURL:[NSURL URLWithString:@"https://apps.apple.com/404"]
-	       cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
-	   timeoutInterval:10.0];
-	[req setValue:@"text/html,application/xhtml+xml" forHTTPHeaderField:@"Accept"];
-
-	long http_st = 0;
-	NSData *body = rw_sync_http_request(rw_web_token_session(), req, 10, 512u * 1024u, &http_st, NULL);
-	char tok[1536] = "";
-	bool ok = (body != nil && body.bytes != NULL &&
-	    rw_extract_jwt_from_text((const uint8_t *)body.bytes, (size_t)body.length, tok, sizeof(tok)));
-
-	pthread_mutex_lock(&g_token_mu);
-	s_fetching = false;
-	if (ok) {
-		strlcpy(g_api_token, tok, sizeof(g_api_token));
-	} else if (g_api_token[0] == '\0') {
-		s_last_fail_ms = rw_monotonic_ms();
-	}
-	pthread_cond_broadcast(&g_token_cv);
-	pthread_mutex_unlock(&g_token_mu);
-
-	if (ok) {
-		rw_log("redwood_store[%s]: fetched web media apiToken (http=%ld len=%zu)\n",
-		    g_proc, http_st, strlen(tok));
-	} else {
-		rw_log("redwood_store[%s]: fetch web media apiToken failed (http=%ld body=%zu)\n",
-		    g_proc, http_st, body != nil ? (size_t)body.length : 0u);
-	}
-	return ok;
-}
-
-/* AppStore fetchMediaToken: wait cleanly on condvar for real token or web Media API JWT */
+/* AppStore fetchMediaToken: wait cleanly on condvar for real token or storefront apiToken */
 static id (*orig_fetch_media_token)(id, SEL);
 static id
 hook_fetch_media_token(id self, SEL _cmd)
@@ -6174,8 +6010,39 @@ hook_fetch_media_token(id self, SEL _cmd)
 			    errObj != nil ? (long)errObj.code : 0L,
 			    errObj != nil && errObj.localizedDescription.UTF8String ? errObj.localizedDescription.UTF8String : "",
 			    detail);
+			/* Wait up to 12s on condvar (monotonic relative on Apple) for storefront apiToken */
 			dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-				(void)rw_fetch_web_api_token();
+				int64_t end_ms = rw_monotonic_ms() + 12000LL;
+				pthread_mutex_lock(&g_token_mu);
+				while (g_api_token[0] == '\0') {
+					int64_t rem_ms = end_ms - rw_monotonic_ms();
+					if (rem_ms <= 0LL) {
+						break;
+					}
+#ifdef __APPLE__
+					struct timespec rel;
+					rel.tv_sec = (time_t)(rem_ms / 1000LL);
+					rel.tv_nsec = (long)((rem_ms % 1000LL) * 1000000LL);
+					if (pthread_cond_timedwait_relative_np(&g_token_cv, &g_token_mu, &rel) != 0) {
+						break;
+					}
+#else
+					struct timespec ts;
+					struct timeval tv;
+					gettimeofday(&tv, NULL);
+					ts.tv_sec = tv.tv_sec + (time_t)(rem_ms / 1000LL);
+					ts.tv_nsec = tv.tv_usec * 1000L + (long)((rem_ms % 1000LL) * 1000000LL);
+					if (ts.tv_nsec >= 1000000000L) {
+						ts.tv_sec++;
+						ts.tv_nsec -= 1000000000L;
+					}
+					if (pthread_cond_timedwait(&g_token_cv, &g_token_mu, &ts) != 0) {
+						break;
+					}
+#endif
+				}
+				pthread_mutex_unlock(&g_token_mu);
+
 				if (!((BOOL (*)(id, SEL))objc_msgSend)(ours, sel_registerName("isFinished"))) {
 					id made = rw_make_media_token();
 					if (made != nil) {
