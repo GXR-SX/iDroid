@@ -3724,6 +3724,7 @@ rw_store_should_tee_appstore_diag(void)
 {
 	return g_is_appstore || g_is_appstored || g_is_ams_ui_proc || g_is_authkit_ui ||
 	    g_is_fp_diag_only || g_is_accountsd || g_is_akd ||
+	    strcmp(g_proc, "bird") == 0 ||
 	    strcmp(g_proc, "amsaccountsd") == 0 ||
 	    strcmp(g_proc, "amsengagementd") == 0 ||
 	    strcmp(g_proc, "storekitd") == 0 ||
@@ -6452,11 +6453,19 @@ hook_sess_create(id self, SEL _cmd, id req, unsigned long long sp, id activity, 
 						    pathCopy.UTF8String != NULL ? pathCopy.UTF8String : "",
 						    http_st, edom, ecode, edesc, detail, extra);
 					}
-				} else if (__atomic_fetch_add(&g_store_ams_ok_log_cnt, 1u, __ATOMIC_RELAXED) < 12u) {
-					rw_log("redwood_store[%s]: AMSURL %s%s -> http=200\n",
+				} else if ((g_is_accountsd && hostCopy != nil &&
+				    [hostCopy isEqualToString:@"auth.itunes.apple.com"]) ||
+				    __atomic_fetch_add(&g_store_ams_ok_log_cnt, 1u, __ATOMIC_RELAXED) < 12u) {
+					char extra[320] = "";
+					if (g_is_accountsd && hostCopy != nil &&
+					    [hostCopy isEqualToString:@"auth.itunes.apple.com"]) {
+						rw_diag_format_resp_error(result, errObj, extra, sizeof(extra));
+					}
+					rw_log("redwood_store[%s]: AMSURL %s%s -> http=200 %s\n",
 					    g_proc,
 					    hostCopy.UTF8String != NULL ? hostCopy.UTF8String : "(nil)",
-					    pathCopy.UTF8String != NULL ? pathCopy.UTF8String : "");
+					    pathCopy.UTF8String != NULL ? pathCopy.UTF8String : "",
+					    extra);
 				}
 			}
 			origDone(result, error);
@@ -6556,11 +6565,23 @@ rw_trace_ams_auth_task(id self, SEL _cmd, id (*orig_fn)(id, SEL), const char *ta
 			const char *edom = (errObj != nil && errObj.domain.UTF8String != NULL)
 			    ? errObj.domain.UTF8String : "none";
 			long ecode = errObj != nil ? (long)errObj.code : 0L;
+			const char *edesc = (errObj != nil && errObj.localizedDescription.UTF8String != NULL)
+			    ? errObj.localizedDescription.UTF8String : "";
 			char detail[256];
 			rw_format_error_detail(errObj, detail, sizeof(detail));
+			char extra[320] = "";
+			if (errObj != nil) {
+				rw_diag_format_resp_error(nil, errObj, extra, sizeof(extra));
+			}
+			NSError *u1 = (errObj != nil && errObj.userInfo != nil &&
+			    [errObj.userInfo[NSUnderlyingErrorKey] isKindOfClass:[NSError class]])
+			    ? (NSError *)errObj.userInfo[NSUnderlyingErrorKey] : nil;
+			const char *u1desc = (u1 != nil && u1.localizedDescription.UTF8String != NULL)
+			    ? u1.localizedDescription.UTF8String : "";
 			const char *res_cls = res != nil ? object_getClassName(res) : "nil";
-			rw_log("redwood_store[%s]: %s[%u] done res=%s err=%s:%ld %s\n",
-			    g_proc, tag, seq, res_cls != NULL ? res_cls : "nil", edom, ecode, detail);
+			rw_log("redwood_store[%s]: %s[%u] done res=%s err=%s:%ld %.96s %s %s u1d=%.96s\n",
+			    g_proc, tag, seq, res_cls != NULL ? res_cls : "nil", edom, ecode,
+			    edesc, detail, extra, u1desc);
 		};
 		((void (*)(id, SEL, id))objc_msgSend)(promise, sel_registerName("addFinishBlock:"), onFinish);
 	}
@@ -6637,7 +6658,8 @@ hook_nserror_init(__attribute__((ns_consumed)) id self, SEL _cmd, id domain, NSI
 		const char *ds = dom != nil ? dom.UTF8String : NULL;
 		bool emit = false;
 		if (ds != NULL) {
-			if (g_is_fp_diag_only) {
+			bool is_bird = (strcmp(g_proc, "bird") == 0);
+			if (g_is_fp_diag_only || is_bird) {
 				bool ignore = (strcmp(ds, "NSPOSIXErrorDomain") == 0 && (code == 2 || code == 17)) ||
 				    (strcmp(ds, "NSCocoaErrorDomain") == 0 && (code == 4 || code == 260 || code == 516)) ||
 				    (strcmp(ds, "NSURLErrorDomain") == 0 && code == -999);
@@ -6659,6 +6681,7 @@ hook_nserror_init(__attribute__((ns_consumed)) id self, SEL _cmd, id domain, NSI
 			const char *ls = "";
 			const char *ps = "";
 			const char *dbgs = "";
+			char ls_loc[128] = "";
 			if (ui != nil) {
 				rw_diag_collect_dict_keys(ui, ukeys, sizeof(ukeys));
 				id ldesc = ui[NSLocalizedDescriptionKey];
@@ -6672,13 +6695,25 @@ hook_nserror_init(__attribute__((ns_consumed)) id self, SEL _cmd, id domain, NSI
 				} else if ([fu isKindOfClass:[NSURL class]] && ((NSURL *)fu).absoluteString.UTF8String != NULL) {
 					ps = ((NSURL *)fu).absoluteString.UTF8String;
 				}
-				id dv = ui[@"NSDebugDescription"] ?: ui[NSLocalizedFailureReasonErrorKey];
+				id dv = ui[@"NSDebugDescription"] ?: ui[@"AMSFailureReason"] ?: ui[NSLocalizedFailureReasonErrorKey];
 				if ([dv isKindOfClass:[NSString class]] && ((NSString *)dv).UTF8String != NULL) {
 					dbgs = ((NSString *)dv).UTF8String;
 				}
+				id lsf = ui[@"_LSFile"];
+				id lsl = ui[@"_LSLine"];
+				id lsfu = ui[@"_LSFunction"];
+				if (lsf != nil || lsfu != nil) {
+					NSString *lsf_s = [lsf isKindOfClass:[NSString class]] ? (NSString *)lsf : @"";
+					long lsl_n = [lsl respondsToSelector:@selector(longValue)] ? [lsl longValue] : 0L;
+					NSString *lsfu_s = [lsfu isKindOfClass:[NSString class]] ? (NSString *)lsfu : @"";
+					snprintf(ls_loc, sizeof(ls_loc), " ls=%.48s:%ld %.48s",
+					    lsf_s.UTF8String != NULL ? lsf_s.UTF8String : "",
+					    lsl_n,
+					    lsfu_s.UTF8String != NULL ? lsfu_s.UTF8String : "");
+				}
 			}
-			rw_log("redwood_store[%s]: NSError %s:%ld %.96s ui=[%s] p=%.120s dbg=%.120s %s\n",
-			    g_proc, ds, (long)code, ls, ukeys, ps, dbgs, detail);
+			rw_log("redwood_store[%s]: NSError %s:%ld %.96s ui=[%s] p=%.120s dbg=%.120s%s %s\n",
+			    g_proc, ds, (long)code, ls, ukeys, ps, dbgs, ls_loc, detail);
 		}
 		t_in_nserror_diag--;
 	}
@@ -6689,7 +6724,7 @@ static void
 rw_install_nserror_diag_hooks(void)
 {
 	static bool done_err = false;
-	if (done_err || !(g_is_fp_diag_only || g_is_akd)) {
+	if (done_err || !(g_is_fp_diag_only || g_is_akd || strcmp(g_proc, "bird") == 0)) {
 		return;
 	}
 	if (objc_getClass("NSError") != Nil &&
@@ -16125,6 +16160,11 @@ redwood_store26_init(void)
 		g_needs_kc_compat = true;
 		install_akd_kc_hooks();
 		install_http3_session_hooks();
+		if (strcmp(g_proc, "bird") == 0) {
+			rw_install_store_crash_diag();
+			rw_install_nserror_diag_hooks();
+			rw_log("redwood_store[bird]: loaded (kc=1 crash+nserror diag armed)\n");
+		}
 		if (g_is_cloudd) {
 			install_cloudd_compat_hooks();
 			rw_cloudd_register_add_image_if_needed();
