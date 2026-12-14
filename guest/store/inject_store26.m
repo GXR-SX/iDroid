@@ -3871,9 +3871,9 @@ rw_store_signal_handler(int sig, siginfo_t *info, void *uctx)
 			if (uctx != NULL) {
 				ucontext_t *uc = (ucontext_t *)uctx;
 				if (uc->uc_mcontext != NULL) {
-					pc = (uint64_t)uc->uc_mcontext->__ss.__pc;
-					lr = (uint64_t)uc->uc_mcontext->__ss.__lr;
-					sp = (uint64_t)uc->uc_mcontext->__ss.__sp;
+					pc = (uint64_t)__darwin_arm_thread_state64_get_pc(uc->uc_mcontext->__ss);
+					lr = (uint64_t)__darwin_arm_thread_state64_get_lr(uc->uc_mcontext->__ss);
+					sp = (uint64_t)__darwin_arm_thread_state64_get_sp(uc->uc_mcontext->__ss);
 				}
 			}
 #else
