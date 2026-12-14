@@ -15,7 +15,7 @@ import (
 // Bump whenever launchdDisabledLabels, launchdDisabledAppExtensions, or
 // launchdCoreKeepLabels changes so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v18\n"
+const launchdPruneVersion = "p1-2-v19\n"
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
@@ -28,7 +28,12 @@ const launchdPruneVersion = "p1-2-v18\n"
 // (bluetoothd, wifid, WirelessRadioManager, PerfPowerServices, seld, aonsensed,
 // biometrickitd.pearl, mobileactivationd, manageddeviced, sleepd) are intentionally NOT here.
 var launchdDisabledLabels = []string{
-	// IOWatchdog, NVMe panic dump, CoreDevice TCP pairing.
+	// Absent SEP DRM, IOWatchdog, NVMe panic dump, CoreDevice TCP pairing. fairplayd is
+	// named for its SEP generation: H2 on the iPhone, A2 on the iPad. While launchd keeps
+	// its MachServices, a synchronous request to com.apple.fairplayd.versioned waits for an
+	// answer that never comes; locationd and AppStore stall on it.
+	"com.apple.fairplayd.H2",
+	"com.apple.fairplayd.A2",
 	"com.apple.watchdogd",
 	"com.apple.DumpPanic",
 	"com.apple.dt.remotepairingdeviced",
@@ -215,7 +220,7 @@ var launchdDisabledLabels = []string{
 	"com.apple.assetsd.nebulad",
 }
 
-// On-demand Apple Account, iCloud, Find My, and FairPlay services restored on iOS and iPadOS;
+// On-demand Apple Account, iCloud, and Find My services restored on iOS and iPadOS;
 // watchOS keeps the previous disabled behavior via disabledLabels(true).
 var accountServiceLabels = []string{
 	"com.apple.cloudd",
@@ -232,8 +237,6 @@ var accountServiceLabels = []string{
 	"com.apple.findmy.findmylocated",
 	"com.apple.icloud.findmydeviced",
 	"com.apple.icloud.searchpartyd",
-	"com.apple.fairplayd.H2",
-	"com.apple.fairplayd.A2",
 }
 
 // Daemons an earlier prune disabled that apps turned out to need: disableDaemons takes them

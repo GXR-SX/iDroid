@@ -4039,24 +4039,14 @@ static volatile int g_fp_disk_cache = 0; /* 0=unprobed, 1=present, -1=absent */
 static bool
 rw_fp_daemon_files_present(void)
 {
-	int cached = __atomic_load_n(&g_fp_disk_cache, __ATOMIC_ACQUIRE);
-	if (cached != 0) {
-		return cached > 0;
-	}
-	static const char *const k_paths[] = {
-		"/System/Library/LaunchDaemons/com.apple.fairplayd.H2.plist",
-		"/System/Library/LaunchDaemons/com.apple.fairplayd.plist",
-		"/System/Library/LaunchDaemons/com.apple.fairplayd.H2.dev.plist",
-	};
-	bool found = false;
-	for (size_t i = 0u; i < sizeof(k_paths) / sizeof(k_paths[0]); i++) {
-		if (access(k_paths[i], F_OK) == 0) {
-			found = true;
-			break;
-		}
-	}
-	__atomic_store_n(&g_fp_disk_cache, found ? 1 : -1, __ATOMIC_RELEASE);
-	return found;
+	/*
+	 * iDroid disables com.apple.fairplayd.H2 in /System/Library/xpc/launchd.plist
+	 * and /private/var/db/com.apple.xpc.launchd/disabled.plist while leaving
+	 * /System/Library/LaunchDaemons/ untouched on disk. Report absent unless
+	 * RW_FAIRPLAYD_FORCE_PROBE=1 overrides via g_fp_force_probe.
+	 */
+	(void)g_fp_disk_cache;
+	return false;
 }
 
 static bool

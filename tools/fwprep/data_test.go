@@ -289,10 +289,10 @@ func TestStoreAndICloudDaemonsReenabled(t *testing.T) {
 		"com.apple.findmy.findmylocated",
 		"com.apple.icloud.findmydeviced",
 		"com.apple.icloud.searchpartyd",
-		"com.apple.fairplayd.H2",
-		"com.apple.fairplayd.A2",
 	}
 	keptDisabled := []string{
+		"com.apple.fairplayd.H2",
+		"com.apple.fairplayd.A2",
 		"com.apple.watchdogd",
 		"com.apple.devicecheckd",
 	}
@@ -356,8 +356,8 @@ func TestStoreAndICloudDaemonsReenabled(t *testing.T) {
 		}
 	}
 
-	// Verify pruneLaunchdCache preserves eager apsd, strips eager keys from on-demand akd/appstored/fairplayd.H2,
-	// and removes watchdogd.
+	// Verify pruneLaunchdCache preserves eager apsd, strips eager keys from on-demand akd/appstored,
+	// and removes fairplayd.H2.
 	root := t.TempDir()
 	xpcDir := filepath.Join(root, "System/Library/xpc")
 	if err := os.MkdirAll(xpcDir, 0o755); err != nil {
@@ -386,12 +386,7 @@ func TestStoreAndICloudDaemonsReenabled(t *testing.T) {
 			},
 			"/System/Library/LaunchDaemons/com.apple.fairplayd.H2.plist": map[string]any{
 				"Label":        "com.apple.fairplayd.H2",
-				"RunAtLoad":    true,
 				"MachServices": map[string]any{"com.apple.fairplayd": true},
-			},
-			"/System/Library/LaunchDaemons/com.apple.watchdogd.plist": map[string]any{
-				"Label":        "com.apple.watchdogd",
-				"MachServices": map[string]any{"com.apple.watchdogd": true},
 			},
 		},
 	}); err != nil {
@@ -416,7 +411,6 @@ func TestStoreAndICloudDaemonsReenabled(t *testing.T) {
 	for _, key := range []string{
 		"/System/Library/LaunchDaemons/com.apple.akd.plist",
 		"/System/Library/LaunchDaemons/com.apple.appstored.plist",
-		"/System/Library/LaunchDaemons/com.apple.fairplayd.H2.plist",
 	} {
 		job, ok := lds[key].(map[string]any)
 		if !ok {
@@ -431,8 +425,8 @@ func TestStoreAndICloudDaemonsReenabled(t *testing.T) {
 			t.Errorf("%s lost MachServices: %#v", key, job)
 		}
 	}
-	if _, ok := lds["/System/Library/LaunchDaemons/com.apple.watchdogd.plist"]; ok {
-		t.Error("com.apple.watchdogd was not removed")
+	if _, ok := lds["/System/Library/LaunchDaemons/com.apple.fairplayd.H2.plist"]; ok {
+		t.Error("com.apple.fairplayd.H2 was not removed")
 	}
 }
 
