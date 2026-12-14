@@ -103,6 +103,7 @@ static bool g_is_cdpd = false;
 static bool g_is_cloudd = false;
 static bool g_is_icloud_kc_only = false;
 static bool g_is_apsd = false;
+static bool g_is_fp_diag_only = false;
 static bool g_needs_kc_compat = false;
 static bool g_fp_force_probe = false;
 static volatile int g_itunescloudd_all_done = 0;
@@ -3715,7 +3716,7 @@ static volatile int g_uncaught_installed = 0;
 static bool
 rw_store_should_tee_appstore_diag(void)
 {
-	return g_is_appstore || g_is_ams_ui_proc || g_is_authkit_ui ||
+	return g_is_appstore || g_is_ams_ui_proc || g_is_authkit_ui || g_is_fp_diag_only ||
 	    strcmp(g_proc, "amsaccountsd") == 0 ||
 	    strcmp(g_proc, "amsengagementd") == 0 ||
 	    strcmp(g_proc, "storekitd") == 0 ||
@@ -3913,7 +3914,7 @@ rw_store_signal_handler(int sig, siginfo_t *info, void *uctx)
 static void
 rw_install_store_crash_diag(void)
 {
-	if (!(g_is_appstore || g_is_ams_ui_proc || g_is_authkit_ui)) {
+	if (!(g_is_appstore || g_is_ams_ui_proc || g_is_authkit_ui || g_is_fp_diag_only)) {
 		return;
 	}
 	if (__atomic_exchange_n(&g_uncaught_installed, 1, __ATOMIC_ACQ_REL) == 0) {
@@ -5359,6 +5360,8 @@ rw_capture_api_token(NSData *data)
 	}
 }
 
+static bool rw_fetch_web_api_token(void);
+
 static id
 rw_make_media_token(void)
 {
@@ -5371,7 +5374,20 @@ rw_make_media_token(void)
 	strlcpy(buf, g_api_token, sizeof(buf));
 	pthread_mutex_unlock(&g_token_mu);
 
-	NSString *tokStr = buf[0] != '\0' ? [NSString stringWithUTF8String:buf] : @"redwood-media-token";
+	if (buf[0] == '\0' && pthread_main_np() == 0) {
+		(void)rw_fetch_web_api_token();
+		pthread_mutex_lock(&g_token_mu);
+		strlcpy(buf, g_api_token, sizeof(buf));
+		pthread_mutex_unlock(&g_token_mu);
+	}
+	if (buf[0] == '\0') {
+		return nil;
+	}
+
+	NSString *tokStr = [NSString stringWithUTF8String:buf];
+	if (tokStr == nil || tokStr.length == 0) {
+		return nil;
+	}
 	NSDate *exp = [NSDate dateWithTimeIntervalSinceNow:36000.0];
 	typedef id (*rw_media_tok_init_fn_t)(__attribute__((ns_consumed)) id, SEL, id, id, double, BOOL)
 	    __attribute__((ns_returns_retained));
@@ -5738,6 +5754,15 @@ hook_urlcfg_ephemeral(id self, SEL _cmd)
 	return cfg;
 }
 
+static id (*orig_urlcfg_background)(id, SEL, id);
+static id
+hook_urlcfg_background(id self, SEL _cmd, id identifier)
+{
+	id cfg = orig_urlcfg_background != NULL ? orig_urlcfg_background(self, _cmd, identifier) : nil;
+	rw_apply_session_cfg_http3_optout(cfg);
+	return cfg;
+}
+
 /* ARC-safe init ABI: consumes +1 self and returns +1 retained without autorelease churn */
 typedef id (*rw_mreq_init_fn_t)(__attribute__((ns_consumed)) id, SEL, NSURL *,
     NSURLRequestCachePolicy, NSTimeInterval) __attribute__((ns_returns_retained));
@@ -5951,7 +5976,173 @@ hook_sess_create(id self, SEL _cmd, id req, unsigned long long sp, id activity, 
 	}
 }
 
-/* AppStore fetchMediaToken: wait cleanly on condvar for real token or storefront apiToken */
+static bool
+rw_is_jwt_char(unsigned char c)
+{
+	return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+	    (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.';
+}
+
+static bool
+rw_extract_jwt_from_text(const uint8_t *bytes, size_t len, char *out, size_t out_sz)
+{
+	static const char kJwtPrefix[] = "eyJhbGciOi";
+	static const size_t kJwtPrefixLen = sizeof(kJwtPrefix) - 1u;
+	if (bytes == NULL || out == NULL || out_sz < 128u || len < 80u) {
+		return false;
+	}
+	for (size_t i = 0u; i + kJwtPrefixLen <= len; i++) {
+		if (bytes[i] != 'e' || memcmp(bytes + i, kJwtPrefix, kJwtPrefixLen) != 0) {
+			continue;
+		}
+		if (i > 0u && rw_is_jwt_char(bytes[i - 1u])) {
+			continue;
+		}
+		size_t j = i;
+		size_t dot1 = 0u;
+		size_t dot2 = 0u;
+		int dots = 0;
+		while (j < len && rw_is_jwt_char(bytes[j]) && (j - i) < out_sz) {
+			if (bytes[j] == '.') {
+				dots++;
+				if (dots == 1) {
+					dot1 = j - i;
+				} else if (dots == 2) {
+					dot2 = j - i;
+				}
+			}
+			j++;
+		}
+		size_t tok_len = j - i;
+		if (dots == 2 && tok_len >= 80u && tok_len < out_sz &&
+		    dot1 >= 12u && dot2 > dot1 + 12u && tok_len > dot2 + 16u) {
+			memcpy(out, bytes + i, tok_len);
+			out[tok_len] = '\0';
+			return true;
+		}
+		i = j;
+	}
+	return false;
+}
+
+static NSURLSession *
+rw_web_token_session(void)
+{
+	static NSURLSession *session = nil;
+	static dispatch_once_t onceToken;
+
+	dispatch_once(&onceToken, ^{
+		NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+		cfg.timeoutIntervalForRequest = 10.0;
+		cfg.timeoutIntervalForResource = 12.0;
+		cfg.requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
+		cfg.HTTPShouldUsePipelining = NO;
+		cfg.HTTPShouldSetCookies = NO;
+		cfg.HTTPCookieStorage = nil;
+		cfg.URLCache = nil;
+		rw_apply_session_cfg_http3_optout(cfg);
+		session = [NSURLSession sessionWithConfiguration:cfg];
+	});
+	return session;
+}
+
+static void
+rw_cond_wait_ms(pthread_cond_t *cv, pthread_mutex_t *mu, int64_t wait_ms)
+{
+	if (wait_ms <= 0LL) {
+		return;
+	}
+#ifdef __APPLE__
+	struct timespec rel;
+	rel.tv_sec = (time_t)(wait_ms / 1000LL);
+	rel.tv_nsec = (long)((wait_ms % 1000LL) * 1000000LL);
+	(void)pthread_cond_timedwait_relative_np(cv, mu, &rel);
+#else
+	struct timespec ts;
+	struct timeval tv;
+	gettimeofday(&tv, NULL);
+	ts.tv_sec = tv.tv_sec + (time_t)(wait_ms / 1000LL);
+	ts.tv_nsec = tv.tv_usec * 1000L + (long)((wait_ms % 1000LL) * 1000000LL);
+	if (ts.tv_nsec >= 1000000000L) {
+		ts.tv_sec++;
+		ts.tv_nsec -= 1000000000L;
+	}
+	(void)pthread_cond_timedwait(cv, mu, &ts);
+#endif
+}
+
+static bool
+rw_fetch_web_api_token(void)
+{
+	static bool s_fetching = false;
+	static int64_t s_last_fail_ms = 0;
+
+	if (pthread_main_np() != 0) {
+		pthread_mutex_lock(&g_token_mu);
+		bool have = (g_api_token[0] != '\0');
+		pthread_mutex_unlock(&g_token_mu);
+		return have;
+	}
+
+	pthread_mutex_lock(&g_token_mu);
+	if (g_api_token[0] != '\0') {
+		pthread_mutex_unlock(&g_token_mu);
+		return true;
+	}
+	if (s_fetching) {
+		int64_t end_ms = rw_monotonic_ms() + 10000LL;
+		while (s_fetching && g_api_token[0] == '\0') {
+			int64_t rem_ms = end_ms - rw_monotonic_ms();
+			if (rem_ms <= 0LL) {
+				break;
+			}
+			rw_cond_wait_ms(&g_token_cv, &g_token_mu, rem_ms);
+		}
+		bool have = (g_api_token[0] != '\0');
+		pthread_mutex_unlock(&g_token_mu);
+		return have;
+	}
+	int64_t now_ms = rw_monotonic_ms();
+	if (s_last_fail_ms > 0 && (now_ms - s_last_fail_ms) < 30000LL) {
+		pthread_mutex_unlock(&g_token_mu);
+		return false;
+	}
+	s_fetching = true;
+	pthread_mutex_unlock(&g_token_mu);
+
+	NSMutableURLRequest *req = [NSMutableURLRequest
+	    requestWithURL:[NSURL URLWithString:@"https://apps.apple.com/404"]
+	       cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
+	   timeoutInterval:10.0];
+	[req setValue:@"text/html,application/xhtml+xml" forHTTPHeaderField:@"Accept"];
+
+	long http_st = 0;
+	NSData *body = rw_sync_http_request(rw_web_token_session(), req, 10, 512u * 1024u, &http_st, NULL);
+	char tok[1536] = "";
+	bool ok = (body != nil && body.bytes != NULL &&
+	    rw_extract_jwt_from_text((const uint8_t *)body.bytes, (size_t)body.length, tok, sizeof(tok)));
+
+	pthread_mutex_lock(&g_token_mu);
+	s_fetching = false;
+	if (ok) {
+		strlcpy(g_api_token, tok, sizeof(g_api_token));
+	} else if (g_api_token[0] == '\0') {
+		s_last_fail_ms = rw_monotonic_ms();
+	}
+	pthread_cond_broadcast(&g_token_cv);
+	pthread_mutex_unlock(&g_token_mu);
+
+	if (ok) {
+		rw_log("redwood_store[%s]: fetched web media apiToken (http=%ld len=%zu)\n",
+		    g_proc, http_st, strlen(tok));
+	} else {
+		rw_log("redwood_store[%s]: fetch web media apiToken failed (http=%ld body=%zu)\n",
+		    g_proc, http_st, body != nil ? (size_t)body.length : 0u);
+	}
+	return ok;
+}
+
+/* AppStore fetchMediaToken: wait cleanly on condvar for real token or web Media API JWT */
 static id (*orig_fetch_media_token)(id, SEL);
 static id
 hook_fetch_media_token(id self, SEL _cmd)
@@ -5983,39 +6174,8 @@ hook_fetch_media_token(id self, SEL _cmd)
 			    errObj != nil ? (long)errObj.code : 0L,
 			    errObj != nil && errObj.localizedDescription.UTF8String ? errObj.localizedDescription.UTF8String : "",
 			    detail);
-			/* Wait up to 12s on condvar (monotonic relative on Apple) for storefront apiToken */
 			dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-				int64_t end_ms = rw_monotonic_ms() + 12000LL;
-				pthread_mutex_lock(&g_token_mu);
-				while (g_api_token[0] == '\0') {
-					int64_t rem_ms = end_ms - rw_monotonic_ms();
-					if (rem_ms <= 0LL) {
-						break;
-					}
-#ifdef __APPLE__
-					struct timespec rel;
-					rel.tv_sec = (time_t)(rem_ms / 1000LL);
-					rel.tv_nsec = (long)((rem_ms % 1000LL) * 1000000LL);
-					if (pthread_cond_timedwait_relative_np(&g_token_cv, &g_token_mu, &rel) != 0) {
-						break;
-					}
-#else
-					struct timespec ts;
-					struct timeval tv;
-					gettimeofday(&tv, NULL);
-					ts.tv_sec = tv.tv_sec + (time_t)(rem_ms / 1000LL);
-					ts.tv_nsec = tv.tv_usec * 1000L + (long)((rem_ms % 1000LL) * 1000000LL);
-					if (ts.tv_nsec >= 1000000000L) {
-						ts.tv_sec++;
-						ts.tv_nsec -= 1000000000L;
-					}
-					if (pthread_cond_timedwait(&g_token_cv, &g_token_mu, &ts) != 0) {
-						break;
-					}
-#endif
-				}
-				pthread_mutex_unlock(&g_token_mu);
-
+				(void)rw_fetch_web_api_token();
 				if (!((BOOL (*)(id, SEL))objc_msgSend)(ours, sel_registerName("isFinished"))) {
 					id made = rw_make_media_token();
 					if (made != nil) {
@@ -6207,6 +6367,8 @@ install_http3_session_hooks(void)
 			    (IMP)hook_urlcfg_default, (IMP *)&orig_urlcfg_default);
 			rw_hook_method("NSURLSessionConfiguration", "ephemeralSessionConfiguration", true,
 			    (IMP)hook_urlcfg_ephemeral, (IMP *)&orig_urlcfg_ephemeral);
+			rw_hook_method("NSURLSessionConfiguration", "backgroundSessionConfigurationWithIdentifier:", true,
+			    (IMP)hook_urlcfg_background, (IMP *)&orig_urlcfg_background);
 		}
 	}
 }
@@ -15277,7 +15439,15 @@ redwood_store26_init(void)
 	g_is_cloudd = rw_proc_is_cloudd_only(g_proc);
 	g_is_icloud_kc_only = rw_proc_is_icloud_kc_only(g_proc);
 	g_is_apsd = rw_proc_is_apsd_only(g_proc);
+	g_is_fp_diag_only = (strcmp(g_proc, "fileproviderd") == 0 ||
+	    strcmp(g_proc, "LocalStorageFileProvider") == 0 ||
+	    strcmp(g_proc, "com.apple.DocumentManager.Service") == 0 ||
+	    strcmp(g_proc, "Files") == 0);
 	g_wants_vfx = rw_store_proc_wants_vfx(g_proc);
+	if (g_is_fp_diag_only) {
+		rw_install_store_crash_diag();
+		return;
+	}
 	if (g_is_mad) {
 		install_mad_hooks();
 		return;

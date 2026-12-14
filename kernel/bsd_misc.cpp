@@ -239,14 +239,30 @@ Sys persona_call(const uint64_t* a) {
         if (id_of(i) == id) { if (a[2]) memcpy(gp<uint8_t>(a[2]), t->info[i], 348); return Sys::ok(0); }
       return Sys::fail(d::ESRCH_);
     }
-    case 7: case 9: {  // FIND (by name/uid in info), FIND_BY_TYPE (info->persona_type)
+    case 7: case 9: {  // FIND (by name/id/type in info), FIND_BY_TYPE (info->persona_type)
+      if (op == 7 && !a[2]) return Sys::fail(d::EINVAL_);
+      uint32_t want_id = 0;
       int32_t want_type = -1;
-      if (op == 9 && a[2]) memcpy(&want_type, gp<uint8_t>(a[2]) + 8, 4);
+      char want_name[256] = {};
+      if (a[2]) {
+        if (!vm::range_in_guest(a[2], 344)) return Sys::fail(d::EFAULT_);
+        const uint8_t* q = gp<uint8_t>(a[2]);
+        memcpy(&want_id, q + 4, 4);
+        memcpy(&want_type, q + 8, 4);
+        memcpy(want_name, q + 88, sizeof want_name);
+        want_name[sizeof want_name - 1] = '\0';
+      }
       uint64_t cap = 0;
       if (a[4]) memcpy(&cap, gp<uint8_t>(a[4]), 8);
       uint64_t found = 0;
       for (int i = 0; i < t->n; ++i) {
-        if (op == 9 && type_of(i) != want_type) continue;
+        if (op == 9) {
+          if (type_of(i) != want_type) continue;
+        } else {
+          if (want_name[0] && strncmp(reinterpret_cast<const char*>(t->info[i] + 88), want_name, 256) != 0) continue;
+          if (want_id != 0 && want_id != 0xffffffffu && id_of(i) != want_id) continue;
+          if (want_type > 0 && type_of(i) != want_type) continue;
+        }
         if (a[3] && found < cap) { uint32_t id = id_of(i); memcpy(gp<uint8_t>(a[3]) + 4 * found, &id, 4); }
         ++found;
       }

@@ -9,6 +9,7 @@
 #include <netinet/tcp.h>
 #include <sys/eventfd.h>
 #include <sys/inotify.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/random.h>
 #include <sys/socket.h>
@@ -1258,7 +1259,10 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
   }
   const bool out_if = get && level == IPPROTO_IP && opt == kIpOutIf;
   bool nosigpipe = false;
-  bool policy = false;  // advisory Darwin options: set is accepted, get answers 0
+  bool policy = false;    // advisory Darwin options: set is accepted, get answers 0 int
+  bool zero_blob = false; // variable-size advisory blobs (e.g. NECP UUID/attributes)
+  bool nread = false;     // SO_NREAD -> FIONREAD
+  bool tcp_info = false;  // TCP_INFO / TCP_CONNECTION_INFO
   bool is_timeval = false;
   if (level == 0xffff) {
     level = SOL_SOCKET;
@@ -1273,6 +1277,10 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
       case 0x1006: opt = SO_RCVTIMEO; is_timeval = true; break;
       case 0x1007: opt = SO_ERROR; break;
       case 0x1008: opt = SO_TYPE; break;
+      case 0x1020:
+        if (!get) return Sys::fail(d::ENOPROTOOPT_);
+        nread = true;
+        break;
       case 0x1022:
         if (!get) return Sys::ok();  // send uses MSG_NOSIGNAL
         nosigpipe = true;
@@ -1280,20 +1288,82 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
       // SO_RESTRICTIONS (interfaces a socket may not use) and SO_OPPORTUNISTIC (traffic
       // that yields to others): Darwin's network policy, which the one interface here has
       // nothing to apply to. lockdownd closes its listener where SO_RESTRICTIONS fails.
-      case 0x1081: case 0x1102:
+      // Traffic class, QoS marking, sleep wake, and background/fallback hints are similarly
+      // advisory on the single Android network link.
+      case 0x1081: case 0x1083: case 0x1086: case 0x1087:
+      case 0x1102: case 0x1104: case 0x1105:
+      case 0x1113: case 0x1114: case 0x1115: case 0x1116: case 0x1117:
+      case 0x10000: case 0x20000:
         if (!get) return Sys::ok();
         policy = true;
+        break;
+      case 0x1109:  // SO_NECP_ATTRIBUTES
+      case 0x1111:  // SO_NECP_CLIENTUUID
+        if (!get) {
+          if (a[4] && !vm::range_in_guest(a[3], a[4])) return Sys::fail(d::EFAULT_);
+          return Sys::ok();
+        }
+        zero_blob = true;
         break;
       default:
         ILOG(kMissing, "sockopt %s SOL_SOCKET opt %#x (%s)", get ? "get" : "set", opt, g_exe_path);
         return Sys::fail(d::ENOPROTOOPT_);
     }
-  } else if (level == IPPROTO_IP && opt == 3) {
-    opt = IP_TOS;
-  } else if (level == IPPROTO_TCP && opt == 1) {
-    opt = TCP_NODELAY;
-  } else if (level == IPPROTO_IPV6 && opt == 27) {
-    opt = IPV6_V6ONLY;
+  } else if (level == IPPROTO_IP && !out_if) {
+    switch (opt) {
+      case 3: opt = IP_TOS; break;
+      case 26: opt = 8; break;   // IP_PKTINFO / IP_RECVPKTINFO
+      case 27: opt = 13; break;  // IP_RECVTOS
+      case 25:                   // IP_BOUND_IF
+      case 28:                   // IP_DONTFRAG
+      case 65:                   // IP_TRAFFIC_MGT_BACKGROUND
+        if (!get) return Sys::ok();
+        policy = true;
+        break;
+      default:
+        ILOG(kMissing, "sockopt %s level %d opt %#x (%s)", get ? "get" : "set", level, opt, g_exe_path);
+        return Sys::fail(d::ENOPROTOOPT_);
+    }
+  } else if (level == IPPROTO_TCP) {
+    switch (opt) {
+      case 1: opt = TCP_NODELAY; break;
+      case 0x10: opt = 4; break;   // TCP_KEEPALIVE -> TCP_KEEPIDLE
+      case 0x101: opt = 5; break;  // TCP_KEEPINTVL
+      case 0x102: opt = 6; break;  // TCP_KEEPCNT
+      case 0x201: opt = 25; break; // TCP_NOTSENT_LOWAT
+      case 0x20:                   // TCP_CONNECTIONTIMEOUT
+      case 0x80:                   // TCP_RXT_CONNDROPTIME
+      case 0x104:                  // TCP_ENABLE_ECN
+      case 0x105:                  // TCP_FASTOPEN
+      case 0x210:                  // TCP_ECN_MODE
+        if (!get) return Sys::ok();
+        policy = true;
+        break;
+      case 0x106:                  // TCP_CONNECTION_INFO
+      case 0x200:                  // TCP_INFO
+        if (!get) return Sys::fail(d::ENOPROTOOPT_);
+        tcp_info = true;
+        break;
+      default:
+        ILOG(kMissing, "sockopt %s level %d opt %#x (%s)", get ? "get" : "set", level, opt, g_exe_path);
+        return Sys::fail(d::ENOPROTOOPT_);
+    }
+  } else if (level == IPPROTO_IPV6) {
+    switch (opt) {
+      case 27: opt = IPV6_V6ONLY; break;
+      case 35: opt = 66; break;  // IPV6_RECVTCLASS
+      case 36: opt = 67; break;  // IPV6_TCLASS
+      case 37: opt = 51; break;  // IPV6_RECVHOPLIMIT
+      case 61: opt = 49; break;  // IPV6_RECVPKTINFO
+      case 62: opt = 62; break;  // IPV6_DONTFRAG
+      case 125:                  // IPV6_BOUND_IF
+        if (!get) return Sys::ok();
+        policy = true;
+        break;
+      default:
+        ILOG(kMissing, "sockopt %s level %d opt %#x (%s)", get ? "get" : "set", level, opt, g_exe_path);
+        return Sys::fail(d::ENOPROTOOPT_);
+    }
   } else if (!out_if) {
     ILOG(kMissing, "sockopt %s level %d opt %#x (%s)", get ? "get" : "set", level, opt, g_exe_path);
     return Sys::fail(d::ENOPROTOOPT_);
@@ -1328,7 +1398,22 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
   }
   if (!vm::range_in_guest(a[4], sizeof(socklen_t))) return Sys::fail(d::EFAULT_);
   auto* len = gp<socklen_t>(a[4]);
-  if (out_if || nosigpipe || policy || (level == SOL_SOCKET && opt == SO_ERROR)) {
+  if (zero_blob || tcp_info) {
+    const socklen_t cap = tcp_info ? 512 : 4096;
+    const socklen_t out_len = std::min<socklen_t>(*len, cap);
+    if (out_len && !vm::range_in_guest(a[3], out_len)) return Sys::fail(d::EFAULT_);
+    if (out_len) memset(gp<void>(a[3]), 0, out_len);
+    if (tcp_info && out_len >= 1) {
+      sockaddr_storage peer{};
+      socklen_t size = sizeof peer;
+      if (!getpeername(fd, reinterpret_cast<sockaddr*>(&peer), &size)) {
+        *gp<uint8_t>(a[3]) = 4;  // TCPS_ESTABLISHED
+      }
+    }
+    *len = out_len;
+    return Sys::ok();
+  }
+  if (out_if || nosigpipe || policy || nread || (level == SOL_SOCKET && opt == SO_ERROR)) {
     if (!vm::range_in_guest(a[3], sizeof(int))) return Sys::fail(d::EFAULT_);
     if (*len < sizeof(int)) return Sys::fail(d::EINVAL_);
     int value = 0;
@@ -1337,6 +1422,8 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
       value = 1;
     } else if (policy) {
       value = 0;
+    } else if (nread) {
+      if (ioctl(fd, FIONREAD, &value) < 0) return Sys::fail(d::err(errno));
     } else if (out_if) {
       // Network.framework associates a connected socket with its NECP path.
       sockaddr_storage peer{};

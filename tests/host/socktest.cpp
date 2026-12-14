@@ -415,6 +415,102 @@ int main() {
     }
   }
 
+  // Darwin SOL_SOCKET and IPPROTO_TCP options used by cloudd, accountsd, and NSURLSession.
+  {
+    auto sl = call(B_socket, {2 /*AF_INET*/, SOCK_STREAM, 0});
+    int lfd = int(sl.v0);
+    darwin_in(kAddr, 0, htonl(INADDR_LOOPBACK));
+    auto sb = call(B_bind, {static_cast<uint64_t>(lfd), G(kAddr), 16});
+    socklen_t alen = 16;
+    memcpy(gmem + kLen, &alen, sizeof alen);
+    auto sg = call(B_getsockname, {static_cast<uint64_t>(lfd), G(kAddr), G(kLen)});
+    auto sli = call(B_listen, {static_cast<uint64_t>(lfd), 4});
+    auto sc = call(B_socket, {2 /*AF_INET*/, SOCK_STREAM, 0});
+    int cfd = int(sc.v0);
+    auto sco = call(B_connect, {static_cast<uint64_t>(cfd), G(kAddr), 16});
+    socklen_t plen = 16;
+    memcpy(gmem + kLen, &plen, sizeof plen);
+    auto sa = call(B_accept, {static_cast<uint64_t>(lfd), G(kPeer), G(kLen)});
+    int afd = int(sa.v0);
+    check("TCP loopback sockets for sockopt tests", !sl.err && !sb.err && !sg.err && !sli.err && !sc.err && !sco.err && !sa.err && cfd >= 0 && afd >= 0);
+    if (cfd >= 0 && afd >= 0) {
+      constexpr uint64_t kSolSocket = 0xffff;
+      constexpr uint64_t kProtoTcp = 6;
+      constexpr uint64_t kSoNread = 0x1020;
+      constexpr uint64_t kSoTrafficClass = 0x1086;
+      constexpr uint64_t kSoNecpClientUuid = 0x1111;
+      constexpr uint64_t kSoNoWakeFromSleep = 0x10000;
+      constexpr uint64_t kTcpConnectionInfo = 0x106;
+      constexpr uint64_t kTcpInfo = 0x200;
+
+      // SO_NREAD reflects buffered bytes via FIONREAD.
+      const char payload[5] = {'h', 'e', 'l', 'l', 'o'};
+      ssize_t wn = write(afd, payload, sizeof payload);
+      check("write payload for SO_NREAD", wn == 5);
+      struct pollfd pfd{cfd, POLLIN, 0};
+      poll(&pfd, 1, 1000);
+      int nread_val = -1;
+      socklen_t nread_len = sizeof nread_val;
+      memcpy(gmem + kData, &nread_val, sizeof nread_val);
+      memcpy(gmem + kLen, &nread_len, sizeof nread_len);
+      auto rn = call(B_getsockopt, {static_cast<uint64_t>(cfd), kSolSocket, kSoNread, G(kData), G(kLen)});
+      memcpy(&nread_val, gmem + kData, sizeof nread_val);
+      check("getsockopt SO_NREAD returns 5 bytes", !rn.err && nread_val == 5);
+
+      // Advisory scalar options: SO_TRAFFIC_CLASS and SO_NOWAKEFROMSLEEP.
+      int one = 1;
+      memcpy(gmem + kData, &one, sizeof one);
+      auto stc = call(B_setsockopt, {static_cast<uint64_t>(cfd), kSolSocket, kSoTrafficClass, G(kData), sizeof one});
+      auto snw = call(B_setsockopt, {static_cast<uint64_t>(cfd), kSolSocket, kSoNoWakeFromSleep, G(kData), sizeof one});
+      check("setsockopt SO_TRAFFIC_CLASS & SO_NOWAKEFROMSLEEP succeed", !stc.err && !snw.err);
+
+      int got_int = 99;
+      socklen_t got_len = sizeof got_int;
+      memcpy(gmem + kData, &got_int, sizeof got_int);
+      memcpy(gmem + kLen, &got_len, sizeof got_len);
+      auto gnw = call(B_getsockopt, {static_cast<uint64_t>(cfd), kSolSocket, kSoNoWakeFromSleep, G(kData), G(kLen)});
+      memcpy(&got_int, gmem + kData, sizeof got_int);
+      check("getsockopt SO_NOWAKEFROMSLEEP returns 0", !gnw.err && got_int == 0);
+
+      // SO_NECP_CLIENTUUID (16-byte UUID set/get).
+      uint8_t uuid[16];
+      memset(uuid, 0xAB, sizeof uuid);
+      memcpy(gmem + kData, uuid, sizeof uuid);
+      auto su = call(B_setsockopt, {static_cast<uint64_t>(cfd), kSolSocket, kSoNecpClientUuid, G(kData), sizeof uuid});
+      socklen_t ulen = sizeof uuid;
+      memcpy(gmem + kLen, &ulen, sizeof ulen);
+      auto gu = call(B_getsockopt, {static_cast<uint64_t>(cfd), kSolSocket, kSoNecpClientUuid, G(kData), G(kLen)});
+      memcpy(uuid, gmem + kData, sizeof uuid);
+      memcpy(&ulen, gmem + kLen, sizeof ulen);
+      bool all_zero = true;
+      for (uint8_t b : uuid) if (b != 0) all_zero = false;
+      check("SO_NECP_CLIENTUUID set/get succeeds and zeroes", !su.err && !gu.err && ulen == 16 && all_zero);
+
+      // TCP_CONNECTION_INFO / TCP_INFO on connected socket reports tcpi_state == 4 (ESTABLISHED).
+      uint8_t info[120];
+      memset(info, 0xFF, sizeof info);
+      socklen_t ilen = sizeof info;
+      memcpy(gmem + kData, info, sizeof info);
+      memcpy(gmem + kLen, &ilen, sizeof ilen);
+      auto gci = call(B_getsockopt, {static_cast<uint64_t>(cfd), kProtoTcp, kTcpConnectionInfo, G(kData), G(kLen)});
+      memcpy(info, gmem + kData, sizeof info);
+      memcpy(&ilen, gmem + kLen, sizeof ilen);
+      check("getsockopt TCP_CONNECTION_INFO returns ESTABLISHED", !gci.err && ilen == sizeof info && info[0] == 4);
+
+      memset(info, 0xFF, sizeof info);
+      ilen = sizeof info;
+      memcpy(gmem + kData, info, sizeof info);
+      memcpy(gmem + kLen, &ilen, sizeof ilen);
+      auto gti = call(B_getsockopt, {static_cast<uint64_t>(cfd), kProtoTcp, kTcpInfo, G(kData), G(kLen)});
+      memcpy(info, gmem + kData, sizeof info);
+      memcpy(&ilen, gmem + kLen, sizeof ilen);
+      check("getsockopt TCP_INFO returns ESTABLISHED", !gti.err && ilen == sizeof info && info[0] == 4);
+    }
+    if (afd >= 0) close(afd);
+    if (cfd >= 0) close(cfd);
+    if (lfd >= 0) close(lfd);
+  }
+
   if (failures) {
     fprintf(stderr, "socktest: %d failed\n", failures);
     return 1;
