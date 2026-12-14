@@ -306,11 +306,11 @@ func repruneOldRoot(t *testing.T, stamp string) {
 	}
 	// Stale LaunchServices .csstore files are cleared once when launchdPruneVersion changes,
 	// and left untouched when the stamp already matches.
-	lsDir := filepath.Join(root, "private/var/containers/Shared/SystemGroup/systemgroup.com.apple.lsd.iconscache/Library/Caches")
+	lsDir := filepath.Join(root, "private/var/mobile/Containers/Data/InternalDaemon/UUID-1/Library/Caches")
 	if err := os.MkdirAll(lsDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	csstore := filepath.Join(lsDir, "com.apple.LaunchServices-501-v2.csstore")
+	csstore := filepath.Join(lsDir, "SystemDataOnly-com.apple.LaunchServices-35651614-v2.csstore")
 	if err := os.WriteFile(csstore, []byte("stale"), 0o600); err != nil {
 		t.Fatal(err)
 	}

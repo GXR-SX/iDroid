@@ -6775,7 +6775,7 @@ hook_nserror_init(__attribute__((ns_consumed)) id self, SEL _cmd, id domain, NSI
 				    strstr(ds, "Alert") != NULL || strstr(ds, "XPC") != NULL ||
 				    strstr(ds, "AMS") != NULL || strstr(ds, "Mach") != NULL ||
 				    (strcmp(ds, "NSPOSIXErrorDomain") == 0 && code != 2));
-			} else if (g_is_preferences) {
+			} else if (g_is_preferences || g_is_appleaccountd) {
 				emit = (strstr(ds, "AA") != NULL || strstr(ds, "AK") != NULL ||
 				    strstr(ds, "Auth") != NULL || strstr(ds, "FM") != NULL ||
 				    strstr(ds, "Find") != NULL || strstr(ds, "CDP") != NULL ||
@@ -6840,7 +6840,8 @@ static void
 rw_install_nserror_diag_hooks(void)
 {
 	static bool done_err = false;
-	bool want = g_is_fp_diag_only || g_is_akd || g_is_preferences || strcmp(g_proc, "bird") == 0 ||
+	bool want = g_is_fp_diag_only || g_is_akd || g_is_preferences || g_is_appleaccountd ||
+	    strcmp(g_proc, "bird") == 0 ||
 	    g_is_accountsd || g_is_appstore || g_is_appstored || g_is_ams_ui_proc ||
 	    g_is_authkit_ui || strcmp(g_proc, "amsaccountsd") == 0 ||
 	    strcmp(g_proc, "itunesstored") == 0;
@@ -16066,6 +16067,8 @@ static volatile uint32_t g_late_image_epoch = 0;
 static volatile int g_late_retry_armed = 0;
 static _Thread_local int t_in_bundle_rehook = 0;
 
+static void rw_install_preferences_reach_diag(void);
+
 static void
 rw_install_all_objc_hooks(void)
 {
@@ -16087,6 +16090,7 @@ rw_install_all_objc_hooks(void)
 		return;
 	}
 	if (g_is_preferences) {
+		rw_install_preferences_reach_diag();
 		install_anisette_hooks();
 		pthread_mutex_unlock(&g_store_hook_lock);
 		return;
@@ -16318,6 +16322,73 @@ rw_load_storefront(void)
 	g_storefront = (parsed != nil && parsed.length > 0) ? parsed : @DEFAULT_STOREFRONT;
 }
 
+typedef Boolean (*rw_sc_reach_flags_fn_t)(void *target, uint32_t *flags);
+typedef int (*rw_nw_path_status_fn_t)(void *path);
+static rw_sc_reach_flags_fn_t orig_pref_sc_reach_flags = NULL;
+static rw_nw_path_status_fn_t orig_pref_nw_path_status = NULL;
+static uint32_t g_pref_reach_log_cnt = 0u;
+
+static Boolean
+hook_pref_sc_reach_flags(void *target, uint32_t *flags)
+{
+	rw_sc_reach_flags_fn_t orig = __atomic_load_n(&orig_pref_sc_reach_flags, __ATOMIC_ACQUIRE);
+	Boolean ok = orig != NULL ? orig(target, flags) : 0;
+	uint32_t f = (ok && flags != NULL) ? *flags : 0u;
+	if (__atomic_fetch_add(&g_pref_reach_log_cnt, 1u, __ATOMIC_RELAXED) < 24u) {
+		rw_log("redwood_store[Preferences]: SCNetworkReachabilityGetFlags ok=%u flags=%#x caller=%s\n",
+		    (unsigned)ok, (unsigned)f, rw_format_caller_frame(__builtin_return_address(0)));
+	}
+	return ok;
+}
+
+static int
+hook_pref_nw_path_status(void *path)
+{
+	rw_nw_path_status_fn_t orig = __atomic_load_n(&orig_pref_nw_path_status, __ATOMIC_ACQUIRE);
+	int st = orig != NULL ? orig(path) : 0;
+	if (__atomic_fetch_add(&g_pref_reach_log_cnt, 1u, __ATOMIC_RELAXED) < 24u) {
+		rw_log("redwood_store[Preferences]: nw_path_get_status st=%d caller=%s\n",
+		    st, rw_format_caller_frame(__builtin_return_address(0)));
+	}
+	return st;
+}
+
+static void
+rw_install_preferences_reach_diag(void)
+{
+	static bool logged = false;
+	if (!g_is_preferences) {
+		return;
+	}
+	if (__atomic_load_n(&orig_pref_sc_reach_flags, __ATOMIC_ACQUIRE) == NULL) {
+		rw_sc_reach_flags_fn_t sc_fn = (rw_sc_reach_flags_fn_t)dlsym(RTLD_DEFAULT, "SCNetworkReachabilityGetFlags");
+		if (sc_fn != NULL && sc_fn != hook_pref_sc_reach_flags) {
+			__atomic_store_n(&orig_pref_sc_reach_flags, sc_fn, __ATOMIC_RELEASE);
+		}
+	}
+	if (__atomic_load_n(&orig_pref_nw_path_status, __ATOMIC_ACQUIRE) == NULL) {
+		rw_nw_path_status_fn_t nw_fn = (rw_nw_path_status_fn_t)dlsym(RTLD_DEFAULT, "nw_path_get_status");
+		if (nw_fn != NULL && nw_fn != hook_pref_nw_path_status) {
+			__atomic_store_n(&orig_pref_nw_path_status, nw_fn, __ATOMIC_RELEASE);
+		}
+	}
+	struct rebinding rebs[2];
+	size_t n = 0u;
+	if (__atomic_load_n(&orig_pref_sc_reach_flags, __ATOMIC_ACQUIRE) != NULL) {
+		rebs[n++] = (struct rebinding){ "SCNetworkReachabilityGetFlags", (void *)hook_pref_sc_reach_flags, NULL };
+	}
+	if (__atomic_load_n(&orig_pref_nw_path_status, __ATOMIC_ACQUIRE) != NULL) {
+		rebs[n++] = (struct rebinding){ "nw_path_get_status", (void *)hook_pref_nw_path_status, NULL };
+	}
+	int rc = n > 0u ? rebind_symbols(rebs, n) : -1;
+	if (!logged) {
+		logged = true;
+		rw_log("redwood_store[Preferences]: reach_diag sc=%d nw=%d rebind=%d\n",
+		    orig_pref_sc_reach_flags != NULL ? 1 : 0,
+		    orig_pref_nw_path_status != NULL ? 1 : 0, rc);
+	}
+}
+
 __attribute__((constructor))
 static void
 redwood_store26_init(void)
@@ -16451,16 +16522,18 @@ redwood_store26_init(void)
 	}
 	if (g_is_preferences) {
 		rw_install_nserror_diag_hooks();
+		rw_install_preferences_reach_diag();
 		rw_install_all_objc_hooks();
-		if (rw_store_should_log_boot_banner(false, false, g_store_verbose)) {
-			rw_format_boot_hooks(hooks_buf, sizeof(hooks_buf));
-			rw_log("redwood_store[Preferences]: loaded (aa_anisette_only=1 hooks=%s)\n", hooks_buf);
-		}
+		rw_format_boot_hooks(hooks_buf, sizeof(hooks_buf));
+		rw_log("redwood_store[Preferences]: loaded (aa_anisette_only=1 hooks=%s)\n", hooks_buf);
 		if (!rw_store_hooks_complete_for_proc()) {
 			install_bundle_rehook();
 			rw_register_add_image_cb();
 		}
 		return;
+	}
+	if (g_is_appleaccountd) {
+		rw_install_nserror_diag_hooks();
 	}
 	g_is_store_proc = g_is_appstore || g_is_accountsd || g_is_ams_ui_proc ||
 	    strcmp(g_proc, "appstored") == 0 ||

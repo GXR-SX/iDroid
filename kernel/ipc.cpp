@@ -2688,8 +2688,11 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
           const char* why = !de ? "no such name" : de->dead_urefs ? "dead name" : "no send right";
           const uint32_t wp = de ? de->was_port : 0;
           if (strcmp(base, "bird") == 0) {
-            logf("ikernel: pid %d (%s) send id %#x to %#x: invalid dest (%s, was port %u)",
-                 g->tasks[g_task].pid, base, a.id, a.remote, why, wp);
+            uint64_t pc = c.uc ? static_cast<uint64_t>(c.uc->uc_mcontext.pc) : 0;
+            uint64_t lr = c.uc ? c.x()[30] : 0;
+            logf("ikernel: pid %d (%s) send id %#x to %#x (local %#x bits %#x pc %#llx lr %#llx): invalid dest (%s, was port %u)",
+                 g->tasks[g_task].pid, base, a.id, a.remote, a.local, a.bits,
+                 static_cast<unsigned long long>(pc), static_cast<unsigned long long>(lr), why, wp);
           } else {
             ILOG(kMissing, "ikernel: pid %d send id %#x to %#x: invalid dest (%s, was port %u)",
                  g->tasks[g_task].pid, a.id, a.remote, why, wp);
