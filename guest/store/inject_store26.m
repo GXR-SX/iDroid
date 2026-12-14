@@ -6447,11 +6447,19 @@ hook_sess_create(id self, SEL _cmd, id req, unsigned long long sp, id activity, 
 						if (!is_xp && (g_is_accountsd || http_st >= 400L)) {
 							rw_diag_format_resp_error(result, errObj, extra, sizeof(extra));
 						}
-						rw_log("redwood_store[%s]: AMSURL %s%s -> http=%ld err=%s:%ld %.120s %s %s\n",
+						const char *loc_s = "";
+						if ([resp isKindOfClass:[NSHTTPURLResponse class]]) {
+							NSDictionary *rh = [(NSHTTPURLResponse *)resp allHeaderFields];
+							id lv = rh[@"Location"] ?: rh[@"location"];
+							if ([lv isKindOfClass:[NSString class]] && ((NSString *)lv).UTF8String != NULL) {
+								loc_s = ((NSString *)lv).UTF8String;
+							}
+						}
+						rw_log("redwood_store[%s]: AMSURL %s%s -> http=%ld err=%s:%ld %.120s %s loc=%.96s %s\n",
 						    g_proc,
 						    hostCopy.UTF8String != NULL ? hostCopy.UTF8String : "(nil)",
 						    pathCopy.UTF8String != NULL ? pathCopy.UTF8String : "",
-						    http_st, edom, ecode, edesc, detail, extra);
+						    http_st, edom, ecode, edesc, detail, loc_s, extra);
 					}
 				} else if ((g_is_accountsd && hostCopy != nil &&
 				    [hostCopy isEqualToString:@"auth.itunes.apple.com"]) ||
@@ -6671,10 +6679,11 @@ rw_format_caller_frame(void *retaddr, char *out, size_t cap)
 		return;
 	}
 	out[0] = '\0';
-	void *bt[8];
-	int nframes = backtrace(bt, 8);
-	void *pick = retaddr;
-	for (int i = 1; i < nframes; i++) {
+	void *bt[12];
+	int nframes = backtrace(bt, 12);
+	size_t pos = 0u;
+	int logged = 0;
+	for (int i = 1; i < nframes && logged < 4; i++) {
 		Dl_info di;
 		if (bt[i] == NULL || dladdr(bt[i], &di) == 0 || di.dli_fname == NULL) {
 			continue;
@@ -6685,16 +6694,25 @@ rw_format_caller_frame(void *retaddr, char *out, size_t cap)
 		    strcmp(b, "libidroid_store.dylib") == 0) {
 			continue;
 		}
-		pick = bt[i];
-		break;
+		unsigned long off = (di.dli_fbase != NULL)
+		    ? (unsigned long)((uintptr_t)bt[i] - (uintptr_t)di.dli_fbase) : 0UL;
+		int n = snprintf(out + pos, cap - pos, "%s%.28s+0x%lx",
+		    logged == 0 ? " call=" : "<-", b, off);
+		if (n <= 0 || (size_t)n >= cap - pos) {
+			break;
+		}
+		pos += (size_t)n;
+		logged++;
 	}
-	Dl_info dli;
-	if (pick != NULL && dladdr(pick, &dli) != 0 && dli.dli_fname != NULL) {
-		const char *base = strrchr(dli.dli_fname, '/');
-		base = base != NULL ? base + 1 : dli.dli_fname;
-		unsigned long off = (dli.dli_fbase != NULL)
-		    ? (unsigned long)((uintptr_t)pick - (uintptr_t)dli.dli_fbase) : 0UL;
-		snprintf(out, cap, " call=%.32s+0x%lx", base, off);
+	if (logged == 0 && retaddr != NULL) {
+		Dl_info dli;
+		if (dladdr(retaddr, &dli) != 0 && dli.dli_fname != NULL) {
+			const char *base = strrchr(dli.dli_fname, '/');
+			base = base != NULL ? base + 1 : dli.dli_fname;
+			unsigned long off = (dli.dli_fbase != NULL)
+			    ? (unsigned long)((uintptr_t)retaddr - (uintptr_t)dli.dli_fbase) : 0UL;
+			snprintf(out, cap, " call=%.28s+0x%lx", base, off);
+		}
 	}
 }
 
@@ -6737,6 +6755,7 @@ hook_nserror_init(__attribute__((ns_consumed)) id self, SEL _cmd, id domain, NSI
 				        (code == 2 || code == 7 || code == 107 || code == 111 || code == 112 || code == 204)) ||
 				    (strcmp(ds, "TRIPBCodedInputStreamErrorDomain") == 0) ||
 				    (strcmp(ds, "GKErrorDomain") == 0) ||
+				    (strcmp(ds, "com.apple.Gestures") == 0) ||
 				    (strcmp(ds, "NSCocoaErrorDomain") == 0 && code == 4099);
 				emit = !ignore;
 			} else if (g_is_akd) {
@@ -6757,7 +6776,7 @@ hook_nserror_init(__attribute__((ns_consumed)) id self, SEL _cmd, id domain, NSI
 			const char *ps = "";
 			const char *dbgs = "";
 			char ls_loc[128] = "";
-			char caller_loc[96] = "";
+			char caller_loc[256] = "";
 			rw_format_caller_frame(retaddr, caller_loc, sizeof(caller_loc));
 			if (ui != nil) {
 				rw_diag_collect_dict_keys(ui, ukeys, sizeof(ukeys));
@@ -16324,7 +16343,10 @@ redwood_store26_init(void)
 	if (g_is_fp_diag_only) {
 		rw_install_store_crash_diag();
 		rw_install_all_objc_hooks();
-		rw_log("redwood_store[%s]: loaded (fp_diag_and_stack=1 stack=24M)\n", g_proc);
+		typedef int (*rw_sb_check_fn)(pid_t, const char *, int, ...);
+		rw_sb_check_fn sb_fn = (rw_sb_check_fn)dlsym(RTLD_DEFAULT, "sandbox_check");
+		int sb_res = sb_fn != NULL ? sb_fn(getpid(), NULL, 0) : -1;
+		rw_log("redwood_store[%s]: loaded (fp_diag_and_stack=1 stack=24M sb=%d)\n", g_proc, sb_res);
 		if (!rw_store_hooks_complete_for_proc()) {
 			install_bundle_rehook();
 			rw_register_add_image_cb();
@@ -16355,7 +16377,10 @@ redwood_store26_init(void)
 		if (strcmp(g_proc, "bird") == 0) {
 			rw_install_store_crash_diag();
 			rw_install_nserror_diag_hooks();
-			rw_log("redwood_store[bird]: loaded (kc=1 crash+nserror diag armed)\n");
+			typedef int (*rw_sb_check_fn)(pid_t, const char *, int, ...);
+			rw_sb_check_fn sb_fn = (rw_sb_check_fn)dlsym(RTLD_DEFAULT, "sandbox_check");
+			int sb_res = sb_fn != NULL ? sb_fn(getpid(), NULL, 0) : -1;
+			rw_log("redwood_store[bird]: loaded (kc=1 crash+nserror diag armed sb=%d)\n", sb_res);
 		}
 		if (g_is_cloudd) {
 			install_cloudd_compat_hooks();
