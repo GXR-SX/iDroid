@@ -6631,9 +6631,7 @@ rw_install_auth_diag_hooks(void)
 			done_amsui = true;
 		}
 	}
-	if (g_is_akd) {
-		rw_install_nserror_diag_hooks();
-	}
+	rw_install_nserror_diag_hooks();
 }
 
 typedef id (*rw_nserror_init_fn_t)(__attribute__((ns_consumed)) id, SEL, id, NSInteger, id)
@@ -6650,16 +6648,20 @@ hook_nserror_init(__attribute__((ns_consumed)) id self, SEL _cmd, id domain, NSI
 	if (orig == NULL) {
 		return nil;
 	}
+	void *retaddr = __builtin_return_address(0);
 	id ret = orig(self, _cmd, domain, code, userInfo);
 	if (ret != nil && t_in_nserror_diag == 0 && domain != nil &&
-	    __atomic_load_n(&g_nserror_diag_cnt, __ATOMIC_RELAXED) < 64u) {
+	    __atomic_load_n(&g_nserror_diag_cnt, __ATOMIC_RELAXED) < 96u) {
 		t_in_nserror_diag++;
 		NSString *dom = [domain isKindOfClass:[NSString class]] ? (NSString *)domain : nil;
 		const char *ds = dom != nil ? dom.UTF8String : NULL;
 		bool emit = false;
 		if (ds != NULL) {
 			bool is_bird = (strcmp(g_proc, "bird") == 0);
-			if (g_is_fp_diag_only || is_bird) {
+			bool is_store_auth = (g_is_accountsd || g_is_appstore || g_is_appstored ||
+			    g_is_ams_ui_proc || g_is_authkit_ui ||
+			    strcmp(g_proc, "amsaccountsd") == 0 || strcmp(g_proc, "itunesstored") == 0);
+			if (g_is_fp_diag_only || is_bird || is_store_auth) {
 				bool ignore = (strcmp(ds, "NSPOSIXErrorDomain") == 0 && (code == 2 || code == 17)) ||
 				    (strcmp(ds, "NSCocoaErrorDomain") == 0 && (code == 4 || code == 260 || code == 516)) ||
 				    (strcmp(ds, "NSURLErrorDomain") == 0 && code == -999);
@@ -6673,7 +6675,7 @@ hook_nserror_init(__attribute__((ns_consumed)) id self, SEL _cmd, id domain, NSI
 				    (strcmp(ds, "NSPOSIXErrorDomain") == 0 && code != 2));
 			}
 		}
-		if (emit && __atomic_fetch_add(&g_nserror_diag_cnt, 1u, __ATOMIC_RELAXED) < 64u) {
+		if (emit && __atomic_fetch_add(&g_nserror_diag_cnt, 1u, __ATOMIC_RELAXED) < 96u) {
 			NSDictionary *ui = [userInfo isKindOfClass:[NSDictionary class]] ? (NSDictionary *)userInfo : nil;
 			char detail[256];
 			rw_format_error_detail((NSError *)ret, detail, sizeof(detail));
@@ -6682,6 +6684,15 @@ hook_nserror_init(__attribute__((ns_consumed)) id self, SEL _cmd, id domain, NSI
 			const char *ps = "";
 			const char *dbgs = "";
 			char ls_loc[128] = "";
+			char caller_loc[96] = "";
+			Dl_info dli;
+			if (retaddr != NULL && dladdr(retaddr, &dli) != 0 && dli.dli_fname != NULL) {
+				const char *base = strrchr(dli.dli_fname, '/');
+				base = base != NULL ? base + 1 : dli.dli_fname;
+				unsigned long off = (dli.dli_fbase != NULL)
+				    ? (unsigned long)((uintptr_t)retaddr - (uintptr_t)dli.dli_fbase) : 0UL;
+				snprintf(caller_loc, sizeof(caller_loc), " call=%.32s+0x%lx", base, off);
+			}
 			if (ui != nil) {
 				rw_diag_collect_dict_keys(ui, ukeys, sizeof(ukeys));
 				id ldesc = ui[NSLocalizedDescriptionKey];
@@ -6712,8 +6723,8 @@ hook_nserror_init(__attribute__((ns_consumed)) id self, SEL _cmd, id domain, NSI
 					    lsfu_s.UTF8String != NULL ? lsfu_s.UTF8String : "");
 				}
 			}
-			rw_log("redwood_store[%s]: NSError %s:%ld %.96s ui=[%s] p=%.120s dbg=%.120s%s %s\n",
-			    g_proc, ds, (long)code, ls, ukeys, ps, dbgs, ls_loc, detail);
+			rw_log("redwood_store[%s]: NSError %s:%ld %.96s ui=[%s] p=%.120s dbg=%.120s%s%s %s\n",
+			    g_proc, ds, (long)code, ls, ukeys, ps, dbgs, ls_loc, caller_loc, detail);
 		}
 		t_in_nserror_diag--;
 	}
@@ -6724,7 +6735,11 @@ static void
 rw_install_nserror_diag_hooks(void)
 {
 	static bool done_err = false;
-	if (done_err || !(g_is_fp_diag_only || g_is_akd || strcmp(g_proc, "bird") == 0)) {
+	bool want = g_is_fp_diag_only || g_is_akd || strcmp(g_proc, "bird") == 0 ||
+	    g_is_accountsd || g_is_appstore || g_is_appstored || g_is_ams_ui_proc ||
+	    g_is_authkit_ui || strcmp(g_proc, "amsaccountsd") == 0 ||
+	    strcmp(g_proc, "itunesstored") == 0;
+	if (done_err || !want) {
 		return;
 	}
 	if (objc_getClass("NSError") != Nil &&
@@ -7048,6 +7063,83 @@ hook_ams_did_recv_data(id self, SEL _cmd, id session, id dataTask, id data)
 }
 
 static void
+rw_log_auth_resp_payload(const char *tag, id task, id data)
+{
+	if (!g_is_accountsd || ![data isKindOfClass:[NSData class]] || [(NSData *)data length] == 0u) {
+		return;
+	}
+	NSURLRequest *cur = [task respondsToSelector:@selector(currentRequest)]
+	    ? ((NSURLRequest *(*)(id, SEL))objc_msgSend)(task, @selector(currentRequest)) : nil;
+	NSString *host = cur.URL.host;
+	if (host == nil || ![host isEqualToString:@"auth.itunes.apple.com"] ||
+	    __atomic_fetch_add(&g_ams_auth_resp_data_cnt, 1u, __ATOMIC_RELAXED) >= 12u) {
+		return;
+	}
+	char extra[384] = "";
+	NSData *nd = (NSData *)data;
+	id parsed = [NSJSONSerialization JSONObjectWithData:nd options:0 error:nil];
+	if (parsed == nil) {
+		parsed = [NSPropertyListSerialization propertyListWithData:nd
+		                                                   options:NSPropertyListImmutable
+		                                                    format:NULL
+		                                                     error:nil];
+	}
+	if ([parsed isKindOfClass:[NSDictionary class]]) {
+		NSDictionary *pdict = (NSDictionary *)parsed;
+		char pkeys[160];
+		rw_diag_collect_dict_keys(pdict, pkeys, sizeof(pkeys));
+		id ft = pdict[@"failureType"] ?: pdict[@"status"] ?: pdict[@"error"] ?: pdict[@"jingleDocType"];
+		id msg = pdict[@"customerMessage"] ?: pdict[@"errorMessage"] ?: pdict[@"message"];
+		NSString *fts = [ft respondsToSelector:@selector(description)] ? [ft description] : @"";
+		NSString *msgs = [msg isKindOfClass:[NSString class]] ? (NSString *)msg : @"";
+		snprintf(extra, sizeof(extra), "pkeys=[%s] ft=%.32s msg=%.120s",
+		    pkeys, fts.UTF8String != NULL ? fts.UTF8String : "",
+		    msgs.UTF8String != NULL ? msgs.UTF8String : "");
+	} else if (nd.bytes != NULL) {
+		size_t n = nd.length > 200u ? 200u : (size_t)nd.length;
+		const uint8_t *bp = (const uint8_t *)nd.bytes;
+		size_t pos = 0u;
+		for (size_t i = 0u; i < n && pos + 1u < sizeof(extra); i++) {
+			uint8_t c = bp[i];
+			extra[pos++] = (c >= 0x20u && c < 0x7fu) ? (char)c : ' ';
+		}
+		extra[pos] = '\0';
+	}
+	rw_log("redwood_store[accountsd]: %s bytes=%lu %s\n", tag, (unsigned long)nd.length, extra);
+}
+
+static id (*orig_ph_decode_mut)(id, SEL, id, id, NSError *__autoreleasing *);
+static id
+hook_ph_decode_mut(id self, SEL _cmd, id data, id task, NSError *__autoreleasing *error)
+{
+	rw_log_auth_resp_payload("AuthRespMut", task, data);
+	return orig_ph_decode_mut != NULL ? orig_ph_decode_mut(self, _cmd, data, task, error) : nil;
+}
+
+static id (*orig_ph_decode_data)(id, SEL, id, id, NSError *__autoreleasing *);
+static id
+hook_ph_decode_data(id self, SEL _cmd, id data, id task, NSError *__autoreleasing *error)
+{
+	rw_log_auth_resp_payload("AuthRespDec", task, data);
+	return orig_ph_decode_data != NULL ? orig_ph_decode_data(self, _cmd, data, task, error) : nil;
+}
+
+static id (*orig_ams_device_serial)(id, SEL);
+static uint32_t g_serial_fallback_log_cnt = 0u;
+static id
+hook_ams_device_serial(id self, SEL _cmd)
+{
+	id r = orig_ams_device_serial != NULL ? orig_ams_device_serial(self, _cmd) : nil;
+	if ([r isKindOfClass:[NSString class]] && [(NSString *)r length] > 0u) {
+		return r;
+	}
+	if (__atomic_fetch_add(&g_serial_fallback_log_cnt, 1u, __ATOMIC_RELAXED) < 1u) {
+		rw_log("redwood_store[%s]: AMSDevice.serialNumber nil/empty -> F2LXJ0NN0D27\n", g_proc);
+	}
+	return @"F2LXJ0NN0D27";
+}
+
+static void
 install_store_hooks(void)
 {
 	if (!g_is_store_proc) {
@@ -7060,6 +7152,14 @@ install_store_hooks(void)
 	static bool done_req = false;
 	static bool done_asd = false;
 	static bool done_shim = false;
+	static bool done_serial = false;
+
+	if (!done_serial && objc_getClass("AMSDevice") != Nil) {
+		if (rw_hook_method("AMSDevice", "serialNumber", true,
+		        (IMP)hook_ams_device_serial, (IMP *)&orig_ams_device_serial)) {
+			done_serial = true;
+		}
+	}
 
 	if (g_is_accountsd && !done_acd) {
 		if (rw_hook_method("ACDDatabaseConnection", "managedObjectContext", false,
@@ -7084,6 +7184,10 @@ install_store_hooks(void)
 		    (IMP)hook_fp_devtype_accountsd, (IMP *)&orig_fp_devtype_acd) ? 1 : 0;
 		rw_hook_method("AMSURLSession", "URLSession:dataTask:didReceiveData:", false,
 		    (IMP)hook_ams_did_recv_data, (IMP *)&orig_ams_did_recv_data);
+		rw_hook_method("AMSURLProtocolHandler", "decodeMutableData:task:error:", false,
+		    (IMP)hook_ph_decode_mut, (IMP *)&orig_ph_decode_mut);
+		rw_hook_method("AMSURLProtocolHandler", "decodeData:task:error:", false,
+		    (IMP)hook_ph_decode_data, (IMP *)&orig_ph_decode_data);
 		if (cnt > 0) {
 			done_acd_ams = true;
 			rw_record_boot_hooks(RW_GRP_ACD_AMS, cnt);

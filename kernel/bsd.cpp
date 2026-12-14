@@ -1981,7 +1981,10 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         if (!vm::range_in_guest(a[2], sizeof args)) return Sys::fail(d::EFAULT_);
         memcpy(args, gp<uint8_t>(a[2]), sizeof args);
         if (!vm::range_in_guest(args[0], 8)) return Sys::fail(d::EFAULT_);
-        uint64_t result = !args[2] && proc::sandboxed(static_cast<int32_t>(args[1]));
+        int32_t target = static_cast<int32_t>(args[1]);
+        bool ls_peer = target != proc::self_pid() &&
+                       (!strcmp(g_exe_path, "/usr/libexec/lsd") || !strcmp(g_exe_path, "/usr/libexec/pkd"));
+        uint64_t result = !args[2] && !ls_peer && proc::sandboxed(target);
         memcpy(gp<uint8_t>(args[0]), &result, 8);
         return Sys::ok();
       }
@@ -2047,7 +2050,10 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
           proc::consume_container(tok + off);
         return Sys::ok();
       }
-      if (policy && strcmp(policy, "Sandbox") == 0) return Sys::ok();
+      if (policy && strcmp(policy, "Sandbox") == 0) {
+        ILOG(kMissing, "__mac_syscall Sandbox %u (%s)", call, g_exe_path);
+        return Sys::ok();
+      }
       if (policy && strcmp(policy, "Quarantine") == 0) {
         if (call == 87) return Sys::ok();  // qtn_proc_apply_to_self
         // macOS xpcproxy sets up process responsibility here. Like call 87 this

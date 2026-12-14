@@ -408,7 +408,9 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   bool profile = strstr(path_buf, "/var/containers/Bundle/Application/") != nullptr;
   char value[128];
   for (const char* key : kProfileKeys)
-    if (trap::entitlement(path_buf, key, value, sizeof value) && strcmp(value, "temporary-sandbox")) profile = true;
+    if (trap::entitlement(path_buf, key, value, sizeof value) && strcmp(value, "temporary-sandbox") &&
+        strcmp(value, "fileproviderd") && strcmp(value, "bird") && strcmp(value, "pkd"))
+      profile = true;
   if (trap::entitlement(path_buf, "com.apple.private.security.container-required", value, sizeof value)) profile = true;
   if (profile) set_sandboxed();
   probes_enable(only_matches(path_buf));
