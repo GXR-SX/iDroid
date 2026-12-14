@@ -16335,8 +16335,10 @@ hook_pref_sc_reach_flags(void *target, uint32_t *flags)
 	Boolean ok = orig != NULL ? orig(target, flags) : 0;
 	uint32_t f = (ok && flags != NULL) ? *flags : 0u;
 	if (__atomic_fetch_add(&g_pref_reach_log_cnt, 1u, __ATOMIC_RELAXED) < 24u) {
+		char caller[128] = "unknown";
+		rw_format_caller_frame(__builtin_return_address(0), caller, sizeof(caller));
 		rw_log("redwood_store[Preferences]: SCNetworkReachabilityGetFlags ok=%u flags=%#x caller=%s\n",
-		    (unsigned)ok, (unsigned)f, rw_format_caller_frame(__builtin_return_address(0)));
+		    (unsigned)ok, (unsigned)f, caller);
 	}
 	return ok;
 }
@@ -16347,8 +16349,10 @@ hook_pref_nw_path_status(void *path)
 	rw_nw_path_status_fn_t orig = __atomic_load_n(&orig_pref_nw_path_status, __ATOMIC_ACQUIRE);
 	int st = orig != NULL ? orig(path) : 0;
 	if (__atomic_fetch_add(&g_pref_reach_log_cnt, 1u, __ATOMIC_RELAXED) < 24u) {
+		char caller[128] = "unknown";
+		rw_format_caller_frame(__builtin_return_address(0), caller, sizeof(caller));
 		rw_log("redwood_store[Preferences]: nw_path_get_status st=%d caller=%s\n",
-		    st, rw_format_caller_frame(__builtin_return_address(0)));
+		    st, caller);
 	}
 	return st;
 }
