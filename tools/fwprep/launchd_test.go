@@ -160,7 +160,7 @@ func TestDNSJob(t *testing.T) {
 // v12 intelligentroutingd and generativeexperiencesd, v13 kept the iPad's fairplayd.A2, v14
 // the App Store's daemons, and v15 duetexpertd and mobileassetd.
 func TestJobRepruneOldRoot(t *testing.T) {
-	for _, stamp := range []string{"p1-2-v3\n", "p1-2-v7\n", "p1-2-v10\n", "p1-2-v11\n", "p1-2-v12\n", "p1-2-v13\n", "p1-2-v14\n", "p1-2-v15\n", "p1-2-v16\n", "p1-2-v17\n", "p1-2-v18\n", ""} {
+	for _, stamp := range []string{"p1-2-v3\n", "p1-2-v7\n", "p1-2-v10\n", "p1-2-v11\n", "p1-2-v12\n", "p1-2-v13\n", "p1-2-v14\n", "p1-2-v15\n", "p1-2-v16\n", "p1-2-v17\n", "p1-2-v18\n", "p1-2-v19\n", ""} {
 		name := strings.TrimSpace(stamp)
 		if name == "" {
 			name = "unstamped"
@@ -210,7 +210,7 @@ func repruneOldRoot(t *testing.T, stamp string) {
 		"com.apple.jetpackassetd", "com.apple.duetexpertd", "com.apple.mobileassetd",
 		"com.apple.cloudd", "com.apple.apsd", "com.apple.appleaccountd",
 		"com.apple.appleidsetupd", "com.apple.akd", "com.apple.cdpd",
-		"com.apple.followupd", "com.apple.adid", "com.apple.ctkd",
+		"com.apple.followupd", "com.apple.ctkd",
 		"com.apple.identityservicesd", "com.apple.syncdefaultsd",
 		"com.apple.findmy.findmylocated", "com.apple.icloud.findmydeviced",
 		"com.apple.icloud.searchpartyd",

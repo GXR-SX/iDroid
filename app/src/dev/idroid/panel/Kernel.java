@@ -101,6 +101,7 @@ final class Kernel {
             cmd.add("0");
         }
         java.util.List<String> gpu = Gpu.start(c, home, display);
+        Sapd.start(c, home);
         cmd.addAll(gpu);
         if (gpu.isEmpty()) {
             // Drawn on the CPU there are no GPU options, --refresh included: Settings' refresh
@@ -492,7 +493,7 @@ final class Kernel {
                 String exe = Os.readlink("/proc/" + pid + "/exe");
                 if (exe.endsWith("/libikernel.so")) {
                     android.os.Process.killProcess(pid);
-                } else if (exe.endsWith("/" + Gpu.HOST)) {
+                } else if (exe.endsWith("/" + Gpu.HOST) || exe.endsWith("/" + Sapd.HOST)) {
                     hosts.add(pid);
                 } else {
                     for (String program : Gpu.PROGRAMS)

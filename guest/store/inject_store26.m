@@ -3931,6 +3931,70 @@ rw_install_store_crash_diag(void)
 	}
 }
 
+#define RW_FP_BIG_STACK_MIN (4u << 20)
+#define RW_FP_BIG_STACK (24u << 20)
+
+static bool
+rw_is_fp_stack_boost_proc(void)
+{
+	static int cached = -1;
+	int val = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+	if (val >= 0) {
+		return val != 0;
+	}
+	const char *pn = getprogname();
+	bool hit = false;
+	if (pn != NULL && *pn != '\0') {
+		hit = strcmp(pn, "fileproviderd") == 0 ||
+		    strcmp(pn, "LocalStorageFileProvider") == 0 ||
+		    strcmp(pn, "com.apple.DocumentManager.Service") == 0 ||
+		    strcmp(pn, "Files") == 0;
+	}
+	__atomic_store_n(&cached, hit ? 1 : 0, __ATOMIC_RELAXED);
+	return hit;
+}
+
+static int
+rw_interpose_pthread_create(pthread_t *thread, const pthread_attr_t *attr,
+    void *(*start_routine)(void *), void *arg)
+{
+	if (rw_is_fp_stack_boost_proc()) {
+		if (attr == NULL) {
+			pthread_attr_t local_attr;
+			if (pthread_attr_init(&local_attr) == 0) {
+				size_t sz = 0;
+				(void)pthread_attr_getstacksize(&local_attr, &sz);
+				if (sz < RW_FP_BIG_STACK_MIN) {
+					(void)pthread_attr_setstacksize(&local_attr, RW_FP_BIG_STACK);
+				}
+				int rc = pthread_create(thread, &local_attr, start_routine, arg);
+				pthread_attr_destroy(&local_attr);
+				return rc;
+			}
+		} else {
+			void *stackaddr = NULL;
+			size_t sz = 0;
+			if (pthread_attr_getstack(attr, &stackaddr, &sz) == 0 &&
+			    stackaddr == NULL && sz < RW_FP_BIG_STACK_MIN) {
+				static pthread_mutex_t attr_mu = PTHREAD_MUTEX_INITIALIZER;
+				pthread_attr_t *mut = (pthread_attr_t *)(uintptr_t)attr;
+				pthread_mutex_lock(&attr_mu);
+				size_t orig_sz = 0;
+				(void)pthread_attr_getstacksize(attr, &orig_sz);
+				(void)pthread_attr_setstacksize(mut, RW_FP_BIG_STACK);
+				int rc = pthread_create(thread, attr, start_routine, arg);
+				if (orig_sz > 0) {
+					(void)pthread_attr_setstacksize(mut, orig_sz);
+				}
+				pthread_mutex_unlock(&attr_mu);
+				return rc;
+			}
+		}
+	}
+	return pthread_create(thread, attr, start_routine, arg);
+}
+RW_DYLD_INTERPOSE(rw_interpose_pthread_create, pthread_create);
+
 static bool
 rw_hook_method(const char *cls_name, const char *sel_name, bool is_class_method, IMP replacement, IMP *orig_out)
 {
@@ -4086,8 +4150,9 @@ rw_sapd_session(void)
 
 	dispatch_once(&onceToken, ^{
 		NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
-		cfg.timeoutIntervalForRequest = 16.0;
-		cfg.timeoutIntervalForResource = 20.0;
+		cfg.timeoutIntervalForRequest = 35.0;
+		cfg.timeoutIntervalForResource = 45.0;
+		cfg.connectionProxyDictionary = @{};
 		cfg.requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
 		cfg.HTTPShouldUsePipelining = NO;
 		cfg.HTTPShouldSetCookies = NO;
@@ -4187,8 +4252,11 @@ rw_sync_http_request(NSURLSession *sess, NSURLRequest *req, int64_t timeout_sec,
 }
 
 static NSData *
-rw_sapd_sign(NSData *data)
+rw_sapd_sign_once(NSData *data, long *status_out)
 {
+	if (status_out != NULL) {
+		*status_out = 0;
+	}
 	if (t_in_sapd_sign > 0 || data == nil || ![data isKindOfClass:[NSData class]] ||
 	    data.length == 0 || data.length > 4 * 1024 * 1024) {
 		return nil;
@@ -4207,12 +4275,41 @@ rw_sapd_sign(NSData *data)
 
 	t_in_sapd_sign++;
 	long status = 0;
-	NSData *body = rw_sync_http_request(rw_sapd_session(), req, 15, 65536u, &status, NULL);
+	NSData *body = rw_sync_http_request(rw_sapd_session(), req, 25, 65536u, &status, NULL);
 	t_in_sapd_sign--;
+	if (status_out != NULL) {
+		*status_out = status;
+	}
 	if (status > 0) {
 		rw_cb_ok(&g_sapd_cb_mu, &g_sapd_cb);
 	} else {
 		rw_cb_fail(&g_sapd_cb_mu, &g_sapd_cb, 2000LL, 16000LL);
+	}
+	return (status == 200 && body.length > 0) ? body : nil;
+}
+
+static NSData *
+rw_sapd_sign(NSData *data)
+{
+	long status = 0;
+	NSData *body = rw_sapd_sign_once(data, &status);
+	if (body.length > 0) {
+		return body;
+	}
+	/* If sapd is still warming up (503) or binding during early boot, retry briefly off main thread. */
+	if (pthread_main_np() == 0 && (status == 503 || status <= 0)) {
+		int max_tries = (status == 503) ? 8 : 2;
+		for (int i = 0; i < max_tries; i++) {
+			usleep((status == 503) ? 750000u : 300000u);
+			status = 0;
+			body = rw_sapd_sign_once(data, &status);
+			if (body.length > 0) {
+				return body;
+			}
+			if (status > 0 && status != 503) {
+				break;
+			}
+		}
 	}
 	if ((status != 200 || body.length == 0) &&
 	    (g_is_appstored || rw_store_should_tee_appstore_diag())) {
@@ -4222,7 +4319,110 @@ rw_sapd_sign(NSData *data)
 			    g_proc, status, (unsigned long)body.length);
 		}
 	}
-	return (status == 200 && body.length > 0) ? body : nil;
+	return nil;
+}
+
+static void
+rw_sapd_sign_async_step(NSMutableURLRequest *req, int attempt, void (^done)(NSData *sig, long status))
+{
+	if (attempt == 0 && rw_cb_is_open(&g_sapd_cb_mu, &g_sapd_cb)) {
+		done(nil, 0);
+		return;
+	}
+	NSURLSessionDataTask *task = [rw_sapd_session() dataTaskWithRequest:req
+	    completionHandler:^(NSData *data, NSURLResponse *resp, NSError *error) {
+		(void)error;
+		long status = 0;
+		if ([resp isKindOfClass:[NSHTTPURLResponse class]]) {
+			status = (long)[(NSHTTPURLResponse *)resp statusCode];
+		}
+		if (status == 200 && data.length > 0) {
+			rw_cb_ok(&g_sapd_cb_mu, &g_sapd_cb);
+			done(data, status);
+			return;
+		}
+		if (status <= 0) {
+			rw_cb_fail(&g_sapd_cb_mu, &g_sapd_cb, 2000LL, 16000LL);
+		} else {
+			rw_cb_ok(&g_sapd_cb_mu, &g_sapd_cb);
+		}
+		if ((status == 503 && attempt < 25) || (status <= 0 && attempt < 3)) {
+			int64_t delay_ms = (status == 503) ? 1000LL : 400LL;
+			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delay_ms * NSEC_PER_MSEC),
+			    dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+				rw_sapd_sign_async_step(req, attempt + 1, done);
+			});
+			return;
+		}
+		done(nil, status);
+	}];
+	[task resume];
+}
+
+static id
+rw_sapd_make_async_promise(id data, id (^fallbackBlock)(void), const char *label)
+{
+	if (data == nil || ![data isKindOfClass:[NSData class]]) {
+		return fallbackBlock != nil ? fallbackBlock() : nil;
+	}
+	NSData *payload = (NSData *)data;
+	if (payload.length == 0 || payload.length > 4 * 1024 * 1024) {
+		return fallbackBlock != nil ? fallbackBlock() : nil;
+	}
+	Class mutCls = objc_getClass("AMSMutablePromise");
+	NSURL *url = [NSURL URLWithString:@SAPD_SIGN_URL];
+	if (mutCls == Nil || url == nil) {
+		return fallbackBlock != nil ? fallbackBlock() : nil;
+	}
+	id mp = ((id (*)(id, SEL))objc_msgSend)((id)mutCls, sel_registerName("alloc"));
+	mp = ((id (*)(id, SEL))objc_msgSend)(mp, sel_registerName("init"));
+	if (mp == nil) {
+		return fallbackBlock != nil ? fallbackBlock() : nil;
+	}
+	NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
+	req.HTTPMethod = @"POST";
+	req.HTTPBody = payload;
+	[req setValue:@"application/octet-stream" forHTTPHeaderField:@"Content-Type"];
+
+	NSUInteger inLen = payload.length;
+	void (^fb)(void) = [fallbackBlock copy];
+	rw_sapd_sign_async_step(req, 0, ^(NSData *sig, long status) {
+		if (sig.length > 0) {
+			rw_log("redwood_store[%s]: %s %lu -> %lu B\n",
+			    g_proc, label, (unsigned long)inLen, (unsigned long)sig.length);
+			((void (*)(id, SEL, id))objc_msgSend)(mp, sel_registerName("finishWithResult:"), sig);
+			return;
+		}
+		if (g_is_appstored || rw_store_should_tee_appstore_diag()) {
+			static uint32_t g_sapd_async_fail_cnt = 0u;
+			if (__atomic_fetch_add(&g_sapd_async_fail_cnt, 1u, __ATOMIC_RELAXED) < 4u) {
+				rw_log("redwood_store[%s]: sapd /sign async unavailable (http=%ld)\n",
+				    g_proc, status);
+			}
+		}
+		id origP = fb != nil ? fb() : nil;
+		if (origP != nil && [origP respondsToSelector:sel_registerName("addFinishBlock:")]) {
+			((void (*)(id, SEL, void (^)(id, NSError *)))objc_msgSend)(
+			    origP, sel_registerName("addFinishBlock:"), ^(id res, NSError *err) {
+				if (res != nil) {
+					((void (*)(id, SEL, id))objc_msgSend)(
+					    mp, sel_registerName("finishWithResult:"), res);
+				} else {
+					NSError *outErr = err ?: [NSError errorWithDomain:@"AMSErrorDomain"
+					                                             code:204
+					                                         userInfo:@{ NSLocalizedDescriptionKey: @"sapd loopback unavailable" }];
+					((void (*)(id, SEL, id))objc_msgSend)(
+					    mp, sel_registerName("finishWithError:"), outErr);
+				}
+			});
+			return;
+		}
+		NSError *outErr = [NSError errorWithDomain:@"AMSErrorDomain"
+		                                      code:204
+		                                  userInfo:@{ NSLocalizedDescriptionKey: @"sapd loopback unavailable" }];
+		((void (*)(id, SEL, id))objc_msgSend)(mp, sel_registerName("finishWithError:"), outErr);
+	});
+	return mp;
 }
 
 static id (*orig_mescal_session_signErr)(id, SEL, id, id, NSError *__autoreleasing *);
@@ -4245,34 +4445,18 @@ static id (*orig_mescal_session_signBag)(id, SEL, id, id);
 static id
 hook_mescal_session_signBag(id self, SEL _cmd, id data, id bag)
 {
-	NSData *sig = rw_sapd_sign(data);
-	Class promiseCls = objc_getClass("AMSPromise");
-	if (sig.length > 0 && promiseCls != Nil) {
-		id p = ((id (*)(id, SEL, id))objc_msgSend)((id)promiseCls, sel_registerName("promiseWithResult:"), sig);
-		if (p != nil) {
-			rw_log("redwood_store[%s]: mescal session signData:bag: %lu -> %lu B\n",
-			    g_proc, (unsigned long)[(NSData *)data length], (unsigned long)sig.length);
-			return p;
-		}
-	}
-	return orig_mescal_session_signBag != NULL ? orig_mescal_session_signBag(self, _cmd, data, bag) : nil;
+	return rw_sapd_make_async_promise(data, ^id {
+		return orig_mescal_session_signBag != NULL ? orig_mescal_session_signBag(self, _cmd, data, bag) : nil;
+	}, "mescal session signData:bag:");
 }
 
 static id (*orig_mescal_sigPromise)(id, SEL, id, NSInteger, id);
 static id
 hook_mescal_sigPromise(id self, SEL _cmd, id data, NSInteger type, id bag)
 {
-	NSData *sig = rw_sapd_sign(data);
-	Class promiseCls = objc_getClass("AMSPromise");
-	if (sig.length > 0 && promiseCls != Nil) {
-		id p = ((id (*)(id, SEL, id))objc_msgSend)((id)promiseCls, sel_registerName("promiseWithResult:"), sig);
-		if (p != nil) {
-			rw_log("redwood_store[%s]: mescal signaturePromiseFromData %lu -> %lu B\n",
-			    g_proc, (unsigned long)[(NSData *)data length], (unsigned long)sig.length);
-			return p;
-		}
-	}
-	return orig_mescal_sigPromise != NULL ? orig_mescal_sigPromise(self, _cmd, data, type, bag) : nil;
+	return rw_sapd_make_async_promise(data, ^id {
+		return orig_mescal_sigPromise != NULL ? orig_mescal_sigPromise(self, _cmd, data, type, bag) : nil;
+	}, "mescal signaturePromiseFromData");
 }
 
 static id (*orig_fp_signData)(id, SEL, id, NSError *__autoreleasing *);
@@ -15303,6 +15487,9 @@ redwood_store26_init(void)
 	g_wants_vfx = rw_store_proc_wants_vfx(g_proc);
 	if (g_is_fp_diag_only) {
 		rw_install_store_crash_diag();
+		if (rw_store_should_log_boot_banner(false, false, g_store_verbose)) {
+			rw_log("redwood_store[%s]: loaded (fp_diag_and_stack=1 stack=24M)\n", g_proc);
+		}
 		return;
 	}
 	if (g_is_mad) {

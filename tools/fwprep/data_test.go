@@ -282,7 +282,6 @@ func TestStoreAndICloudDaemonsReenabled(t *testing.T) {
 		"com.apple.amsengagementd",
 		"com.apple.jetpackassetd",
 		"com.apple.passd",
-		"com.apple.adid",
 		"com.apple.ctkd",
 		"com.apple.identityservicesd",
 		"com.apple.syncdefaultsd",
@@ -291,6 +290,7 @@ func TestStoreAndICloudDaemonsReenabled(t *testing.T) {
 		"com.apple.icloud.searchpartyd",
 	}
 	keptDisabled := []string{
+		"com.apple.adid",
 		"com.apple.fairplayd.H2",
 		"com.apple.fairplayd.A2",
 		"com.apple.watchdogd",

@@ -118,6 +118,20 @@ if [ -f "$O/lib/arm64-v8a/libvulkan_freedreno.so" ]; then
   cat build/gpu/driver/LICENSES.txt >> "$O/assets/NOTICES.txt"
   (cd "$O" && zip -q base.apk assets/NOTICES.txt)
 fi
+# App Store SAP signer (scripts/build-sapd.sh): packaged beside libgpuhost.so as libsapd.so.
+if [ -f build/android/sapd ]; then
+  mkdir -p "$O/lib/arm64-v8a" "$O/assets"
+  STRIP="$(dirname "$CC")/llvm-strip"
+  if [ -x "$STRIP" ]; then
+    "$STRIP" -o "$O/lib/arm64-v8a/libsapd.so" build/android/sapd
+  else
+    cp build/android/sapd "$O/lib/arm64-v8a/libsapd.so"
+  fi
+  cat tools/sapd/NOTICES.txt >> "$O/assets/NOTICES.txt"
+  (cd "$O" && zip -q base.apk lib/arm64-v8a/libsapd.so assets/NOTICES.txt)
+else
+  echo "build-apk.sh: no build/android/sapd: App Store Mescal/SAP signing unavailable"
+fi
 if [ -f build/camera/ISP.mediacapture ]; then
   mkdir -p "$O/assets/camera"
   cp build/camera/ISP.mediacapture "$O/assets/camera/"
