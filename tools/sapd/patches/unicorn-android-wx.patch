@@ -96,3 +96,26 @@
          }
      }
      uc->nested -= 1;
+--- a/qemu/tcg/aarch64/tcg-target.h
++++ b/qemu/tcg/aarch64/tcg-target.h
+@@ -158,6 +158,20 @@
+      * Source: https://developer.apple.com/documentation/apple_silicon/porting_just-in-time_compilers_to_apple_silicon?language=objc
+      */
+     sys_icache_invalidate((char *)start, stop - start);
++#elif defined(__ANDROID__) && defined(__aarch64__)
++    uint64_t ctr_el0;
++    __asm__ __volatile__("mrs %0, ctr_el0" : "=r"(ctr_el0));
++    uintptr_t dline = (uintptr_t)4 << ((ctr_el0 >> 16) & 0xf);
++    uintptr_t iline = (uintptr_t)4 << (ctr_el0 & 0xf);
++    uintptr_t addr;
++    for (addr = start & ~(dline - 1); addr < stop; addr += dline) {
++        __asm__ __volatile__("dc cvau, %0" :: "r"(addr) : "memory");
++    }
++    __asm__ __volatile__("dsb ish" ::: "memory");
++    for (addr = start & ~(iline - 1); addr < stop; addr += iline) {
++        __asm__ __volatile__("ic ivau, %0" :: "r"(addr) : "memory");
++    }
++    __asm__ __volatile__("dsb ish\n\tisb" ::: "memory");
+ #else
+     __builtin___clear_cache((char *)start, (char *)stop);
+ #endif
