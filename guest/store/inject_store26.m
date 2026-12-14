@@ -6457,15 +6457,38 @@ hook_sess_create(id self, SEL _cmd, id req, unsigned long long sp, id activity, 
 				    [hostCopy isEqualToString:@"auth.itunes.apple.com"]) ||
 				    __atomic_fetch_add(&g_store_ams_ok_log_cnt, 1u, __ATOMIC_RELAXED) < 12u) {
 					char extra[320] = "";
+					char hdr_extra[256] = "";
 					if (g_is_accountsd && hostCopy != nil &&
 					    [hostCopy isEqualToString:@"auth.itunes.apple.com"]) {
 						rw_diag_format_resp_error(result, errObj, extra, sizeof(extra));
+						NSDictionary *rh = [resp isKindOfClass:[NSHTTPURLResponse class]]
+						    ? [(NSHTTPURLResponse *)resp allHeaderFields] : nil;
+						char rkeys[160] = "none";
+						if (rh != nil) rw_diag_collect_dict_keys(rh, rkeys, sizeof(rkeys));
+						id clen = rh[@"Content-Length"] ?: rh[@"content-length"];
+						id ctype = rh[@"Content-Type"] ?: rh[@"content-type"];
+						id obj = (result != nil && [result respondsToSelector:sel_registerName("object")])
+						    ? ((id (*)(id, SEL))objc_msgSend)(result, sel_registerName("object")) : nil;
+						id dat = (result != nil && [result respondsToSelector:sel_registerName("data")])
+						    ? ((id (*)(id, SEL))objc_msgSend)(result, sel_registerName("data")) : nil;
+						unsigned long dlen = [dat isKindOfClass:[NSData class]]
+						    ? (unsigned long)[(NSData *)dat length] : 0UL;
+						snprintf(hdr_extra, sizeof(hdr_extra),
+						    " rcls=%.32s ocls=%.32s dlen=%lu cl=%.16s ct=%.40s rh=[%s]",
+						    result != nil ? class_getName([result class]) : "nil",
+						    obj != nil ? class_getName([obj class]) : "nil",
+						    dlen,
+						    [clen respondsToSelector:@selector(description)] &&
+						        [clen description].UTF8String ? [clen description].UTF8String : "?",
+						    [ctype isKindOfClass:[NSString class]] &&
+						        ((NSString *)ctype).UTF8String ? ((NSString *)ctype).UTF8String : "?",
+						    rkeys);
 					}
-					rw_log("redwood_store[%s]: AMSURL %s%s -> http=200 %s\n",
+					rw_log("redwood_store[%s]: AMSURL %s%s -> http=200 %s%s\n",
 					    g_proc,
 					    hostCopy.UTF8String != NULL ? hostCopy.UTF8String : "(nil)",
 					    pathCopy.UTF8String != NULL ? pathCopy.UTF8String : "",
-					    extra);
+					    extra, hdr_extra);
 				}
 			}
 			origDone(result, error);
@@ -6638,7 +6661,42 @@ typedef id (*rw_nserror_init_fn_t)(__attribute__((ns_consumed)) id, SEL, id, NSI
     __attribute__((ns_returns_retained));
 static rw_nserror_init_fn_t orig_nserror_init = NULL;
 static uint32_t g_nserror_diag_cnt = 0u;
+static uint32_t g_osstat_neg1_cnt = 0u;
 static _Thread_local int t_in_nserror_diag = 0;
+
+static void
+rw_format_caller_frame(void *retaddr, char *out, size_t cap)
+{
+	if (out == NULL || cap == 0u) {
+		return;
+	}
+	out[0] = '\0';
+	void *bt[8];
+	int nframes = backtrace(bt, 8);
+	void *pick = retaddr;
+	for (int i = 1; i < nframes; i++) {
+		Dl_info di;
+		if (bt[i] == NULL || dladdr(bt[i], &di) == 0 || di.dli_fname == NULL) {
+			continue;
+		}
+		const char *b = strrchr(di.dli_fname, '/');
+		b = b != NULL ? b + 1 : di.dli_fname;
+		if (strcmp(b, "Foundation") == 0 || strcmp(b, "libobjc.A.dylib") == 0 ||
+		    strcmp(b, "libidroid_store.dylib") == 0) {
+			continue;
+		}
+		pick = bt[i];
+		break;
+	}
+	Dl_info dli;
+	if (pick != NULL && dladdr(pick, &dli) != 0 && dli.dli_fname != NULL) {
+		const char *base = strrchr(dli.dli_fname, '/');
+		base = base != NULL ? base + 1 : dli.dli_fname;
+		unsigned long off = (dli.dli_fbase != NULL)
+		    ? (unsigned long)((uintptr_t)pick - (uintptr_t)dli.dli_fbase) : 0UL;
+		snprintf(out, cap, " call=%.32s+0x%lx", base, off);
+	}
+}
 
 __attribute__((ns_returns_retained))
 static id
@@ -6651,7 +6709,7 @@ hook_nserror_init(__attribute__((ns_consumed)) id self, SEL _cmd, id domain, NSI
 	void *retaddr = __builtin_return_address(0);
 	id ret = orig(self, _cmd, domain, code, userInfo);
 	if (ret != nil && t_in_nserror_diag == 0 && domain != nil &&
-	    __atomic_load_n(&g_nserror_diag_cnt, __ATOMIC_RELAXED) < 96u) {
+	    __atomic_load_n(&g_nserror_diag_cnt, __ATOMIC_RELAXED) < 128u) {
 		t_in_nserror_diag++;
 		NSString *dom = [domain isKindOfClass:[NSString class]] ? (NSString *)domain : nil;
 		const char *ds = dom != nil ? dom.UTF8String : NULL;
@@ -6661,10 +6719,25 @@ hook_nserror_init(__attribute__((ns_consumed)) id self, SEL _cmd, id domain, NSI
 			bool is_store_auth = (g_is_accountsd || g_is_appstore || g_is_appstored ||
 			    g_is_ams_ui_proc || g_is_authkit_ui ||
 			    strcmp(g_proc, "amsaccountsd") == 0 || strcmp(g_proc, "itunesstored") == 0);
-			if (g_is_fp_diag_only || is_bird || is_store_auth) {
+			if (g_is_fp_diag_only || is_bird) {
 				bool ignore = (strcmp(ds, "NSPOSIXErrorDomain") == 0 && (code == 2 || code == 17)) ||
 				    (strcmp(ds, "NSCocoaErrorDomain") == 0 && (code == 4 || code == 260 || code == 516)) ||
-				    (strcmp(ds, "NSURLErrorDomain") == 0 && code == -999);
+				    (strcmp(ds, "NSURLErrorDomain") == 0 && code == -999) ||
+				    (strcmp(ds, "com.apple.Gestures") == 0) ||
+				    (strcmp(ds, "TRIPBCodedInputStreamErrorDomain") == 0 && code == -103) ||
+				    (strcmp(ds, "NSOSStatusErrorDomain") == 0 && code == -1 &&
+				        __atomic_fetch_add(&g_osstat_neg1_cnt, 1u, __ATOMIC_RELAXED) >= 2u);
+				emit = !ignore;
+			} else if (is_store_auth) {
+				bool ignore = (strcmp(ds, "NSPOSIXErrorDomain") == 0 && (code == 2 || code == 17)) ||
+				    (strcmp(ds, "NSCocoaErrorDomain") == 0 && (code == 4 || code == 260 || code == 516)) ||
+				    (strcmp(ds, "NSURLErrorDomain") == 0 && code == -999) ||
+				    (strcmp(ds, "AMSCoreErrorDomain") == 0 && (code == 12 || code == 204)) ||
+				    (strcmp(ds, "AMSErrorDomain") == 0 &&
+				        (code == 2 || code == 7 || code == 107 || code == 111 || code == 112 || code == 204)) ||
+				    (strcmp(ds, "TRIPBCodedInputStreamErrorDomain") == 0) ||
+				    (strcmp(ds, "GKErrorDomain") == 0) ||
+				    (strcmp(ds, "NSCocoaErrorDomain") == 0 && code == 4099);
 				emit = !ignore;
 			} else if (g_is_akd) {
 				emit = (strstr(ds, "AK") != NULL || strstr(ds, "Auth") != NULL ||
@@ -6675,7 +6748,7 @@ hook_nserror_init(__attribute__((ns_consumed)) id self, SEL _cmd, id domain, NSI
 				    (strcmp(ds, "NSPOSIXErrorDomain") == 0 && code != 2));
 			}
 		}
-		if (emit && __atomic_fetch_add(&g_nserror_diag_cnt, 1u, __ATOMIC_RELAXED) < 96u) {
+		if (emit && __atomic_fetch_add(&g_nserror_diag_cnt, 1u, __ATOMIC_RELAXED) < 128u) {
 			NSDictionary *ui = [userInfo isKindOfClass:[NSDictionary class]] ? (NSDictionary *)userInfo : nil;
 			char detail[256];
 			rw_format_error_detail((NSError *)ret, detail, sizeof(detail));
@@ -6685,14 +6758,7 @@ hook_nserror_init(__attribute__((ns_consumed)) id self, SEL _cmd, id domain, NSI
 			const char *dbgs = "";
 			char ls_loc[128] = "";
 			char caller_loc[96] = "";
-			Dl_info dli;
-			if (retaddr != NULL && dladdr(retaddr, &dli) != 0 && dli.dli_fname != NULL) {
-				const char *base = strrchr(dli.dli_fname, '/');
-				base = base != NULL ? base + 1 : dli.dli_fname;
-				unsigned long off = (dli.dli_fbase != NULL)
-				    ? (unsigned long)((uintptr_t)retaddr - (uintptr_t)dli.dli_fbase) : 0UL;
-				snprintf(caller_loc, sizeof(caller_loc), " call=%.32s+0x%lx", base, off);
-			}
+			rw_format_caller_frame(retaddr, caller_loc, sizeof(caller_loc));
 			if (ui != nil) {
 				rw_diag_collect_dict_keys(ui, ukeys, sizeof(ukeys));
 				id ldesc = ui[NSLocalizedDescriptionKey];
@@ -7124,6 +7190,24 @@ hook_ph_decode_data(id self, SEL _cmd, id data, id task, NSError *__autoreleasin
 	return orig_ph_decode_data != NULL ? orig_ph_decode_data(self, _cmd, data, task, error) : nil;
 }
 
+static id (*orig_ph_decode_mut4)(id, SEL, id, id, id, NSError *__autoreleasing *);
+static id
+hook_ph_decode_mut4(id self, SEL _cmd, id data, id task, id props, NSError *__autoreleasing *error)
+{
+	rw_log_auth_resp_payload("AuthRespMut4", task, data);
+	return orig_ph_decode_mut4 != NULL
+	    ? orig_ph_decode_mut4(self, _cmd, data, task, props, error) : nil;
+}
+
+static id (*orig_ph_decode_data4)(id, SEL, id, id, id, NSError *__autoreleasing *);
+static id
+hook_ph_decode_data4(id self, SEL _cmd, id data, id task, id props, NSError *__autoreleasing *error)
+{
+	rw_log_auth_resp_payload("AuthRespDec4", task, data);
+	return orig_ph_decode_data4 != NULL
+	    ? orig_ph_decode_data4(self, _cmd, data, task, props, error) : nil;
+}
+
 static id (*orig_ams_device_serial)(id, SEL);
 static uint32_t g_serial_fallback_log_cnt = 0u;
 static id
@@ -7188,6 +7272,10 @@ install_store_hooks(void)
 		    (IMP)hook_ph_decode_mut, (IMP *)&orig_ph_decode_mut);
 		rw_hook_method("AMSURLProtocolHandler", "decodeData:task:error:", false,
 		    (IMP)hook_ph_decode_data, (IMP *)&orig_ph_decode_data);
+		rw_hook_method("AMSURLProtocolHandler", "decodeMutableData:task:properties:error:", false,
+		    (IMP)hook_ph_decode_mut4, (IMP *)&orig_ph_decode_mut4);
+		rw_hook_method("AMSURLProtocolHandler", "decodeData:task:properties:error:", false,
+		    (IMP)hook_ph_decode_data4, (IMP *)&orig_ph_decode_data4);
 		if (cnt > 0) {
 			done_acd_ams = true;
 			rw_record_boot_hooks(RW_GRP_ACD_AMS, cnt);

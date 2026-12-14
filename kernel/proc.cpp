@@ -354,6 +354,15 @@ int task_of_pid(int32_t pid) {
   return p && !p->exited ? p->task : -1;
 }
 
+static bool is_ls_exempt_daemon(const char* p) {
+  if (!p) return false;
+  const char* b = strrchr(p, '/');
+  const char* name = b ? b + 1 : p;
+  return strcmp(name, "fileproviderd") == 0 || strcmp(name, "bird") == 0 ||
+         strcmp(name, "pkd") == 0 || strcmp(name, "lsd") == 0 ||
+         strcmp(name, "installcoordinationd") == 0;
+}
+
 void exec_image(const char* path_in, const char* const* argv_in, const char* const* envp_in) {
   // Copy everything that may live in the old image first.
   char path_buf[1024];
@@ -403,16 +412,19 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   // names a profile, or when it is an app (those run in containers). "temporary-sandbox"
   // is the profile of daemons that have none of their own yet: it restricts nothing, and
   // such a process does not count as sandboxed (LaunchServices lets it map its database).
-  static const char* const kProfileKeys[] = {"com.apple.private.sandbox.profile:embedded",
-                                             "com.apple.private.sandbox.profile", "seatbelt-profiles"};
-  bool profile = strstr(path_buf, "/var/containers/Bundle/Application/") != nullptr;
-  char value[128];
-  for (const char* key : kProfileKeys)
-    if (trap::entitlement(path_buf, key, value, sizeof value) && strcmp(value, "temporary-sandbox") &&
-        strcmp(value, "fileproviderd") && strcmp(value, "bird") && strcmp(value, "pkd"))
-      profile = true;
-  if (trap::entitlement(path_buf, "com.apple.private.security.container-required", value, sizeof value)) profile = true;
-  if (profile) set_sandboxed();
+  if (is_ls_exempt_daemon(path_buf)) {
+    shm::Hold h(g->lock);
+    self().sandboxed = false;
+  } else {
+    static const char* const kProfileKeys[] = {"com.apple.private.sandbox.profile:embedded",
+                                               "com.apple.private.sandbox.profile", "seatbelt-profiles"};
+    bool profile = strstr(path_buf, "/var/containers/Bundle/Application/") != nullptr;
+    char value[128];
+    for (const char* key : kProfileKeys)
+      if (trap::entitlement(path_buf, key, value, sizeof value) && strcmp(value, "temporary-sandbox")) profile = true;
+    if (trap::entitlement(path_buf, "com.apple.private.security.container-required", value, sizeof value)) profile = true;
+    if (profile) set_sandboxed();
+  }
   probes_enable(only_matches(path_buf));
   ThreadHost* th = current_thread();
   if (!th) th = thread_prepare();
@@ -812,7 +824,8 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     {
       shm::Hold h(g->lock);
       if (have_persona) adopt_persona(self(), persona);
-      if (spawn_sandbox) self().sandboxed = true;
+      if (is_ls_exempt_daemon(gpath)) self().sandboxed = false;
+      else if (spawn_sandbox) self().sandboxed = true;
       if (spawn_container[0]) snprintf(self().container, sizeof self().container, "%s", spawn_container);
       self().injected = will_inject;
     }
@@ -838,7 +851,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     p.persona = self().persona;
     p.asid = self().asid ? self().asid : 100000;
     p.start_abstime = commpage::absolute_time();
-    p.sandboxed = self().sandboxed || spawn_sandbox;
+    p.sandboxed = !is_ls_exempt_daemon(gpath) && (self().sandboxed || spawn_sandbox);
     p.injected = will_inject;
     if (spawn_container[0]) snprintf(p.container, sizeof p.container, "%s", spawn_container);
     else memcpy(p.container, self().container, sizeof p.container);
@@ -1178,7 +1191,14 @@ bool injected(int32_t pid) {
 // The Sandbox policy. Profiles are not evaluated here, so nothing is ever denied; what is
 // kept is whether a process has had one applied, which programs ask about themselves
 // (sandbox_check with no operation) and some insist on.
-void set_sandboxed() { self().sandboxed = true; }
+void set_sandboxed() {
+  const char* p = g_exe_path[0] ? g_exe_path : self().path;
+  if (is_ls_exempt_daemon(p)) {
+    self().sandboxed = false;
+    return;
+  }
+  self().sandboxed = true;
+}
 
 bool sandboxed(int32_t pid) {
   shm::Hold h(g->lock);
