@@ -48,6 +48,7 @@
 #if defined(__APPLE__) && defined(__aarch64__)
 #include <sys/ucontext.h>
 #endif
+#include <sys/mount.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
@@ -393,16 +394,21 @@ rw_image_base_wants_rehook(bool is_passd, bool is_preferences, const char *base)
 	}
 	return strcmp(base, "NetworkServiceProxy") == 0 ||
 	    strcmp(base, "AppleMediaServices") == 0 ||
+	    strcmp(base, "AppleMediaServicesUI") == 0 ||
 	    strcmp(base, "AMSAccountAuthenticationPlugin") == 0 ||
 	    strcmp(base, "AMSAccountNotificationPlugin") == 0 ||
 	    strcmp(base, "AppStoreDaemon") == 0 ||
 	    strcmp(base, "AccountsDaemon") == 0 ||
 	    strcmp(base, "AuthKit") == 0 ||
+	    strcmp(base, "AuthKitUI") == 0 ||
 	    strcmp(base, "AuthKitDaemon") == 0 ||
 	    strcmp(base, "AppleIDAuthSupport") == 0 ||
 	    strcmp(base, "AppleAccount") == 0 ||
 	    strcmp(base, "StoreServices") == 0 ||
-	    strcmp(base, "iTunesStore") == 0;
+	    strcmp(base, "iTunesStore") == 0 ||
+	    strcmp(base, "FileProvider") == 0 ||
+	    strcmp(base, "FileProviderDaemon") == 0 ||
+	    strcmp(base, "DocumentManager") == 0;
 }
 
 /*
@@ -3716,7 +3722,8 @@ static volatile int g_uncaught_installed = 0;
 static bool
 rw_store_should_tee_appstore_diag(void)
 {
-	return g_is_appstore || g_is_ams_ui_proc || g_is_authkit_ui || g_is_fp_diag_only ||
+	return g_is_appstore || g_is_appstored || g_is_ams_ui_proc || g_is_authkit_ui ||
+	    g_is_fp_diag_only || g_is_accountsd || g_is_akd ||
 	    strcmp(g_proc, "amsaccountsd") == 0 ||
 	    strcmp(g_proc, "amsengagementd") == 0 ||
 	    strcmp(g_proc, "storekitd") == 0 ||
@@ -4055,6 +4062,116 @@ rw_hook_method(const char *cls_name, const char *sel_name, bool is_class_method,
 	}
 	method_setImplementation(m, replacement);
 	return true;
+}
+
+static bool
+rw_fpd_is_var_mnt(const struct statfs *st)
+{
+	if (st == NULL) {
+		return false;
+	}
+	return strcmp(st->f_mntonname, "/private/var") == 0 ||
+	    strcmp(st->f_mntonname, "/var") == 0 ||
+	    strncmp(st->f_mntonname, "/private/var/", 13) == 0;
+}
+
+typedef id (*rw_fpd_init_statfs_fn_t)(__attribute__((ns_consumed)) id, SEL,
+    const struct statfs *, unsigned int, id) __attribute__((ns_returns_retained));
+static rw_fpd_init_statfs_fn_t orig_fpd_init_with_statfs = NULL;
+static unsigned int (*orig_fpd_vol_role)(id, SEL, const struct statfs *);
+static void (*orig_fp_get_domains)(id, SEL, id);
+
+__attribute__((ns_returns_retained))
+static id
+hook_fpd_init_with_statfs(__attribute__((ns_consumed)) id self, SEL _cmd,
+    const struct statfs *st, unsigned int known_role, id volume_manager)
+{
+	rw_fpd_init_statfs_fn_t orig = orig_fpd_init_with_statfs;
+	if (orig == NULL) {
+		return nil;
+	}
+	if (rw_fpd_is_var_mnt(st)) {
+		struct statfs fake = *st;
+		strlcpy(fake.f_fstypename, "apfs", sizeof(fake.f_fstypename));
+		unsigned int eff = (known_role == 0u) ? 1u : known_role;
+		rw_log("redwood_store[%s]: FPDVolume initWithStatFS fs=%s mnt=%s known=%u -> eff=%u\n",
+		    g_proc, st->f_fstypename, st->f_mntonname, known_role, eff);
+		return orig(self, _cmd, &fake, eff, volume_manager);
+	}
+	return orig(self, _cmd, st, known_role, volume_manager);
+}
+
+static unsigned int
+hook_fpd_vol_role(id self, SEL _cmd, const struct statfs *st)
+{
+	unsigned int r = orig_fpd_vol_role != NULL ? orig_fpd_vol_role(self, _cmd, st) : 0u;
+	if (rw_fpd_is_var_mnt(st)) {
+		unsigned int ret = (r == 0u) ? 1u : r;
+		rw_log("redwood_store[%s]: FPDVolume volumeRoleForStatFS fs=%s mnt=%s orig=%u -> %u\n",
+		    g_proc, st->f_fstypename, st->f_mntonname, r, ret);
+		return ret;
+	}
+	return r;
+}
+
+static void
+hook_fp_get_domains(id self, SEL _cmd, id completion)
+{
+	if (orig_fp_get_domains == NULL) {
+		return;
+	}
+	if (completion == nil) {
+		orig_fp_get_domains(self, _cmd, completion);
+		return;
+	}
+	void (^origCb)(id, id) = [(void (^)(id, id))completion copy];
+	void (^wrapped)(id, id) = ^(id domains, id error) {
+		NSUInteger cnt = [domains isKindOfClass:[NSArray class]] ? [(NSArray *)domains count] : 0u;
+		NSError *errObj = [error isKindOfClass:[NSError class]] ? (NSError *)error : nil;
+		rw_log("redwood_store[%s]: NSFileProviderManager getDomains count=%lu err=%s:%ld %.120s\n",
+		    g_proc, (unsigned long)cnt,
+		    errObj != nil && errObj.domain.UTF8String != NULL ? errObj.domain.UTF8String : "none",
+		    errObj != nil ? (long)errObj.code : 0L,
+		    errObj != nil && errObj.localizedDescription.UTF8String != NULL
+		        ? errObj.localizedDescription.UTF8String : "");
+		origCb(domains, error);
+	};
+	orig_fp_get_domains(self, _cmd, wrapped);
+}
+
+static volatile int g_fpd_all_done = 0;
+
+static void
+rw_install_fpd_hooks(void)
+{
+	static bool done_fpd = false;
+	static bool done_fpm = false;
+	if (!g_is_fp_diag_only) {
+		return;
+	}
+	if (!done_fpd && objc_getClass("FPDVolume") != Nil) {
+		int cnt = 0;
+		cnt += rw_hook_method("FPDVolume", "initWithStatFS:knownRole:volumeManager:", false,
+		    (IMP)hook_fpd_init_with_statfs, (IMP *)&orig_fpd_init_with_statfs) ? 1 : 0;
+		cnt += rw_hook_method("FPDVolume", "volumeRoleForStatFS:", true,
+		    (IMP)hook_fpd_vol_role, (IMP *)&orig_fpd_vol_role) ? 1 : 0;
+		if (cnt > 0) {
+			done_fpd = true;
+			rw_log("redwood_store[%s]: FPDVolume hooks armed (%d)\n", g_proc, cnt);
+		}
+	}
+	if (!done_fpm && objc_getClass("NSFileProviderManager") != Nil) {
+		if (rw_hook_method("NSFileProviderManager", "getDomainsWithCompletionHandler:", true,
+		        (IMP)hook_fp_get_domains, (IMP *)&orig_fp_get_domains)) {
+			done_fpm = true;
+			rw_log("redwood_store[%s]: NSFileProviderManager getDomains diag armed\n", g_proc);
+		}
+	}
+	bool need_fpd = (strcmp(g_proc, "fileproviderd") == 0 ||
+	    strcmp(g_proc, "LocalStorageFileProvider") == 0);
+	if (done_fpm && (!need_fpd || done_fpd)) {
+		__atomic_store_n(&g_fpd_all_done, 1, __ATOMIC_RELEASE);
+	}
 }
 
 /* ============================================================================
@@ -5594,7 +5711,8 @@ hook_acd_moc(id self, SEL _cmd)
 				NSError *err = nil;
 				BOOL ok = ((BOOL (*)(id, SEL, NSError *__autoreleasing *))objc_msgSend)(
 				    self, sel_registerName("saveWithError:"), &err);
-				if (rw_store_should_emit_routine_console(g_store_verbose, !ok || err != nil)) {
+				if (rw_store_should_tee_appstore_diag() ||
+				    rw_store_should_emit_routine_console(g_store_verbose, !ok || err != nil)) {
 					rw_log("redwood_store[accountsd]: _addiTunesStoreAccountType saved=%d err=%s\n",
 					    ok ? 1 : 0, err ? err.localizedDescription.UTF8String : "none");
 				}
@@ -6073,30 +6191,26 @@ rw_format_error_detail(NSError *errObj, char *buf, size_t cap)
 /* Capture storefront apiToken (non-accountsd) or rewrite accountsd /auth/v1/native on AMSURLSession */
 static uint32_t g_store_ams_url_log_cnt = 0u;
 static uint32_t g_store_ams_ok_log_cnt = 0u;
+static uint32_t g_store_xp_err_log_cnt = 0u;
 static void (*orig_sess_create)(id, SEL, id, unsigned long long, id, id, id);
 static void
 hook_sess_create(id self, SEL _cmd, id req, unsigned long long sp, id activity, id h1, id h2)
 {
-	if (g_is_accountsd) {
-		id effReq = rw_rewrite_accountsd_auth_request(req);
-		if (orig_sess_create != NULL) {
-			orig_sess_create(self, _cmd, effReq, sp, activity, h1, h2);
-		}
-		return;
-	}
-	NSURL *u = [req respondsToSelector:@selector(URL)] ? ((NSURL *(*)(id, SEL))objc_msgSend)(req, @selector(URL)) : nil;
+	id effReq = g_is_accountsd ? rw_rewrite_accountsd_auth_request(req) : req;
+	NSURL *u = [effReq respondsToSelector:@selector(URL)]
+	    ? ((NSURL *(*)(id, SEL))objc_msgSend)(effReq, @selector(URL)) : nil;
 	NSString *us = u.absoluteString;
-	bool want_api_tok = (us != nil && [us containsString:@"apiToken"]);
+	bool want_api_tok = (!g_is_accountsd && us != nil && [us containsString:@"apiToken"]);
 	bool want_dd_cap = false;
 	if (g_is_appstored) {
-		rw_dd_capture_request_headers(req);
+		rw_dd_capture_request_headers(effReq);
 		NSString *host = u.host;
 		if (host != nil && rw_dd_cookie_host_allowed(host.UTF8String)) {
 			want_dd_cap = true;
 		}
 	}
-	bool want_diag = (g_is_appstore || g_is_ams_ui_proc ||
-	    strcmp(g_proc, "amsaccountsd") == 0 ||
+	bool want_diag = (g_is_appstore || g_is_appstored || g_is_ams_ui_proc ||
+	    g_is_accountsd || strcmp(g_proc, "amsaccountsd") == 0 ||
 	    strcmp(g_proc, "amsengagementd") == 0);
 	if ((want_api_tok || want_dd_cap || want_diag) && h2 != nil) {
 		void (^origDone)(id, id) = [(void (^)(id, id))h2 copy];
@@ -6118,8 +6232,11 @@ hook_sess_create(id self, SEL _cmd, id req, unsigned long long sp, id activity, 
 					http_st = (long)[(NSHTTPURLResponse *)resp statusCode];
 				}
 				NSError *errObj = [error isKindOfClass:[NSError class]] ? (NSError *)error : nil;
+				bool is_xp = (hostCopy != nil && [hostCopy isEqualToString:@"xp.apple.com"]);
 				if (errObj != nil || http_st != 200L) {
-					if (__atomic_fetch_add(&g_store_ams_url_log_cnt, 1u, __ATOMIC_RELAXED) < 40u) {
+					uint32_t max_n = is_xp ? 2u : 40u;
+					uint32_t *cnt_p = is_xp ? &g_store_xp_err_log_cnt : &g_store_ams_url_log_cnt;
+					if (__atomic_fetch_add(cnt_p, 1u, __ATOMIC_RELAXED) < max_n) {
 						const char *edom = errObj != nil && errObj.domain.UTF8String != NULL
 						    ? errObj.domain.UTF8String : "none";
 						long ecode = errObj != nil ? (long)errObj.code : 0L;
@@ -6133,7 +6250,7 @@ hook_sess_create(id self, SEL _cmd, id req, unsigned long long sp, id activity, 
 						    pathCopy.UTF8String != NULL ? pathCopy.UTF8String : "",
 						    http_st, edom, ecode, edesc, detail);
 					}
-				} else if (__atomic_fetch_add(&g_store_ams_ok_log_cnt, 1u, __ATOMIC_RELAXED) < 8u) {
+				} else if (__atomic_fetch_add(&g_store_ams_ok_log_cnt, 1u, __ATOMIC_RELAXED) < 12u) {
 					rw_log("redwood_store[%s]: AMSURL %s%s -> http=200\n",
 					    g_proc,
 					    hostCopy.UTF8String != NULL ? hostCopy.UTF8String : "(nil)",
@@ -6143,12 +6260,153 @@ hook_sess_create(id self, SEL _cmd, id req, unsigned long long sp, id activity, 
 			origDone(result, error);
 		};
 		if (orig_sess_create != NULL) {
-			orig_sess_create(self, _cmd, req, sp, activity, h1, wrapped);
+			orig_sess_create(self, _cmd, effReq, sp, activity, h1, wrapped);
 		}
 		return;
 	}
 	if (orig_sess_create != NULL) {
-		orig_sess_create(self, _cmd, req, sp, activity, h1, h2);
+		orig_sess_create(self, _cmd, effReq, sp, activity, h1, h2);
+	}
+}
+
+static uint32_t g_ak_auth_log_cnt = 0u;
+static uint32_t g_ams_auth_log_cnt = 0u;
+static void (*orig_ak_auth_ctx)(id, SEL, id, id);
+static void
+hook_ak_auth_ctx(id self, SEL _cmd, id ctx, id completion)
+{
+	uint32_t seq = __atomic_fetch_add(&g_ak_auth_log_cnt, 1u, __ATOMIC_RELAXED);
+	if (seq < 24u) {
+		long svc_type = (ctx != nil && [ctx respondsToSelector:sel_registerName("serviceType")])
+		    ? ((long (*)(id, SEL))objc_msgSend)(ctx, sel_registerName("serviceType")) : -1L;
+		unsigned long auth_type = (ctx != nil && [ctx respondsToSelector:sel_registerName("authenticationType")])
+		    ? ((unsigned long (*)(id, SEL))objc_msgSend)(ctx, sel_registerName("authenticationType")) : 0UL;
+		id user = (ctx != nil && [ctx respondsToSelector:sel_registerName("username")])
+		    ? ((id (*)(id, SEL))objc_msgSend)(ctx, sel_registerName("username")) : nil;
+		id alt = (ctx != nil && [ctx respondsToSelector:sel_registerName("altDSID")])
+		    ? ((id (*)(id, SEL))objc_msgSend)(ctx, sel_registerName("altDSID")) : nil;
+		BOOL editable = (ctx != nil && [ctx respondsToSelector:sel_registerName("isUsernameEditable")])
+		    ? ((BOOL (*)(id, SEL))objc_msgSend)(ctx, sel_registerName("isUsernameEditable")) : NO;
+		BOOL eph = (ctx != nil && [ctx respondsToSelector:sel_registerName("isEphemeral")])
+		    ? ((BOOL (*)(id, SEL))objc_msgSend)(ctx, sel_registerName("isEphemeral")) : NO;
+		id pvc = (ctx != nil && [ctx respondsToSelector:sel_registerName("presentingViewController")])
+		    ? ((id (*)(id, SEL))objc_msgSend)(ctx, sel_registerName("presentingViewController")) : nil;
+		id apc = (ctx != nil && [ctx respondsToSelector:sel_registerName("appProvidedContext")])
+		    ? ((id (*)(id, SEL))objc_msgSend)(ctx, sel_registerName("appProvidedContext")) : nil;
+		const char *apc_s = ([apc isKindOfClass:[NSString class]] && ((NSString *)apc).UTF8String != NULL)
+		    ? ((NSString *)apc).UTF8String : "";
+		rw_log("redwood_store[%s]: AKAuth[%u] start svc=%ld type=%lu user=%d alt=%d edit=%d eph=%d pvc=%d apc=%.32s\n",
+		    g_proc, seq, svc_type, auth_type, user != nil ? 1 : 0, alt != nil ? 1 : 0,
+		    editable ? 1 : 0, eph ? 1 : 0, pvc != nil ? 1 : 0, apc_s);
+	}
+	if (completion != nil && seq < 24u) {
+		void (^origDone)(id, id) = [(void (^)(id, id))completion copy];
+		void (^wrapped)(id, id) = ^(id results, id error) {
+			NSDictionary *resDict = [results isKindOfClass:[NSDictionary class]] ? (NSDictionary *)results : nil;
+			NSError *errObj = [error isKindOfClass:[NSError class]] ? (NSError *)error : nil;
+			const char *edom = (errObj != nil && errObj.domain.UTF8String != NULL)
+			    ? errObj.domain.UTF8String : "none";
+			long ecode = errObj != nil ? (long)errObj.code : 0L;
+			char detail[256];
+			rw_format_error_detail(errObj, detail, sizeof(detail));
+			NSString *keysStr = resDict != nil ? [[resDict allKeys] componentsJoinedByString:@","] : @"";
+			rw_log("redwood_store[%s]: AKAuth[%u] done res_cnt=%lu keys=%.96s err=%s:%ld %s\n",
+			    g_proc, seq, resDict != nil ? (unsigned long)resDict.count : 0UL,
+			    keysStr.UTF8String != NULL ? keysStr.UTF8String : "",
+			    edom, ecode, detail);
+			origDone(results, error);
+		};
+		if (orig_ak_auth_ctx != NULL) {
+			orig_ak_auth_ctx(self, _cmd, ctx, wrapped);
+		}
+		return;
+	}
+	if (orig_ak_auth_ctx != NULL) {
+		orig_ak_auth_ctx(self, _cmd, ctx, completion);
+	}
+}
+
+static id (*orig_ams_auth_perf)(id, SEL);
+static id (*orig_amsui_auth_perf)(id, SEL);
+
+static id
+rw_trace_ams_auth_task(id self, SEL _cmd, id (*orig_fn)(id, SEL), const char *tag)
+{
+	uint32_t seq = __atomic_fetch_add(&g_ams_auth_log_cnt, 1u, __ATOMIC_RELAXED);
+	if (seq < 24u) {
+		id acct = [self respondsToSelector:sel_registerName("account")]
+		    ? ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("account")) : nil;
+		id opts = [self respondsToSelector:sel_registerName("options")]
+		    ? ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("options")) : nil;
+		unsigned long atype = (opts != nil && [opts respondsToSelector:sel_registerName("authenticationType")])
+		    ? ((unsigned long (*)(id, SEL))objc_msgSend)(opts, sel_registerName("authenticationType")) : 999UL;
+		BOOL make_active = (opts != nil && [opts respondsToSelector:sel_registerName("canMakeAccountActive")])
+		    ? ((BOOL (*)(id, SEL))objc_msgSend)(opts, sel_registerName("canMakeAccountActive")) : NO;
+		const char *cls_s = self != nil ? object_getClassName(self) : "nil";
+		rw_log("redwood_store[%s]: %s[%u] start cls=%s acct=%d opt_type=%lu make_active=%d\n",
+		    g_proc, tag, seq, cls_s != NULL ? cls_s : "", acct != nil ? 1 : 0, atype,
+		    make_active ? 1 : 0);
+	}
+	id promise = orig_fn != NULL ? orig_fn(self, _cmd) : nil;
+	if (seq < 24u && promise != nil && [promise respondsToSelector:sel_registerName("addFinishBlock:")]) {
+		void (^onFinish)(id, id) = ^(id res, id error) {
+			NSError *errObj = [error isKindOfClass:[NSError class]] ? (NSError *)error : nil;
+			const char *edom = (errObj != nil && errObj.domain.UTF8String != NULL)
+			    ? errObj.domain.UTF8String : "none";
+			long ecode = errObj != nil ? (long)errObj.code : 0L;
+			char detail[256];
+			rw_format_error_detail(errObj, detail, sizeof(detail));
+			const char *res_cls = res != nil ? object_getClassName(res) : "nil";
+			rw_log("redwood_store[%s]: %s[%u] done res=%s err=%s:%ld %s\n",
+			    g_proc, tag, seq, res_cls != NULL ? res_cls : "nil", edom, ecode, detail);
+		};
+		((void (*)(id, SEL, id))objc_msgSend)(promise, sel_registerName("addFinishBlock:"), onFinish);
+	}
+	return promise;
+}
+
+static id
+hook_ams_auth_perf(id self, SEL _cmd)
+{
+	return rw_trace_ams_auth_task(self, _cmd, orig_ams_auth_perf, "AMSAuth");
+}
+
+static id
+hook_amsui_auth_perf(id self, SEL _cmd)
+{
+	return rw_trace_ams_auth_task(self, _cmd, orig_amsui_auth_perf, "AMSUIAuth");
+}
+
+static void
+rw_install_auth_diag_hooks(void)
+{
+	static bool done_ak = false;
+	static bool done_ams = false;
+	static bool done_amsui = false;
+	bool want = g_is_appstore || g_is_appstored || g_is_akd || g_is_accountsd ||
+	    g_is_ams_ui_proc || g_is_authkit_ui ||
+	    strcmp(g_proc, "amsaccountsd") == 0;
+	if (!want) {
+		return;
+	}
+	if (!done_ak && objc_getClass("AKAppleIDAuthenticationController") != Nil) {
+		if (rw_hook_method("AKAppleIDAuthenticationController",
+		        "authenticateWithContext:completion:", false,
+		        (IMP)hook_ak_auth_ctx, (IMP *)&orig_ak_auth_ctx)) {
+			done_ak = true;
+		}
+	}
+	if (!done_ams && objc_getClass("AMSAuthenticateTask") != Nil) {
+		if (rw_hook_method("AMSAuthenticateTask", "performAuthentication", false,
+		        (IMP)hook_ams_auth_perf, (IMP *)&orig_ams_auth_perf)) {
+			done_ams = true;
+		}
+	}
+	if (!done_amsui && objc_getClass("AMSUIAuthenticateTask") != Nil) {
+		if (rw_hook_method("AMSUIAuthenticateTask", "performAuthentication", false,
+		        (IMP)hook_amsui_auth_perf, (IMP *)&orig_amsui_auth_perf)) {
+			done_amsui = true;
+		}
 	}
 }
 
@@ -15204,6 +15462,11 @@ static void
 rw_install_all_objc_hooks(void)
 {
 	pthread_mutex_lock(&g_store_hook_lock);
+	if (g_is_fp_diag_only) {
+		rw_install_fpd_hooks();
+		pthread_mutex_unlock(&g_store_hook_lock);
+		return;
+	}
 	if (g_is_passd) {
 		install_passd_hooks();
 		install_fp_guard_hooks();
@@ -15223,6 +15486,7 @@ rw_install_all_objc_hooks(void)
 	try_hook_pat();
 	install_mescal_hooks();
 	install_store_hooks();
+	rw_install_auth_diag_hooks();
 	install_anisette_hooks();
 	install_appstored_download_hooks();
 	pthread_mutex_unlock(&g_store_hook_lock);
@@ -15312,6 +15576,9 @@ _Static_assert(RW_STORE_MH_MAGIC_64 == MH_MAGIC_64 &&
 static bool
 rw_store_hooks_complete_for_proc(void)
 {
+	if (g_is_fp_diag_only) {
+		return __atomic_load_n(&g_fpd_all_done, __ATOMIC_ACQUIRE) != 0;
+	}
 	return !rw_store_should_register_late_hooks_w22(
 	    g_is_passd, g_is_preferences, g_is_akd, g_is_fp_guard_only,
 	    __atomic_load_n(&g_passd_all_done, __ATOMIC_ACQUIRE) != 0,
@@ -15487,8 +15754,11 @@ redwood_store26_init(void)
 	g_wants_vfx = rw_store_proc_wants_vfx(g_proc);
 	if (g_is_fp_diag_only) {
 		rw_install_store_crash_diag();
-		if (rw_store_should_log_boot_banner(false, false, g_store_verbose)) {
-			rw_log("redwood_store[%s]: loaded (fp_diag_and_stack=1 stack=24M)\n", g_proc);
+		rw_install_all_objc_hooks();
+		rw_log("redwood_store[%s]: loaded (fp_diag_and_stack=1 stack=24M)\n", g_proc);
+		if (!rw_store_hooks_complete_for_proc()) {
+			install_bundle_rehook();
+			rw_register_add_image_cb();
 		}
 		return;
 	}
