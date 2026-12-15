@@ -114,6 +114,68 @@ static void test_account_notif_dedup() {
                                    "com.apple.itunesstore", "acct-2", 789012ULL,
                                    "143465-19,29", 7100LL, 5000LL),
         "non-AppStore process never dropped");
+
+  rw_acct_notif_dedup_state_t multi{};
+  check(!rw_acct_notif_should_drop(&multi, true, "ACAccountStoreDidChangeNotification",
+                                   "com.apple.itunesstore", "acct-1", 123456ULL,
+                                   "143478-2,13", 1000LL, 15000LL),
+        "multi-slot: ACAccountStoreDidChangeNotification initial passes");
+  check(!rw_acct_notif_should_drop(&multi, true, "ACDAccountStoreDidChangeNotification",
+                                   "com.apple.itunesstore", "acct-1", 123456ULL,
+                                   "143478-2,13", 1050LL, 15000LL),
+        "multi-slot: ACDAccountStoreDidChangeNotification initial passes");
+  check(!rw_acct_notif_should_drop(&multi, true, "AMSAccountStoreDidChangeNotification",
+                                   "com.apple.itunesstore", "acct-1", 123456ULL,
+                                   "143478-2,13", 1100LL, 15000LL),
+        "multi-slot: AMSAccountStoreDidChangeNotification initial passes");
+  check(!rw_acct_notif_should_drop(&multi, true, "AMSActiveiTunesAccountDidChangeNotification",
+                                   "com.apple.itunesstore", "acct-1", 123456ULL,
+                                   "143478-2,13", 1150LL, 15000LL),
+        "multi-slot: AMSActiveiTunesAccountDidChangeNotification initial passes");
+  check(rw_acct_notif_should_drop(&multi, true, "ACAccountStoreDidChangeNotification",
+                                  "com.apple.itunesstore", "acct-1", 123456ULL,
+                                  "143478-2,13", 2000LL, 15000LL),
+        "multi-slot: alternating names do not evict AC within 15s window");
+  check(rw_acct_notif_should_drop(&multi, true, "ACDAccountStoreDidChangeNotification",
+                                  "com.apple.itunesstore", "acct-1", 123456ULL,
+                                  "143478-2,13", 2050LL, 15000LL),
+        "multi-slot: alternating names do not evict ACD within 15s window");
+  check(rw_acct_notif_should_drop(&multi, true, "AMSAccountStoreDidChangeNotification",
+                                  "com.apple.itunesstore", "acct-1", 123456ULL,
+                                  "143478-2,13", 2100LL, 15000LL),
+        "multi-slot: alternating names do not evict AMS within 15s window");
+  check(rw_acct_notif_should_drop(&multi, true, "AMSActiveiTunesAccountDidChangeNotification",
+                                  "com.apple.itunesstore", "acct-1", 123456ULL,
+                                  "143478-2,13", 2150LL, 15000LL),
+        "multi-slot: alternating names do not evict AMSActiveiTunes within 15s window");
+  check(!rw_acct_notif_should_drop(&multi, true, "ACAccountStoreDidChangeNotification",
+                                   "com.apple.itunesstore", "acct-1", 123456ULL,
+                                   "143478-2,13", 16000LL, 15000LL),
+        "multi-slot: passes once 15s window expires");
+
+  rw_acct_notif_dedup_state_t lru{};
+  for (uint64_t i = 0ULL; i < RW_ACCT_NOTIF_DEDUP_SLOTS; i++) {
+    check(!rw_acct_notif_should_drop(&lru, true, "ACAccountStoreDidChangeNotification",
+                                     "com.apple.itunesstore", "acct", 1000ULL + i,
+                                     "143478-2,13", (int64_t)(1000ULL + i), 15000LL),
+          "lru fill passes");
+  }
+  check(rw_acct_notif_should_drop(&lru, true, "ACAccountStoreDidChangeNotification",
+                                  "com.apple.itunesstore", "acct", 1000ULL,
+                                  "143478-2,13", 2000LL, 15000LL),
+        "lru hit refreshes slot 0 (dsid 1000) before eviction");
+  check(!rw_acct_notif_should_drop(&lru, true, "ACAccountStoreDidChangeNotification",
+                                   "com.apple.itunesstore", "acct", 9999ULL,
+                                   "143478-2,13", 2100LL, 15000LL),
+        "lru 17th distinct key passes and evicts least-recently-used slot (dsid 1001)");
+  check(rw_acct_notif_should_drop(&lru, true, "ACAccountStoreDidChangeNotification",
+                                  "com.apple.itunesstore", "acct", 1000ULL,
+                                  "143478-2,13", 2200LL, 15000LL),
+        "lru refreshed dsid 1000 remains deduplicated");
+  check(!rw_acct_notif_should_drop(&lru, true, "ACAccountStoreDidChangeNotification",
+                                   "com.apple.itunesstore", "acct", 1001ULL,
+                                   "143478-2,13", 2300LL, 15000LL),
+        "lru evicted dsid 1001 passes again");
 }
 
 static void test_commerce_dialog_helpers() {
@@ -486,6 +548,39 @@ static void test_configurator_gate_and_redirect() {
   check(!rw_auth_redirect_should_preserve_post(302L, "POST", false,
             "https://p25-buy.itunes.apple.com/WebObjects/MZFinance.woa/wa/authenticate/"),
         "empty body does not preserve POST");
+
+  bool promoted = false;
+  downgraded = false;
+  check(rw_auth_native_select_mode(RW_AUTH_NATIVE_MAC_PET, true, false, 0L, &promoted, &downgraded) ==
+        RW_AUTH_NATIVE_CONFIGURATOR && promoted && !downgraded,
+        "select_mode promotes mac-pet to configurator for interactive cs=0 password login");
+  check(rw_auth_native_select_mode(RW_AUTH_NATIVE_MAC_PET, false, false, 5L, &promoted, &downgraded) ==
+        RW_AUTH_NATIVE_MAC_PET && !promoted && !downgraded,
+        "select_mode keeps mac-pet for PET login");
+  check(rw_auth_native_select_mode(RW_AUTH_NATIVE_MAC_PET, true, true, 0L, &promoted, &downgraded) ==
+        RW_AUTH_NATIVE_MAC_PET && !promoted && !downgraded,
+        "select_mode keeps mac-pet for silent login");
+  check(rw_auth_native_select_mode(RW_AUTH_NATIVE_CONFIGURATOR, true, false, 0L, &promoted, &downgraded) ==
+        RW_AUTH_NATIVE_CONFIGURATOR && !promoted && !downgraded,
+        "select_mode keeps configurator when eligible");
+  check(rw_auth_native_select_mode(RW_AUTH_NATIVE_CONFIGURATOR, false, false, 5L, &promoted, &downgraded) ==
+        RW_AUTH_NATIVE_MAC_PET && !promoted && downgraded,
+        "select_mode downgrades configurator to mac-pet for PET");
+  check(rw_auth_native_select_mode(RW_AUTH_NATIVE_FAST, true, false, 0L, &promoted, &downgraded) ==
+        RW_AUTH_NATIVE_FAST && !promoted && !downgraded,
+        "select_mode leaves fast untouched");
+
+  check(rw_auth_configurator_is_shield_decoy(204L, false, false), "204 without responding-instance is decoy");
+  check(rw_auth_configurator_is_shield_decoy(301L, false, true), "301 without responding-instance is decoy");
+  check(rw_auth_configurator_is_shield_decoy(302L, false, false), "302 without Location and responding-instance is decoy");
+  check(!rw_auth_configurator_is_shield_decoy(302L, false, true), "302 with valid Location is not decoy");
+  check(rw_auth_configurator_is_shield_decoy(403L, false, false), "403 without responding-instance is decoy");
+  check(rw_auth_configurator_is_shield_decoy(404L, false, false), "404 without responding-instance is decoy");
+  check(rw_auth_configurator_is_shield_decoy(503L, false, false), "503 without responding-instance is decoy");
+  check(!rw_auth_configurator_is_shield_decoy(204L, true, false), "204 with responding-instance is not decoy");
+  check(!rw_auth_configurator_is_shield_decoy(503L, true, false), "503 with responding-instance is not decoy");
+  check(!rw_auth_configurator_is_shield_decoy(200L, false, false), "200 without responding-instance is not decoy");
+  check(!rw_auth_configurator_is_shield_decoy(0L, false, false), "0 network error is not decoy");
 }
 
 int main() {

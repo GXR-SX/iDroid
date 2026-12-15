@@ -5,7 +5,8 @@
  * Kept strictly C99/C++20-compatible with zero Objective-C or UIKit dependencies so
  * host tests can compile and sanitize every decision helper with ASan/UBSan.
  */
-#pragma once
+#ifndef RW_STORE_LOGIC_H
+#define RW_STORE_LOGIC_H
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -105,13 +106,22 @@ rw_is_account_change_notif_name(const char *name)
 	        (strncmp(name, "AC", 2u) == 0 || strncmp(name, "AMS", 3u) == 0));
 }
 
+#define RW_ACCT_NOTIF_DEDUP_SLOTS 16u
+
 typedef struct {
 	char name[96];
 	char type_id[64];
 	char acct_id[64];
 	char storefront[64];
 	uint64_t dsid;
+	uint64_t seq;
 	int64_t last_ms;
+	bool used;
+} rw_acct_notif_dedup_entry_t;
+
+typedef struct {
+	rw_acct_notif_dedup_entry_t entries[RW_ACCT_NOTIF_DEDUP_SLOTS];
+	uint64_t clock;
 } rw_acct_notif_dedup_state_t;
 
 static inline void
@@ -150,21 +160,57 @@ rw_acct_notif_should_drop(
 	const char *eff_acct = (acct_id != NULL && acct_id[0] != '\0') ? acct_id : "*";
 	const char *eff_sf = (storefront != NULL && storefront[0] != '\0') ? storefront : "*";
 
-	if (window_ms > 0LL && st->last_ms > 0LL && now_ms >= st->last_ms &&
-	    (now_ms - st->last_ms) < window_ms &&
-	    st->dsid == dsid &&
-	    strncmp(st->name, name, sizeof(st->name)) == 0 &&
-	    strncmp(st->type_id, eff_type, sizeof(st->type_id)) == 0 &&
-	    strncmp(st->acct_id, eff_acct, sizeof(st->acct_id)) == 0 &&
-	    strncmp(st->storefront, eff_sf, sizeof(st->storefront)) == 0) {
-		return true;
+	char k_name[96];
+	char k_type[64];
+	char k_acct[64];
+	char k_sf[64];
+	rw_store_copy_cstr(k_name, sizeof(k_name), name);
+	rw_store_copy_cstr(k_type, sizeof(k_type), eff_type);
+	rw_store_copy_cstr(k_acct, sizeof(k_acct), eff_acct);
+	rw_store_copy_cstr(k_sf, sizeof(k_sf), eff_sf);
+
+	size_t free_idx = RW_ACCT_NOTIF_DEDUP_SLOTS;
+	size_t lru_idx = RW_ACCT_NOTIF_DEDUP_SLOTS;
+	for (size_t i = 0u; i < RW_ACCT_NOTIF_DEDUP_SLOTS; i++) {
+		rw_acct_notif_dedup_entry_t *e = &st->entries[i];
+		if (!e->used) {
+			if (free_idx == RW_ACCT_NOTIF_DEDUP_SLOTS) {
+				free_idx = i;
+			}
+			continue;
+		}
+		if (e->dsid == dsid &&
+		    strcmp(e->name, k_name) == 0 &&
+		    strcmp(e->type_id, k_type) == 0 &&
+		    strcmp(e->acct_id, k_acct) == 0 &&
+		    strcmp(e->storefront, k_sf) == 0) {
+			st->clock++;
+			e->seq = st->clock;
+			if (window_ms > 0LL && now_ms >= e->last_ms &&
+			    (now_ms - e->last_ms) < window_ms) {
+				return true;
+			}
+			e->last_ms = now_ms;
+			return false;
+		}
+		if (lru_idx == RW_ACCT_NOTIF_DEDUP_SLOTS ||
+		    e->seq < st->entries[lru_idx].seq ||
+		    (e->seq == st->entries[lru_idx].seq && e->last_ms < st->entries[lru_idx].last_ms)) {
+			lru_idx = i;
+		}
 	}
-	rw_store_copy_cstr(st->name, sizeof(st->name), name);
-	rw_store_copy_cstr(st->type_id, sizeof(st->type_id), eff_type);
-	rw_store_copy_cstr(st->acct_id, sizeof(st->acct_id), eff_acct);
-	rw_store_copy_cstr(st->storefront, sizeof(st->storefront), eff_sf);
-	st->dsid = dsid;
-	st->last_ms = now_ms;
+
+	size_t target_idx = (free_idx < RW_ACCT_NOTIF_DEDUP_SLOTS) ? free_idx : lru_idx;
+	rw_acct_notif_dedup_entry_t *dst = &st->entries[target_idx];
+	rw_store_copy_cstr(dst->name, sizeof(dst->name), k_name);
+	rw_store_copy_cstr(dst->type_id, sizeof(dst->type_id), k_type);
+	rw_store_copy_cstr(dst->acct_id, sizeof(dst->acct_id), k_acct);
+	rw_store_copy_cstr(dst->storefront, sizeof(dst->storefront), k_sf);
+	dst->dsid = dsid;
+	dst->last_ms = now_ms;
+	st->clock++;
+	dst->seq = st->clock;
+	dst->used = true;
 	return false;
 }
 
@@ -637,6 +683,31 @@ rw_auth_native_resolve_effective_mode(
 	return mode;
 }
 
+static inline int
+rw_auth_native_select_mode(
+    int raw_mode,
+    bool has_password,
+    bool is_silent,
+    long cred_source,
+    bool *promoted_out,
+    bool *downgraded_out)
+{
+	if (promoted_out != NULL) {
+		*promoted_out = false;
+	}
+	if (downgraded_out != NULL) {
+		*downgraded_out = false;
+	}
+	if (raw_mode == 3 && rw_auth_native_configurator_allowed(has_password, is_silent, cred_source)) {
+		if (promoted_out != NULL) {
+			*promoted_out = true;
+		}
+		return 4;
+	}
+	return rw_auth_native_resolve_effective_mode(
+	    raw_mode, has_password, is_silent, cred_source, downgraded_out);
+}
+
 static inline bool
 rw_auth_is_buy_host_ci(const char *host)
 {
@@ -751,7 +822,23 @@ rw_auth_redirect_should_preserve_post(
 	return rw_auth_configurator_redirect_allowed(new_url);
 }
 
+static inline bool
+rw_auth_configurator_is_shield_decoy(
+    long http_st,
+    bool has_responding_instance,
+    bool has_location)
+{
+	if (has_responding_instance) {
+		return false;
+	}
+	return http_st == 204L || http_st == 301L ||
+	       (http_st == 302L && !has_location) ||
+	       http_st == 403L || http_st == 404L || http_st == 503L;
+}
+
 #ifdef __cplusplus
 }
 #endif
+
+#endif /* RW_STORE_LOGIC_H */
 
