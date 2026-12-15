@@ -28,6 +28,7 @@
 #include <initializer_list>
 #include <linux/futex.h>
 
+#include "avc.h"
 #include "commpage.h"
 #include "darwin.h"
 #include "isa_compat.h"
@@ -572,9 +573,11 @@ int thread_resume_port(uint32_t port) {
 int thread_get_state_port(uint32_t port, uint32_t flavor, uint32_t* out, uint32_t* count) {
   ThreadHost* th = live_find(port);
   if (!th) return 4;
-  constexpr uint32_t kWords = 68;  // ARM_THREAD_STATE64_COUNT
+  constexpr uint32_t kWords = 68;   // ARM_THREAD_STATE64_COUNT
+  constexpr uint32_t kNeonWords = 132;  // ARM_NEON_STATE64_COUNT
   uint32_t head = flavor == 1 ? 2 : 0;
-  if ((flavor != 6 && flavor != 1) || *count < head + kWords) {
+  if (flavor == 17 ? *count < kNeonWords
+                   : ((flavor != 6 && flavor != 1) || *count < head + kWords)) {
     logf("ikernel: thread_get_state: flavor %u count %u", flavor, *count);
     return 4;
   }
@@ -590,6 +593,25 @@ int thread_get_state_port(uint32_t port, uint32_t flavor, uint32_t* out, uint32_
   }
   if (!uc) return 5;
   auto& m = uc->uc_mcontext;
+  if (flavor == 17) {  // ARM_NEON_STATE64: v0..v31, fpsr, fpcr, two zero pad words
+    fpsimd_context* fp = find_fpsimd(m);
+    if (!fp && uc == &th->fast_uc) {
+      // A fast svc's frame carries no fpsimd record: entry.S saved the registers in fast_q
+      // and the status/control pair beside it.
+      memcpy(out, th->fast_q, sizeof th->fast_q);
+      out[128] = th->fast_fpsr;
+      out[129] = th->fast_fpcr;
+    } else if (!fp) {
+      return 5;
+    } else {
+      memcpy(out, fp->vregs, sizeof fp->vregs);
+      out[128] = fp->fpsr;
+      out[129] = fp->fpcr;
+    }
+    out[130] = out[131] = 0;
+    *count = 132;
+    return 0;
+  }
   // arm_thread_state64: x0..x28, fp, lr, sp, pc, cpsr, flags (NO_PTRAUTH: plain pointers)
   uint64_t st[34];
   for (int i = 0; i < 29; ++i) st[i] = m.regs[i];
@@ -701,6 +723,16 @@ int thread_info_port(uint32_t port, int32_t flavor, uint32_t* out, uint32_t* cou
     uint64_t v[3] = {static_cast<uint64_t>(host_tid), tsd, 0};
     memcpy(out, v, sizeof v);
     // XNU's THREAD_IDENTIFIER_INFO does not overwrite *thread_info_outCnt on return.
+    return 0;
+  }
+
+  if (flavor == 10) {  // THREAD_SCHED_TIMESHARE_INFO (mach/policy.h)
+    if (*count < 5 || (!self && thread_gone(host_tid))) return 4;
+    // Same default priorities as THREAD_EXTENDED_INFO: maximum, base, current.
+    // The thread is not depressed and has no saved priority.
+    const int32_t info[5] = {63, 31, 31, 0, -1};
+    memcpy(out, info, sizeof info);
+    *count = 5;
     return 0;
   }
 
@@ -974,6 +1006,13 @@ struct Probe {
 };
 Probe g_probes[64];
 int g_nprobes = 0;
+bool g_decoder_registration = false;
+// A second thread may already have fetched a breakpoint while the first
+// restores it. Never block in a signal handler (SA_NODEFER permits nesting).
+std::atomic_flag g_probe_busy = ATOMIC_FLAG_INIT;
+struct ReleaseProbe {
+  ~ReleaseProbe() { g_probe_busy.clear(std::memory_order_release); }
+};
 constexpr uint32_t kProbeBrk = 0xD420FA00, kRearmBrk = 0xD420FA20;  // brk #0x7d0 / #0x7d1
 
 bool poke(uint64_t addr, uint32_t insn) { return vm::write_code(addr, &insn, 4); }
@@ -988,14 +1027,38 @@ bool is_branch(uint32_t i) {
 
 bool probe_hit(ucontext_t* uc) {
   auto& m = uc->uc_mcontext;
-  for (int k = 0; k < g_nprobes; ++k) {
+  // The configured addresses are immutable while guest threads run. Don't
+  // turn an unrelated breakpoint into a retry if the probe happens to be busy.
+  int i = 0;
+  while (i < g_nprobes && m.pc != g_probes[i].addr && m.pc != g_probes[i].addr + 4) ++i;
+  if (i == g_nprobes) return false;
+
+  // VTRegisterVideoDecoderWithInfo(codec, info, factory). Two threads can
+  // trap before either restores the instruction. Update each saved context
+  // before retrying, even if the other thread owns the patching step.
+  if (g_decoder_registration && m.pc == avc::kRegistration) {
+    if ((avc::requested & avc::kAvc) && m.regs[0] == 0x61766331 && m.regs[2] == avc::kFactory) {
+      m.regs[2] = reinterpret_cast<uintptr_t>(&avc::create);
+      if (!(avc::registered.fetch_or(avc::kAvc) & avc::kAvc)) logf("ikernel: registered Android AVC decoder");
+    } else if ((avc::requested & avc::kHevc) && m.regs[0] == 0x68766331 && m.regs[2] == avc::kHevcFactory) {
+      m.regs[2] = reinterpret_cast<uintptr_t>(&avc::create_hevc);
+      if (!(avc::registered.fetch_or(avc::kHevc) & avc::kHevc)) logf("ikernel: registered Android HEVC decoder");
+    }
+  }
+  if (g_probe_busy.test_and_set(std::memory_order_acquire)) return true;
+  ReleaseProbe release;
+  for (int k = i; k < g_nprobes; ++k) {
     Probe& p = g_probes[k];
     if (m.pc == p.addr && p.armed) {
-      logf("probe %#llx tid %d: x0 %#llx x1 %#llx x2 %#llx x3 %#llx x8 %#llx x9 %#llx x19 %#llx x20 %#llx lr %#llx",
-           (unsigned long long)p.addr, static_cast<int>(gettid()), (unsigned long long)m.regs[0],
-           (unsigned long long)m.regs[1], (unsigned long long)m.regs[2], (unsigned long long)m.regs[3],
-           (unsigned long long)m.regs[8], (unsigned long long)m.regs[9], (unsigned long long)m.regs[19],
-           (unsigned long long)m.regs[20], (unsigned long long)m.regs[30]);
+      if (g_decoder_registration) {
+        if (avc::registered == avc::requested) p.hits_left = 1;
+      } else {
+        logf("probe %#llx tid %d: x0 %#llx x1 %#llx x2 %#llx x3 %#llx x8 %#llx x9 %#llx x19 %#llx x20 %#llx lr %#llx",
+             (unsigned long long)p.addr, static_cast<int>(gettid()), (unsigned long long)m.regs[0],
+             (unsigned long long)m.regs[1], (unsigned long long)m.regs[2], (unsigned long long)m.regs[3],
+             (unsigned long long)m.regs[8], (unsigned long long)m.regs[9], (unsigned long long)m.regs[19],
+             (unsigned long long)m.regs[20], (unsigned long long)m.regs[30]);
+      }
       if (p.reg >= 0) {
         uint64_t a = m.regs[p.reg] + p.off, v = 0, v2 = 0;
         if (vm::range_in_guest(a, 8)) memcpy(&v, reinterpret_cast<void*>(a), 8);
@@ -1004,7 +1067,7 @@ bool probe_hit(ucontext_t* uc) {
         logf("  [x%d+%#llx] = %#llx%s%#llx", p.reg, (unsigned long long)p.off, (unsigned long long)v,
              p.off2 != INT64_MIN ? " -> " : " ", (unsigned long long)v2);
       }
-      poke(p.addr, p.orig);
+      if (!poke(p.addr, p.orig)) return false;
       p.armed = false;
       if (--p.hits_left > 0 && !is_branch(p.orig)) {
         memcpy(&p.next_orig, reinterpret_cast<void*>(p.addr + 4), 4);
@@ -1013,10 +1076,19 @@ bool probe_hit(ucontext_t* uc) {
       return true;
     }
     if (m.pc == p.addr + 4 && p.rearm_armed) {
-      poke(p.addr + 4, p.next_orig);
+      if (!poke(p.addr + 4, p.next_orig)) return false;
       p.rearm_armed = false;
       p.armed = poke(p.addr, kProbeBrk);
       return true;
+    }
+    // A stale trap may resume only at an instruction we actually restored.
+    if (m.pc == p.addr || m.pc == p.addr + 4) {
+      uint32_t saved = m.pc == p.addr ? p.orig : p.next_orig;
+      uint32_t now;
+      if (saved && (saved & 0xffe0001f) != 0xd4200000 && vm::range_in_guest(m.pc, 4)) {
+        memcpy(&now, reinterpret_cast<void*>(m.pc), 4);
+        if (now == saved) return true;
+      }
     }
   }
   return false;
@@ -1255,9 +1327,37 @@ std::atomic<uint32_t> g_probe_traps{0};
 uint32_t g_probe_after = 2000;  // --probe-after N: arm at the program's Nth trap
 extern int g_npokes;
 void probes_arm();
+static bool has_decoder_abi() {
+  uint64_t fingerprint = 14695981039346656037ull;
+  for (uint8_t b : loader::g_cache.uuid) fingerprint = (fingerprint ^ b) * 1099511628211ull;
+  if (fingerprint != avc::kCacheFingerprint) return false;
+  for (uintptr_t pc : {avc::kRegistration, avc::kResolve, avc::kFactory, avc::kHevcFactory}) {
+    if (pc == avc::kFactory && !(avc::requested & avc::kAvc)) continue;
+    if (pc == avc::kHevcFactory && !(avc::requested & avc::kHevc)) continue;
+    memobj::Region r{};
+    constexpr int rx = PROT_READ | PROT_EXEC;
+    if (!memobj::region(pc, &r) || r.lo > pc || r.hi < pc + 8 || (r.prot & rx) != rx) return false;
+  }
+  return true;
+}
+
 void probes_enable(bool on) {
+  if (g_decoder_registration) {
+    avc::registered = 0;
+    g_decoder_registration = false;
+    g_nprobes = 0;
+  }
   g_probes_on = on;
   g_probe_traps = 0;  // counted from this program's start
+  // The optional decoder uses the existing process-local probe for registration
+  // only. An explicit debugger session takes precedence. Nothing is written to
+  // the firmware, and the probe retires before the first frame is decoded.
+  if (avc::requested && !probes_configured() && !strcmp(g_exe_path, avc::kService) && has_decoder_abi()) {
+    g_decoder_registration = true;
+    g_probes_on = false;
+    probe_add(avc::kRegistration, 32);
+    probes_arm();
+  }
 }
 bool probes_configured() { return g_nprobes > 0 || g_npokes > 0; }
 void probe_tick() {
@@ -1273,7 +1373,18 @@ void poke_add(uint64_t addr, uint32_t insn) {
   if (g_npokes < 16) g_pokes[g_npokes++] = {addr, insn};
 }
 
+// Do not copy a half-restored instruction or another thread's held flag into a child.
+void probes_before_fork() {
+  if (!g_nprobes && !g_npokes) return;
+  while (g_probe_busy.test_and_set(std::memory_order_acquire)) asm volatile("yield");
+}
+void probes_after_fork() {
+  if (g_nprobes || g_npokes) g_probe_busy.clear(std::memory_order_release);
+}
+
 void probes_arm() {
+  while (g_probe_busy.test_and_set(std::memory_order_acquire)) asm volatile("yield");
+  ReleaseProbe release;
   for (int k = 0; k < g_npokes; ++k)
     logf("ikernel: poke %#llx = %#x: %s", (unsigned long long)g_pokes[k].addr, g_pokes[k].insn,
          poke(g_pokes[k].addr, g_pokes[k].insn) ? "done" : "cannot write");
@@ -1281,7 +1392,8 @@ void probes_arm() {
     Probe& p = g_probes[k];
     memcpy(&p.orig, reinterpret_cast<void*>(p.addr), 4);
     p.armed = poke(p.addr, kProbeBrk);
-    logf("ikernel: probe %#llx (%#x): %s", (unsigned long long)p.addr, p.orig, p.armed ? "armed" : "cannot write");
+    if (!g_decoder_registration)
+      logf("ikernel: probe %#llx (%#x): %s", (unsigned long long)p.addr, p.orig, p.armed ? "armed" : "cannot write");
   }
 }
 
