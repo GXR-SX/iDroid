@@ -176,6 +176,24 @@ static void test_account_notif_dedup() {
                                    "com.apple.itunesstore", "acct", 1001ULL,
                                    "143478-2,13", 2300LL, 15000LL),
         "lru evicted dsid 1001 passes again");
+
+  rw_acct_notif_dedup_state_t sf_norm{};
+  check(!rw_acct_notif_should_drop(&sf_norm, true, "ACAccountStoreDidChangeNotification",
+                                   "com.apple.itunesstore", "acct-sf", 10845596798ULL,
+                                   "143463-45,29", 5000LL, 15000LL),
+        "sf_norm: initial 143463-45,29 passes");
+  check(rw_acct_notif_should_drop(&sf_norm, true, "ACAccountStoreDidChangeNotification",
+                                  "com.apple.itunesstore", "acct-sf", 10845596798ULL,
+                                  "143463-45,13", 5500LL, 15000LL),
+        "sf_norm: minor suffix change 143463-45,13 drops within 15s window");
+  check(rw_acct_notif_should_drop(&sf_norm, true, "ACAccountStoreDidChangeNotification",
+                                  "com.apple.itunesstore", "acct-sf", 10845596798ULL,
+                                  "143463-45,29", 6000LL, 15000LL),
+        "sf_norm: alternating back to 143463-45,29 drops within 15s window");
+  check(!rw_acct_notif_should_drop(&sf_norm, true, "ACAccountStoreDidChangeNotification",
+                                   "com.apple.itunesstore", "acct-sf", 10845596798ULL,
+                                   "143465-19,29", 6200LL, 15000LL),
+        "sf_norm: actual country change 143463 -> 143465 passes immediately");
 }
 
 static void test_commerce_dialog_helpers() {

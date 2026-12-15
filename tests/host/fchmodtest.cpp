@@ -226,6 +226,18 @@ int main() {
       close(sfd2);
       unlink(sealed_host.c_str());
     }
+    uint32_t doc1 = d::get_guest_docid(file_host.c_str(), cfd, 12345ULL, true);
+    check(doc1 != 0u, "get_guest_docid non-zero while UF_TRACKED (0x8040) is set");
+    r = d::set_guest_flags(file_host.c_str(), cfd, 0u, true);
+    check(r == 0 && d::get_guest_docid(file_host.c_str(), cfd, 12345ULL, true) == 0u,
+          "get_guest_docid returns 0 after clearing flags");
+    r = d::cas_guest_flags(file_host.c_str(), cfd, 0u, 0x40u, &actual, true);
+    uint32_t doc2 = d::get_guest_docid(file_host.c_str(), cfd, 12345ULL, true);
+    check(r == 0 && doc2 != 0u, "get_guest_docid assigns non-zero id on UF_TRACKED");
+    r = d::cas_guest_flags(file_host.c_str(), cfd, 0x40u, 0x8040u, &actual, true);
+    check(r == 0 && d::get_guest_docid(file_host.c_str(), cfd, 12345ULL, true) == doc2,
+          "get_guest_docid preserves id across 0x40 -> 0x8040");
+    d::set_guest_flags(file_host.c_str(), cfd, 0u, true);
     close(cfd);
   }
 

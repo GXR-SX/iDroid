@@ -104,6 +104,7 @@ int set_guest_flags(const char* host_path, int fd, uint32_t flags, bool follow =
 uint32_t get_guest_flags(const char* host_path, int fd, bool follow = true);
 int cas_guest_flags(const char* host_path, int fd, uint32_t expected_flags,
                     uint32_t new_flags, uint32_t* actual_flags_out, bool follow = true);
+uint32_t get_guest_docid(const char* host_path, int fd, uint64_t ino, bool follow = true);
 // True when running a macOS guest whose immutable System trees carry SF_RESTRICTED.
 extern bool g_macos_ssv;
 // True when a guest path, host path, or open fd targets the read-only sealed macOS System

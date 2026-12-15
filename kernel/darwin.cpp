@@ -147,6 +147,13 @@ int set_guest_mode(const char* host_path, int fd, uint32_t mode, bool follow) {
 
 constexpr const char* kOwnerAttr = "user.idroid.owner";
 constexpr const char* kFlagsAttr = "user.idroid.flags";
+constexpr const char* kDocIdAttr = "user.idroid.docid";
+constexpr uint32_t kUfTracked = 0x40u;
+
+static uint32_t docid_from_ino(uint64_t ino) {
+  uint32_t id = static_cast<uint32_t>(ino ^ (ino >> 32));
+  return id ? id : 1u;
+}
 
 // Files on the immutable System volume or /dev never carry user.idroid.* xattrs and are
 // always owned by root (0:0) with host permissions and flags == 0. Skipping xattr queries
@@ -175,16 +182,36 @@ int set_guest_flags(const char* host_path, int fd, uint32_t flags, bool follow) 
   // Linux forbids user.* xattrs (EPERM) on anything other than regular files and directories
   // (sockets, FIFOs, symlinks, device nodes).
   if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)) return 0;
+  auto rm_xattr = [&](const char* attr) {
+    if (fd >= 0) fremovexattr(fd, attr);
+    else if (follow) removexattr(host_path, attr);
+    else lremovexattr(host_path, attr);
+  };
   if (flags == 0) {
-    if (fd >= 0) fremovexattr(fd, kFlagsAttr);
-    else if (follow) removexattr(host_path, kFlagsAttr);
-    else lremovexattr(host_path, kFlagsAttr);
+    rm_xattr(kFlagsAttr);
+    rm_xattr(kDocIdAttr);
     return 0;
   }
   r = fd >= 0 ? fsetxattr(fd, kFlagsAttr, &flags, 4, 0)
               : (follow ? setxattr(host_path, kFlagsAttr, &flags, 4, 0)
                         : lsetxattr(host_path, kFlagsAttr, &flags, 4, 0));
   if (r != 0 && errno != ENOTSUP && errno != EOPNOTSUPP) return err(errno);
+  if (r == 0) {
+    if (flags & kUfTracked) {
+      uint32_t cur_docid = 0;
+      ssize_t dn = fd >= 0 ? fgetxattr(fd, kDocIdAttr, &cur_docid, 4)
+                           : (follow ? getxattr(host_path, kDocIdAttr, &cur_docid, 4)
+                                     : lgetxattr(host_path, kDocIdAttr, &cur_docid, 4));
+      if (dn != 4 || cur_docid == 0) {
+        uint32_t new_docid = docid_from_ino(st.st_ino);
+        if (fd >= 0) fsetxattr(fd, kDocIdAttr, &new_docid, 4, 0);
+        else if (follow) setxattr(host_path, kDocIdAttr, &new_docid, 4, 0);
+        else lsetxattr(host_path, kDocIdAttr, &new_docid, 4, 0);
+      }
+    } else {
+      rm_xattr(kDocIdAttr);
+    }
+  }
   return 0;
 }
 
@@ -237,6 +264,16 @@ uint32_t get_guest_flags(const char* host_path, int fd, bool follow) {
                       : (follow ? getxattr(host_path, kFlagsAttr, &flags, 4)
                                 : lgetxattr(host_path, kFlagsAttr, &flags, 4));
   return n == 4 ? flags : 0;
+}
+
+uint32_t get_guest_docid(const char* host_path, int fd, uint64_t ino, bool follow) {
+  if ((get_guest_flags(host_path, fd, follow) & kUfTracked) == 0u) return 0u;
+  uint32_t docid = 0;
+  ssize_t n = fd >= 0 ? fgetxattr(fd, kDocIdAttr, &docid, 4)
+                      : (follow ? getxattr(host_path, kDocIdAttr, &docid, 4)
+                                : lgetxattr(host_path, kDocIdAttr, &docid, 4));
+  if (n == 4 && docid != 0) return docid;
+  return docid_from_ino(ino);
 }
 
 int cas_guest_flags(const char* host_path, int fd, uint32_t expected_flags,

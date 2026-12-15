@@ -649,7 +649,19 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
       case 0x10000: o.put32(st.st_gid); break;  // group
       case 0x20000: o.put32(st.st_mode & 0177777); break;  // ACCESSMASK: va_mode, type bits included
       case 0x40000: o.put32(d::get_guest_flags(fd >= 0 ? nullptr : host_path, fd, !nofollow)); break;
-      case 0x80000: case 0x100000: o.put32(0); break;
+      case 0x80000: {
+        uint64_t mix = static_cast<uint64_t>(st.st_ctim.tv_sec) * 1000000007ULL ^
+                       static_cast<uint64_t>(st.st_ctim.tv_nsec) ^
+                       (static_cast<uint64_t>(st.st_mtim.tv_sec) << 17) ^
+                       static_cast<uint64_t>(st.st_mtim.tv_nsec) ^
+                       static_cast<uint64_t>(st.st_size);
+        uint32_t gen = static_cast<uint32_t>(mix ^ (mix >> 32));
+        o.put32(gen ? gen : 1u);
+        break;
+      }
+      case 0x100000:
+        o.put32(d::get_guest_docid(fd >= 0 ? nullptr : host_path, fd, st.st_ino, !nofollow));
+        break;
       case 0x200000: o.put32(7); break;  // user access: R|W|X
       case 0x400000: o.ref("", 0); break;
       case 0x800000: case 0x1000000: { uint8_t z[16] = {}; o.put(z, 16); break; }
@@ -702,6 +714,9 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
           // so LaunchServices and NSURL bookmarks store real paths instead of collapsing to "/".
           const uint32_t fmt_caps = 0x1 | 0x2 | 0x4 | 0x40 | 0x80 | 0x100 | 0x200 | 0x400 | 0x800 |
                                     0x2000 | (d::g_macos_ssv ? 0u : 0x4000u) | 0x10000 | 0x20000 |
+                                    0x00080000u /*VOL_CAP_FMT_DOCUMENT_ID*/ |
+                                    0x00100000u /*VOL_CAP_FMT_WRITE_GENERATION_COUNT*/ |
+                                    0x00800000u /*VOL_CAP_FMT_SHARED_SPACE*/ |
                                     (sealed_sys ? 0x02000000u /*VOL_CAP_FMT_SEALED*/ : 0u);
           uint32_t caps[8] = {fmt_caps,
                               0x2 | 0x8 | 0x80 | 0x100 | 0x200 | 0x400 | 0x800 | 0x4000 | 0x10000 | 0x40000 |

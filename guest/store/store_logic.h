@@ -11,6 +11,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 
 #ifdef __cplusplus
@@ -167,7 +168,12 @@ rw_acct_notif_should_drop(
 	rw_store_copy_cstr(k_name, sizeof(k_name), name);
 	rw_store_copy_cstr(k_type, sizeof(k_type), eff_type);
 	rw_store_copy_cstr(k_acct, sizeof(k_acct), eff_acct);
-	rw_store_copy_cstr(k_sf, sizeof(k_sf), eff_sf);
+	uint64_t sf_country = rw_storefront_extract_country_id(eff_sf);
+	if (sf_country > 0ULL) {
+		snprintf(k_sf, sizeof(k_sf), "%llu", (unsigned long long)sf_country);
+	} else {
+		rw_store_copy_cstr(k_sf, sizeof(k_sf), eff_sf);
+	}
 
 	size_t free_idx = RW_ACCT_NOTIF_DEDUP_SLOTS;
 	size_t lru_idx = RW_ACCT_NOTIF_DEDUP_SLOTS;
