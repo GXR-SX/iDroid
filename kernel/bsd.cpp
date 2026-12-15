@@ -2352,6 +2352,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       return Sys::ok(0);
     }
     case B_crossarch_trap: return Sys::fail(d::ENOTSUP_);
+    case B_quotactl: return Sys::fail(d::ENOTSUP_);
     case B_fsctl: case B_ffsctl: return fsctl_call(n, a);
     case B_proc_info: return proc_info(c, a);
     case B_proc_info_extended_id: return proc_info_extended_id(c, a);

@@ -3724,6 +3724,7 @@ rw_store_should_tee_appstore_diag(void)
 {
 	return g_is_appstore || g_is_appstored || g_is_ams_ui_proc || g_is_authkit_ui ||
 	    g_is_fp_diag_only || g_is_accountsd || g_is_akd ||
+	    g_is_preferences || g_is_appleaccountd ||
 	    strcmp(g_proc, "bird") == 0 ||
 	    strcmp(g_proc, "amsaccountsd") == 0 ||
 	    strcmp(g_proc, "amsengagementd") == 0 ||
@@ -5826,13 +5827,25 @@ rw_teach_account_promise(void)
 	}
 }
 
+static _Thread_local int t_in_hook_acct_for_media = 0;
 static id (*orig_acct_for_media)(id, SEL, id, BOOL);
 static id
 hook_acct_for_media(id self, SEL _cmd, id mediaType, BOOL updateSf)
 {
+	if (t_in_hook_acct_for_media > 0) {
+		if (orig_acct_for_media != NULL) {
+			return orig_acct_for_media(self, _cmd, mediaType, updateSf);
+		}
+		return nil;
+	}
 	rw_teach_account_promise();
+	t_in_hook_acct_for_media++;
 	id local = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("ams_localiTunesAccount"));
+	t_in_hook_acct_for_media--;
 	Class promiseCls = objc_getClass("AMSPromise");
+	if (local != nil && promiseCls != Nil && [local isKindOfClass:promiseCls]) {
+		return local;
+	}
 	if (rw_store_acct_for_media_decide(local != nil, promiseCls != Nil) == RW_LOCAL_ACCT_PROMISE_LOCAL) {
 		return ((id (*)(id, SEL, id))objc_msgSend)((id)promiseCls, sel_registerName("promiseWithResult:"), local);
 	}
