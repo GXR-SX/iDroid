@@ -8060,6 +8060,9 @@ hook_ams_device_serial(id self, SEL _cmd)
 	return @"F2LXJ0NN0D27";
 }
 
+static uint64_t rw_extract_dsid(id accountID);
+static volatile uint32_t g_late_image_epoch = 0;
+
 static pthread_mutex_t g_acct_notif_mu = PTHREAD_MUTEX_INITIALIZER;
 static rw_acct_notif_dedup_state_t g_acct_notif_dedup;
 static uint32_t g_acct_notif_dedup_log_cnt = 0u;
@@ -17611,7 +17614,6 @@ install_installd_fp_hooks(void)
  * ============================================================================ */
 
 static pthread_mutex_t g_store_hook_lock = PTHREAD_MUTEX_INITIALIZER;
-static volatile uint32_t g_late_image_epoch = 0;
 static volatile int g_late_retry_armed = 0;
 static _Thread_local int t_in_bundle_rehook = 0;
 
