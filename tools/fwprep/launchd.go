@@ -15,7 +15,7 @@ import (
 // Bump whenever launchdDisabledLabels, launchdDisabledAppExtensions, or
 // launchdCoreKeepLabels changes so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v24\n"
+const launchdPruneVersion = "p1-2-v25\n"
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
@@ -216,6 +216,7 @@ var launchdDisabledLabels = []string{
 	"com.apple.contacts.postersyncd",
 	"com.apple.contacts.donation-agent",
 	"com.apple.assetsd.nebulad",
+	"com.apple.fileindexerd",
 }
 
 // On-demand Apple Account, iCloud, and Find My services restored on iOS and iPadOS;

@@ -4317,12 +4317,26 @@ hook_fpd_ext_prov_with_id(id self, SEL _cmd, id ident, NSError *__autoreleasing 
 			id exts = extCls != Nil ? ((id (*)(id, SEL, id, NSError *__autoreleasing *))objc_msgSend)(
 			    (id)extCls, sel_registerName("extensionsWithMatchingAttributes:error:"),
 			    @{@"NSExtensionPointName": @"com.apple.fileprovider-nonui"}, &extErr) : nil;
+			NSMutableString *extNames = [NSMutableString string];
+			if ([exts isKindOfClass:[NSArray class]]) {
+				for (id e in (NSArray *)exts) {
+					id eid = [e respondsToSelector:sel_registerName("identifier")]
+					    ? ((id (*)(id, SEL))objc_msgSend)(e, sel_registerName("identifier")) : [e description];
+					if (extNames.length > 0) [extNames appendString:@","];
+					[extNames appendFormat:@"%@", eid];
+				}
+			}
+			id lsUrl = (lsRec != nil && [lsRec respondsToSelector:sel_registerName("URL")])
+			    ? ((id (*)(id, SEL))objc_msgSend)(lsRec, sel_registerName("URL")) : nil;
+			NSString *lsPath = [lsUrl isKindOfClass:[NSURL class]] ? [(NSURL *)lsUrl path] : nil;
 			unsigned long ext_cnt = [exts isKindOfClass:[NSArray class]] ? (unsigned long)[(NSArray *)exts count] : 0UL;
-			rw_log("redwood_store[%s]: FPD probe iCloudExt ls_ok=%d ls_err=%s:%ld allProviders=%lu [%.140s] nsExt=%lu err=%s:%ld\n",
+			rw_log("redwood_store[%s]: FPD probe iCloudExt ls_ok=%d ls_err=%s:%ld ls_url=%.120s allProviders=%lu [%.140s] nsExt=%lu [%.240s] err=%s:%ld\n",
 			    g_proc, lsRec != nil ? 1 : 0,
 			    (lsErr != nil && lsErr.domain.UTF8String != NULL) ? lsErr.domain.UTF8String : "none",
-			    lsErr != nil ? (long)lsErr.code : 0L, ap_cnt,
-			    apNames.UTF8String != NULL ? apNames.UTF8String : "", ext_cnt,
+			    lsErr != nil ? (long)lsErr.code : 0L,
+			    lsPath.UTF8String != NULL ? lsPath.UTF8String : "",
+			    ap_cnt, apNames.UTF8String != NULL ? apNames.UTF8String : "",
+			    ext_cnt, extNames.UTF8String != NULL ? extNames.UTF8String : "",
 			    (extErr != nil && extErr.domain.UTF8String != NULL) ? extErr.domain.UTF8String : "none",
 			    extErr != nil ? (long)extErr.code : 0L);
 		}
@@ -6770,11 +6784,17 @@ hook_sess_create(id self, SEL _cmd, id req, unsigned long long sp, id activity, 
 					}
 				} else if ((g_is_accountsd && hostCopy != nil &&
 				    [hostCopy isEqualToString:@"auth.itunes.apple.com"]) ||
-				    __atomic_fetch_add(&g_store_ams_ok_log_cnt, 1u, __ATOMIC_RELAXED) < 12u) {
+				    (g_is_appstored && pathCopy != nil &&
+				     pathCopy.UTF8String != NULL &&
+				     rw_dd_is_buy_product_path(pathCopy.UTF8String)) ||
+				    __atomic_fetch_add(&g_store_ams_ok_log_cnt, 1u, __ATOMIC_RELAXED) < 256u) {
 					char extra[320] = "";
 					char hdr_extra[256] = "";
-					if (g_is_accountsd && hostCopy != nil &&
-					    [hostCopy isEqualToString:@"auth.itunes.apple.com"]) {
+					if ((g_is_accountsd && hostCopy != nil &&
+					    [hostCopy isEqualToString:@"auth.itunes.apple.com"]) ||
+					    (g_is_appstored && pathCopy != nil &&
+					     pathCopy.UTF8String != NULL &&
+					     rw_dd_is_buy_product_path(pathCopy.UTF8String))) {
 						rw_diag_format_resp_error(result, errObj, extra, sizeof(extra));
 						NSDictionary *rh = [resp isKindOfClass:[NSHTTPURLResponse class]]
 						    ? [(NSHTTPURLResponse *)resp allHeaderFields] : nil;
@@ -13299,6 +13319,8 @@ rw_dd_capture_buy_resp_diag(NSData *data, long httpStatus)
 	    NULL, NULL, NULL, NULL, NULL, NULL, &d);
 	NSString *sum = [NSString stringWithFormat:@"http=%ld,fail=%.16s,songs=%zu,dp=%zu,keys=%.64s",
 	    httpStatus, d.fail, d.songs_count, d.dp_len, d.keys];
+	rw_log("redwood_store[%s]: NativeBuy %s\n", g_proc,
+	    sum.UTF8String != NULL ? sum.UTF8String : "?");
 	pthread_mutex_lock(&g_dd_cache_mu);
 	g_dd_win_buy_resp_summary = sum;
 	pthread_mutex_unlock(&g_dd_cache_mu);
