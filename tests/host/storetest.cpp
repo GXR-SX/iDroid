@@ -61,6 +61,15 @@ static void test_storefront_sync() {
         "real HK storefront not overridden when not synced");
   check(rw_storefront_should_override(nullptr, "143465-19,29", false),
         "nil storefront falls back to default");
+
+  check(rw_storefront_should_sync("143465-19,29", "143463-45,29", false),
+        "initial sync accepts valid HK storefront");
+  check(!rw_storefront_should_sync("143463-45,29", "143463-45,32", true),
+        "same-country suffix change (,29 vs ,32) does not ping-pong");
+  check(rw_storefront_should_sync("143463-45,29", "143465-19,29", true),
+        "cross-country change triggers re-sync");
+  check(!rw_storefront_should_sync("143463-45,29", "bad", true),
+        "invalid storefront never triggers sync");
 }
 
 static void test_account_notif_dedup() {
@@ -122,11 +131,30 @@ static void test_commerce_dialog_helpers() {
   check(!rw_proc_wants_store_image_rehook("UIKitCore"), "skips UIKitCore");
 }
 
+static void test_auth_native_429_cooldown() {
+  check(rw_auth_native_should_arm_429_cooldown(true, true, 429L, 0L),
+        "arms 429 cooldown on http=429");
+  check(rw_auth_native_should_arm_429_cooldown(true, true, 0L, 429L),
+        "arms 429 cooldown on http=0 + ams_http=429");
+  check(!rw_auth_native_should_arm_429_cooldown(true, true, 200L, 0L),
+        "does not arm 429 cooldown on 200");
+  check(!rw_auth_native_should_arm_429_cooldown(false, true, 0L, 429L),
+        "non-accountsd does not arm auth_native cooldown");
+
+  check(rw_auth_native_should_skip_silent(true, true, true, 1000LL, 61000LL),
+        "skips silent auth/v1/native during 429 cooldown");
+  check(!rw_auth_native_should_skip_silent(true, true, false, 1000LL, 61000LL),
+        "interactive auth/v1/native NEVER skipped during 429 cooldown");
+  check(!rw_auth_native_should_skip_silent(true, true, true, 61000LL, 61000LL),
+        "silent auth allowed once cooldown expires");
+}
+
 int main() {
   test_register_success_cooldown();
   test_storefront_sync();
   test_account_notif_dedup();
   test_commerce_dialog_helpers();
+  test_auth_native_429_cooldown();
   if (failures) {
     fprintf(stderr, "storetest: %d failed\n", failures);
     return 1;

@@ -48,6 +48,7 @@
 #if defined(__APPLE__) && defined(__aarch64__)
 #include <sys/ucontext.h>
 #endif
+#include <sys/file.h>
 #include <sys/mount.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -3729,7 +3730,8 @@ rw_log_tee_appstored(const char *line, size_t len)
 
 #define RW_APPSTORE_DIAG_LOG_PATH "/private/var/tmp/appstore_diag.log"
 #define RW_PREF_DIAG_LOG_PATH "/private/var/tmp/pref_diag.log"
-#define RW_APPSTORE_DIAG_MAX_BYTES 524288LL
+#define RW_APPSTORE_DIAG_MAX_BYTES 524288u
+#define RW_APPSTORE_DIAG_KEEP_BYTES 262144u
 
 static pthread_mutex_t g_appstore_diag_mu = PTHREAD_MUTEX_INITIALIZER;
 static NSUncaughtExceptionHandler *g_prev_uncaught_handler = NULL;
@@ -3742,10 +3744,80 @@ rw_store_should_tee_appstore_diag(void)
 	    g_is_fp_diag_only || g_is_accountsd || g_is_akd ||
 	    g_is_preferences || g_is_appleaccountd ||
 	    strcmp(g_proc, "bird") == 0 ||
+	    strcmp(g_proc, "familycircled") == 0 ||
 	    strcmp(g_proc, "amsaccountsd") == 0 ||
 	    strcmp(g_proc, "amsengagementd") == 0 ||
 	    strcmp(g_proc, "storekitd") == 0 ||
 	    strcmp(g_proc, "itunesstored") == 0;
+}
+
+static void
+rw_append_log_rotating(const char *path, const char *line, size_t len, size_t max_bytes, size_t keep_bytes)
+{
+	if (path == NULL || line == NULL || len == 0u || max_bytes == 0u) {
+		return;
+	}
+	if (len > max_bytes) {
+		len = max_bytes;
+	}
+	int fd = rw_open_retry(path,
+	    O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0644);
+	if (fd < 0) {
+		return;
+	}
+	(void)flock(fd, LOCK_EX);
+	struct stat st;
+	if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size >= 0) {
+		size_t cur_sz = (size_t)st.st_size;
+		rw_store_log_action_t act = rw_store_log_plan_write(true, cur_sz, len, max_bytes);
+		if (act == RW_STORE_LOG_APPEND) {
+			if (lseek(fd, 0, SEEK_END) >= 0) {
+				rw_write_all_fd(fd, line, len);
+			}
+		} else if (act == RW_STORE_LOG_ROTATE_KEEP_TAIL) {
+			size_t keep_cap = (len < keep_bytes) ? (keep_bytes - len) : 0u;
+			size_t read_sz = (cur_sz <= max_bytes) ? cur_sz : max_bytes;
+			off_t read_off = (off_t)(cur_sz - read_sz);
+			size_t kept_len = 0u;
+			if (keep_cap > 0u && read_sz > 0u) {
+				uint8_t *tmp = (uint8_t *)malloc(read_sz);
+				if (tmp != NULL) {
+					size_t got = 0u;
+					while (got < read_sz) {
+						ssize_t nr = pread(fd, tmp + got, read_sz - got, read_off + (off_t)got);
+						if (nr < 0 && errno == EINTR) continue;
+						if (nr <= 0) break;
+						got += (size_t)nr;
+					}
+					if (got > 0u) {
+						size_t tail_off = rw_store_log_tail_offset(tmp, got, keep_cap);
+						size_t tail_len = got - tail_off;
+						size_t written = 0u;
+						while (written < tail_len) {
+							ssize_t nw = pwrite(fd, tmp + tail_off + written,
+							    tail_len - written, (off_t)written);
+							if (nw < 0 && errno == EINTR) continue;
+							if (nw <= 0) break;
+							written += (size_t)nw;
+						}
+						if (written == tail_len) {
+							kept_len = tail_len;
+						}
+					}
+					free(tmp);
+				}
+			}
+			if (ftruncate(fd, (off_t)kept_len) != 0) {
+				(void)ftruncate(fd, 0);
+				kept_len = 0u;
+			}
+			if (lseek(fd, (off_t)kept_len, SEEK_SET) >= 0) {
+				rw_write_all_fd(fd, line, len);
+			}
+		}
+	}
+	(void)flock(fd, LOCK_UN);
+	close(fd);
 }
 
 static void
@@ -3755,25 +3827,10 @@ rw_appstore_diag_append(const char *line, size_t len)
 		return;
 	}
 	pthread_mutex_lock(&g_appstore_diag_mu);
-	int fd = rw_open_retry(RW_APPSTORE_DIAG_LOG_PATH,
-	    O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0644);
-	if (fd >= 0) {
-		struct stat st;
-		if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size < RW_APPSTORE_DIAG_MAX_BYTES) {
-			rw_write_all_fd(fd, line, len);
-		}
-		close(fd);
-	}
+	rw_append_log_rotating(RW_APPSTORE_DIAG_LOG_PATH, line, len,
+	    RW_APPSTORE_DIAG_MAX_BYTES, RW_APPSTORE_DIAG_KEEP_BYTES);
 	if (g_is_preferences) {
-		int pfd = rw_open_retry(RW_PREF_DIAG_LOG_PATH,
-		    O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0644);
-		if (pfd >= 0) {
-			struct stat st;
-			if (fstat(pfd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size < 65536LL) {
-				rw_write_all_fd(pfd, line, len);
-			}
-			close(pfd);
-		}
+		rw_append_log_rotating(RW_PREF_DIAG_LOG_PATH, line, len, 65536u, 32768u);
 	}
 	pthread_mutex_unlock(&g_appstore_diag_mu);
 }
@@ -6149,7 +6206,7 @@ rw_sync_storefront(id sfObj, const char *src)
 	const char *cur = (g_storefront != nil && g_storefront.UTF8String != NULL)
 	    ? g_storefront.UTF8String : DEFAULT_STOREFRONT;
 	rw_store_copy_cstr(prev_buf, sizeof(prev_buf), cur);
-	if (!g_storefront_synced || strcmp(prev_buf, sfs) != 0) {
+	if (rw_storefront_should_sync(prev_buf, sfs, g_storefront_synced)) {
 		country_changed = rw_storefront_country_differs(prev_buf, sfs);
 		g_storefront = [sf copy];
 		g_storefront_synced = true;
@@ -6875,11 +6932,37 @@ rw_diag_collect_dict_keys(NSDictionary *dict, char *out, size_t cap)
 	}
 }
 
+static bool
+rw_auth_req_is_silent(id req)
+{
+	if (![req isKindOfClass:[NSURLRequest class]]) {
+		return false;
+	}
+	NSData *body = ((NSURLRequest *)req).HTTPBody;
+	if (body == nil || body.length == 0u) {
+		return false;
+	}
+	id obj = [NSPropertyListSerialization propertyListWithData:body
+	                                                   options:NSPropertyListImmutable
+	                                                    format:NULL
+	                                                     error:nil];
+	if (obj == nil) {
+		obj = [NSJSONSerialization JSONObjectWithData:body options:0 error:nil];
+	}
+	if ([obj isKindOfClass:[NSDictionary class]]) {
+		id sv = ((NSDictionary *)obj)[@"isSilentAuthentication"];
+		if ([sv respondsToSelector:@selector(boolValue)]) {
+			return [sv boolValue] != NO;
+		}
+	}
+	return false;
+}
+
 static void
 rw_diag_log_auth_req(id req)
 {
 	if (![req isKindOfClass:[NSURLRequest class]] ||
-	    __atomic_fetch_add(&g_store_auth_req_log_cnt, 1u, __ATOMIC_RELAXED) >= 8u) {
+	    __atomic_fetch_add(&g_store_auth_req_log_cnt, 1u, __ATOMIC_RELAXED) >= 24u) {
 		return;
 	}
 	NSURLRequest *ur = (NSURLRequest *)req;
@@ -6891,6 +6974,7 @@ rw_diag_log_auth_req(id req)
 	rw_diag_collect_dict_keys(hdrs, hkeys, sizeof(hkeys));
 	char bkeys[256] = "none";
 	unsigned long guid_len = 0UL, serial_len = 0UL;
+	int is_silent = -1;
 	if (body != nil && body.length > 0u) {
 		id obj = [NSJSONSerialization JSONObjectWithData:body options:0 error:nil];
 		if (obj == nil) {
@@ -6904,8 +6988,10 @@ rw_diag_log_auth_req(id req)
 			rw_diag_collect_dict_keys(bd, bkeys, sizeof(bkeys));
 			id gv = bd[@"guid"];
 			id sv = bd[@"serialNumber"];
+			id sil = bd[@"isSilentAuthentication"];
 			if ([gv isKindOfClass:[NSString class]]) guid_len = (unsigned long)[(NSString *)gv length];
 			if ([sv isKindOfClass:[NSString class]]) serial_len = (unsigned long)[(NSString *)sv length];
+			if ([sil respondsToSelector:@selector(boolValue)]) is_silent = [sil boolValue] ? 1 : 0;
 		} else if (body.bytes != NULL) {
 			const uint8_t *bp = (const uint8_t *)body.bytes;
 			if (bp[0] != '<' && bp[0] != '{' && bp[0] != 'b') {
@@ -6936,10 +7022,11 @@ rw_diag_log_auth_req(id req)
 			}
 		}
 	}
-	rw_log("redwood_store[%s]: AuthReq %s %s ua=%.96s ct=%.32s hdrs=[%s] body=%lu[%s] glen=%lu slen=%lu\n",
+	rw_log("redwood_store[%s]: AuthReq %s %s silent=%d ua=%.96s ct=%.32s hdrs=[%s] body=%lu[%s] glen=%lu slen=%lu\n",
 	    g_proc,
 	    ur.HTTPMethod.UTF8String != NULL ? ur.HTTPMethod.UTF8String : "?",
 	    ur.URL.path.UTF8String != NULL ? ur.URL.path.UTF8String : "",
+	    is_silent,
 	    ua.UTF8String != NULL ? ua.UTF8String : "none",
 	    ct.UTF8String != NULL ? ct.UTF8String : "none",
 	    hkeys,
@@ -7082,6 +7169,9 @@ rw_path_is_purchase_or_history(const char *path)
 static int64_t g_ams_reg_cooldown_until_ms = 0;
 static uint32_t g_ams_reg_arm_log_cnt = 0u;
 static uint32_t g_ams_reg_skip_log_cnt = 0u;
+static int64_t g_auth_native_429_until_ms = 0;
+static uint32_t g_auth_native_429_arm_cnt = 0u;
+static uint32_t g_auth_native_429_skip_cnt = 0u;
 static uint32_t g_store_purchase_err_log_cnt = 0u;
 
 static void (*orig_sess_create)(id, SEL, id, unsigned long long, id, id, id);
@@ -7091,8 +7181,33 @@ hook_sess_create(id self, SEL _cmd, id req, unsigned long long sp, id activity, 
 	id effReq = g_is_accountsd ? rw_rewrite_accountsd_auth_request(req) : req;
 	NSURL *u = [effReq respondsToSelector:@selector(URL)]
 	    ? ((NSURL *(*)(id, SEL))objc_msgSend)(effReq, @selector(URL)) : nil;
+	bool is_auth_native = (g_is_accountsd && u.host != nil &&
+	    [u.host isEqualToString:@"auth.itunes.apple.com"] && u.path != nil &&
+	    ([u.path isEqualToString:@"/auth/v1/native"] ||
+	     [u.path isEqualToString:@"/auth/v1/native/fast"]));
 	if (g_is_accountsd && u.host != nil && [u.host isEqualToString:@"auth.itunes.apple.com"]) {
 		rw_diag_log_auth_req(effReq);
+	}
+	if (is_auth_native) {
+		bool is_silent = rw_auth_req_is_silent(effReq);
+		int64_t now_ms = rw_monotonic_ms();
+		int64_t cd_ms = __atomic_load_n(&g_auth_native_429_until_ms, __ATOMIC_RELAXED);
+		if (rw_auth_native_should_skip_silent(g_is_accountsd, true, is_silent, now_ms, cd_ms)) {
+			if (__atomic_fetch_add(&g_auth_native_429_skip_cnt, 1u, __ATOMIC_RELAXED) < 8u) {
+				rw_log("redwood_store[accountsd]: silent %s skipped (429 backoff active)\n",
+				    u.path.UTF8String != NULL ? u.path.UTF8String : "/auth/v1/native");
+			}
+			NSError *cerr = [NSError errorWithDomain:NSURLErrorDomain
+			                                    code:NSURLErrorCancelled
+			                                userInfo:@{ NSLocalizedDescriptionKey: @"silent auth/v1/native 429 backoff" }];
+			void (^h1Cb)(id, id) = h1 != nil ? [(void (^)(id, id))h1 copy] : nil;
+			void (^h2Cb)(id, id) = h2 != nil ? [(void (^)(id, id))h2 copy] : nil;
+			dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+				if (h1Cb != nil) h1Cb(nil, cerr);
+				if (h2Cb != nil) h2Cb(nil, cerr);
+			});
+			return;
+		}
 	}
 	bool is_amsacct_reg = (strcmp(g_proc, "amsaccountsd") == 0 && u.path != nil &&
 	    [u.path isEqualToString:@"/commerce/device/registerSuccess"]);
@@ -7164,6 +7279,14 @@ hook_sess_create(id self, SEL _cmd, id req, unsigned long long sp, id activity, 
 					__atomic_store_n(&g_ams_reg_cooldown_until_ms, until_ms, __ATOMIC_RELAXED);
 					if (__atomic_fetch_add(&g_ams_reg_arm_log_cnt, 1u, __ATOMIC_RELAXED) < 8u) {
 						rw_log("redwood_store[amsaccountsd]: registerSuccess backoff armed (http=%ld ams_http=%ld, 300s)\n",
+						    http_st, ams_http_st);
+					}
+				}
+				if (rw_auth_native_should_arm_429_cooldown(g_is_accountsd, is_auth_native, http_st, ams_http_st)) {
+					int64_t until_ms = rw_monotonic_ms() + 60000LL;
+					__atomic_store_n(&g_auth_native_429_until_ms, until_ms, __ATOMIC_RELAXED);
+					if (__atomic_fetch_add(&g_auth_native_429_arm_cnt, 1u, __ATOMIC_RELAXED) < 8u) {
+						rw_log("redwood_store[accountsd]: silent auth/v1/native 429 backoff armed (http=%ld ams_http=%ld, 60s)\n",
 						    http_st, ams_http_st);
 					}
 				}
@@ -8403,6 +8526,64 @@ rw_repair_dialog_handler_pvc(id handler, const char *ctx_tag)
 	}
 }
 
+@interface NSObject (RWAMSUITaskCompat)
+- (id)initWithRequest:(id)request presentingViewController:(id)viewController;
+- (id)performAuthentication;
+- (id)present;
+@end
+
+static bool
+rw_cdh_amsui_fallback(id req, void (^origCb)(id, id))
+{
+	if (req == nil || origCb == nil || ![NSThread isMainThread]) {
+		return false;
+	}
+	id liveVC = rw_find_live_presenting_vc();
+	if (liveVC == nil) {
+		return false;
+	}
+	Class authReqCls = objc_getClass("AMSAuthenticateRequest");
+	Class dlgReqCls = objc_getClass("AMSDialogRequest");
+	const char *taskClsName = NULL;
+	SEL runSel = NULL;
+	if (authReqCls != Nil && [req isKindOfClass:authReqCls]) {
+		taskClsName = "AMSUIAuthenticateTask";
+		runSel = sel_registerName("performAuthentication");
+	} else if (dlgReqCls != Nil && [req isKindOfClass:dlgReqCls]) {
+		taskClsName = "AMSUIAlertDialogTask";
+		runSel = sel_registerName("present");
+	} else {
+		return false;
+	}
+	Class taskCls = objc_getClass(taskClsName);
+	if (taskCls == Nil ||
+	    ![taskCls instancesRespondToSelector:sel_registerName("initWithRequest:presentingViewController:")]) {
+		return false;
+	}
+	id task = [[taskCls alloc] initWithRequest:req presentingViewController:liveVC];
+	if (task == nil || ![task respondsToSelector:runSel]) {
+		return false;
+	}
+	id promise = ((id (*)(id, SEL))objc_msgSend)(task, runSel);
+	if (promise == nil || ![promise respondsToSelector:sel_registerName("addFinishBlock:")]) {
+		return false;
+	}
+	rw_log("redwood_store[AppStore]: CommerceDialogHandler fallback via %s (pvc=%s)\n",
+	    taskClsName, object_getClassName(liveVC));
+	void (^finishCb)(id, id) = ^(id r, id e) {
+		NSError *eo = [e isKindOfClass:[NSError class]] ? (NSError *)e : nil;
+		rw_log("redwood_store[AppStore]: %s fallback done res=%d err=%s:%ld %.120s\n",
+		    taskClsName, r != nil ? 1 : 0,
+		    eo != nil && eo.domain.UTF8String != NULL ? eo.domain.UTF8String : "none",
+		    eo != nil ? (long)eo.code : 0L,
+		    eo != nil && eo.localizedDescription.UTF8String != NULL
+		        ? eo.localizedDescription.UTF8String : "");
+		origCb(r, e);
+	};
+	((void (*)(id, SEL, id))objc_msgSend)(promise, sel_registerName("addFinishBlock:"), finishCb);
+	return true;
+}
+
 static void
 rw_cdh_invoke_handle(id self, SEL _cmd, id req, id completion, bool allow_retry)
 {
@@ -8424,15 +8605,29 @@ rw_cdh_invoke_handle(id self, SEL _cmd, id req, id completion, bool allow_retry)
 		const char *edom = (errObj != nil && errObj.domain.UTF8String != NULL)
 		    ? errObj.domain.UTF8String : "none";
 		long ecode = errObj != nil ? (long)errObj.code : 0L;
-		if (allow_retry && errObj != nil && rw_is_vc_not_in_window_err(edom, ecode)) {
-			if (__atomic_fetch_add(&g_cdh_diag_log_cnt, 1u, __ATOMIC_RELAXED) < 24u) {
-				rw_log("redwood_store[AppStore]: CommerceDialogHandler %s caught %s:%ld -> retrying on main window VC\n",
-				    sel_getName(_cmd), edom, ecode);
+		if (errObj != nil && rw_is_vc_not_in_window_err(edom, ecode)) {
+			if (allow_retry) {
+				if (__atomic_fetch_add(&g_cdh_diag_log_cnt, 1u, __ATOMIC_RELAXED) < 24u) {
+					rw_log("redwood_store[AppStore]: CommerceDialogHandler %s caught %s:%ld -> retrying on main window VC\n",
+					    sel_getName(_cmd), edom, ecode);
+				}
+				dispatch_async(dispatch_get_main_queue(), ^{
+					rw_cdh_invoke_handle(self, _cmd, req, origCb, false);
+				});
+				return;
 			}
-			dispatch_async(dispatch_get_main_queue(), ^{
-				rw_cdh_invoke_handle(self, _cmd, req, origCb, false);
-			});
-			return;
+			if ([NSThread isMainThread]) {
+				if (rw_cdh_amsui_fallback(req, origCb)) {
+					return;
+				}
+			} else {
+				dispatch_async(dispatch_get_main_queue(), ^{
+					if (!rw_cdh_amsui_fallback(req, origCb)) {
+						origCb(res, err);
+					}
+				});
+				return;
+			}
 		}
 		if (errObj != nil && __atomic_fetch_add(&g_cdh_diag_log_cnt, 1u, __ATOMIC_RELAXED) < 24u) {
 			rw_log("redwood_store[AppStore]: CommerceDialogHandler %s done res=%d err=%s:%ld %.120s\n",
@@ -8490,17 +8685,32 @@ rw_hook_commerce_dialog_class(Class cls)
 		}
 	}
 
+	unsigned int icnt = 0u;
+	Ivar *ivl = class_copyIvarList(cls, &icnt);
+	NSMutableString *foundIvars = [NSMutableString string];
+	for (unsigned int i = 0u; i < icnt; i++) {
+		const char *ivn = ivar_getName(ivl[i]);
+		if (ivn != NULL) {
+			if (foundIvars.length > 0) [foundIvars appendString:@","];
+			[foundIvars appendFormat:@"%s", ivn];
+		}
+	}
+	if (ivl != NULL) free(ivl);
+
 	unsigned int mcnt = 0u;
 	Method *ml = class_copyMethodList(cls, &mcnt);
 	NSMutableString *foundSels = [NSMutableString string];
 	for (unsigned int i = 0u; i < mcnt; i++) {
 		SEL s = method_getName(ml[i]);
 		const char *sn = sel_getName(s);
-		if (sn == NULL || strncmp(sn, "handle", 6u) != 0) {
+		if (sn == NULL) {
 			continue;
 		}
 		if (foundSels.length > 0) [foundSels appendString:@","];
 		[foundSels appendFormat:@"%s", sn];
+		if (strncmp(sn, "handle", 6u) != 0) {
+			continue;
+		}
 		char *retType = method_copyReturnType(ml[i]);
 		char *arg3Type = method_getNumberOfArguments(ml[i]) == 4u
 		    ? method_copyArgumentType(ml[i], 3u) : NULL;
@@ -8526,8 +8736,10 @@ rw_hook_commerce_dialog_class(Class cls)
 	}
 	if (ml != NULL) free(ml);
 	if (hooked > 0 || foundSels.length > 0) {
-		rw_log("redwood_store[AppStore]: CommerceDialogHandler cls=%s hooked=%d methods=[%.240s]\n",
-		    cname, hooked, foundSels.UTF8String != NULL ? foundSels.UTF8String : "");
+		rw_log("redwood_store[AppStore]: CommerceDialogHandler cls=%s hooked=%d ivars=[%.120s] methods=[%.240s]\n",
+		    cname, hooked,
+		    foundIvars.UTF8String != NULL ? foundIvars.UTF8String : "",
+		    foundSels.UTF8String != NULL ? foundSels.UTF8String : "");
 	}
 }
 

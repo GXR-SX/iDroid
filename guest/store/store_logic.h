@@ -197,6 +197,42 @@ rw_proc_wants_store_image_rehook(const char *base)
 	       strcmp(base, "JetEngine") == 0;
 }
 
+static inline bool
+rw_storefront_should_sync(const char *prev, const char *next, bool already_synced)
+{
+	if (!rw_storefront_is_valid(next)) {
+		return false;
+	}
+	if (!already_synced) {
+		return true;
+	}
+	return rw_storefront_country_differs(prev, next);
+}
+
+static inline bool
+rw_auth_native_should_arm_429_cooldown(
+    bool is_accountsd,
+    bool is_auth_native,
+    long http_st,
+    long ams_http_st)
+{
+	return is_accountsd && is_auth_native && (http_st == 429L || ams_http_st == 429L);
+}
+
+static inline bool
+rw_auth_native_should_skip_silent(
+    bool is_accountsd,
+    bool is_auth_native,
+    bool is_silent,
+    int64_t now_ms,
+    int64_t cooldown_until_ms)
+{
+	if (!is_accountsd || !is_auth_native || !is_silent) {
+		return false;
+	}
+	return cooldown_until_ms > 0LL && now_ms < cooldown_until_ms;
+}
+
 #ifdef __cplusplus
 }
 #endif
