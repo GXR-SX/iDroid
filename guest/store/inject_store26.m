@@ -6439,6 +6439,12 @@ rw_apply_request_flags(id req, NSURL *url)
 	if ([req respondsToSelector:quicSel]) {
 		((void (*)(id, SEL, BOOL))objc_msgSend)(req, quicSel, NO);
 	}
+	if (g_is_akd) {
+		SEL pipeSel = sel_registerName("setHTTPShouldUsePipelining:");
+		if ([req respondsToSelector:pipeSel]) {
+			((void (*)(id, SEL, BOOL))objc_msgSend)(req, pipeSel, NO);
+		}
+	}
 }
 
 static void
@@ -6454,6 +6460,16 @@ rw_apply_session_cfg_http3_optout(id cfg)
 	SEL setAllowsQUIC = sel_registerName("set_allowsQUIC:");
 	if ([cfg respondsToSelector:setAllowsQUIC]) {
 		((void (*)(id, SEL, BOOL))objc_msgSend)(cfg, setAllowsQUIC, NO);
+	}
+	if (g_is_akd) {
+		SEL setPipe = sel_registerName("setHTTPShouldUsePipelining:");
+		if ([cfg respondsToSelector:setPipe]) {
+			((void (*)(id, SEL, BOOL))objc_msgSend)(cfg, setPipe, NO);
+		}
+		SEL setCache = sel_registerName("setRequestCachePolicy:");
+		if ([cfg respondsToSelector:setCache]) {
+			((void (*)(id, SEL, NSUInteger))objc_msgSend)(cfg, setCache, (NSUInteger)NSURLRequestReloadIgnoringLocalCacheData);
+		}
 	}
 }
 
@@ -6822,6 +6838,8 @@ rw_diag_format_resp_error(id result, NSError *errObj, char *buf, size_t cap)
 	snprintf(buf, cap, "ui=[%s] ar=%.64s dbg=%.96s", ukeys, ams_r, dbg_s);
 }
 
+static int64_t g_ams_reg_cooldown_until_ms = 0;
+
 static void (*orig_sess_create)(id, SEL, id, unsigned long long, id, id, id);
 static void
 hook_sess_create(id self, SEL _cmd, id req, unsigned long long sp, id activity, id h1, id h2)
@@ -6831,6 +6849,24 @@ hook_sess_create(id self, SEL _cmd, id req, unsigned long long sp, id activity, 
 	    ? ((NSURL *(*)(id, SEL))objc_msgSend)(effReq, @selector(URL)) : nil;
 	if (g_is_accountsd && u.host != nil && [u.host isEqualToString:@"auth.itunes.apple.com"]) {
 		rw_diag_log_auth_req(effReq);
+	}
+	bool is_amsacct_reg = (strcmp(g_proc, "amsaccountsd") == 0 && u.path != nil &&
+	    [u.path isEqualToString:@"/commerce/device/registerSuccess"]);
+	if (is_amsacct_reg) {
+		int64_t now_ms = rw_monotonic_ms();
+		int64_t cd_ms = __atomic_load_n(&g_ams_reg_cooldown_until_ms, __ATOMIC_RELAXED);
+		if (now_ms < cd_ms) {
+			NSError *cerr = [NSError errorWithDomain:NSURLErrorDomain
+			                                    code:NSURLErrorCancelled
+			                                userInfo:@{ NSLocalizedDescriptionKey: @"device registerSuccess backoff" }];
+			void (^h1Cb)(id, id) = h1 != nil ? [(void (^)(id, id))h1 copy] : nil;
+			void (^h2Cb)(id, id) = h2 != nil ? [(void (^)(id, id))h2 copy] : nil;
+			dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+				if (h1Cb != nil) h1Cb(nil, cerr);
+				if (h2Cb != nil) h2Cb(nil, cerr);
+			});
+			return;
+		}
 	}
 	NSString *us = u.absoluteString;
 	bool want_api_tok = (!g_is_accountsd && us != nil && [us containsString:@"apiToken"]);
@@ -6865,6 +6901,10 @@ hook_sess_create(id self, SEL _cmd, id req, unsigned long long sp, id activity, 
 					http_st = (long)[(NSHTTPURLResponse *)resp statusCode];
 				}
 				NSError *errObj = [error isKindOfClass:[NSError class]] ? (NSError *)error : nil;
+				if (is_amsacct_reg && http_st >= 500L) {
+					__atomic_store_n(&g_ams_reg_cooldown_until_ms,
+					    rw_monotonic_ms() + 300000LL, __ATOMIC_RELAXED);
+				}
 				bool is_xp = (hostCopy != nil && [hostCopy isEqualToString:@"xp.apple.com"]);
 				if (errObj != nil || http_st != 200L) {
 					uint32_t max_n = is_xp ? 2u : 40u;
@@ -6954,11 +6994,96 @@ hook_sess_create(id self, SEL _cmd, id req, unsigned long long sp, id activity, 
 static uint32_t g_ak_auth_log_cnt = 0u;
 static uint32_t g_ams_auth_log_cnt = 0u;
 static void (*orig_ak_auth_ctx)(id, SEL, id, id);
+
+static BOOL
+rw_ak_err_is_net_drop(NSError *err, int depth)
+{
+	if (err == nil || depth > 6) {
+		return NO;
+	}
+	NSString *dom = err.domain;
+	long code = (long)err.code;
+	if (dom != nil &&
+	    ([dom isEqualToString:NSURLErrorDomain] ||
+	     [dom isEqualToString:@"kCFErrorDomainCFNetwork"]) &&
+	    (code == -1005L || code == -1001L)) {
+		return YES;
+	}
+	NSDictionary *ui = err.userInfo;
+	if (ui != nil) {
+		id under = ui[NSUnderlyingErrorKey];
+		if ([under isKindOfClass:[NSError class]] &&
+		    rw_ak_err_is_net_drop((NSError *)under, depth + 1)) {
+			return YES;
+		}
+		id multi = ui[@"NSMultipleUnderlyingErrorsKey"];
+		if ([multi isKindOfClass:[NSArray class]]) {
+			for (id item in (NSArray *)multi) {
+				if ([item isKindOfClass:[NSError class]] &&
+				    rw_ak_err_is_net_drop((NSError *)item, depth + 1)) {
+					return YES;
+				}
+			}
+		}
+	}
+	return NO;
+}
+
+static void
+rw_ak_auth_run(id self, SEL _cmd, id ctx, void (^origDone)(id, id), uint32_t seq, uint32_t attempt)
+{
+	if (orig_ak_auth_ctx == NULL) {
+		if (origDone != nil) {
+			origDone(nil, nil);
+		}
+		return;
+	}
+	void (^wrapped)(id, id) = ^(id results, id error) {
+		NSDictionary *resDict = [results isKindOfClass:[NSDictionary class]] ? (NSDictionary *)results : nil;
+		NSError *errObj = [error isKindOfClass:[NSError class]] ? (NSError *)error : nil;
+		const char *edom = (errObj != nil && errObj.domain.UTF8String != NULL)
+		    ? errObj.domain.UTF8String : "none";
+		long ecode = errObj != nil ? (long)errObj.code : 0L;
+		char detail[256];
+		detail[0] = '\0';
+		if (errObj != nil && (seq < 48u || attempt < 2u)) {
+			rw_format_error_detail(errObj, detail, sizeof(detail));
+		}
+		if (errObj != nil && attempt < 2u &&
+		    errObj.domain != nil &&
+		    [errObj.domain isEqualToString:@"AKAuthenticationError"] &&
+		    (ecode == -7005L || ecode == -7007L) &&
+		    rw_ak_err_is_net_drop(errObj, 0)) {
+			if (seq < 48u) {
+				rw_log("redwood_store[%s]: AKAuth[%u] retry=%u after err=%s:%ld %s\n",
+				    g_proc, seq, attempt + 1u, edom, ecode, detail);
+			}
+			dispatch_after(
+			    dispatch_time(DISPATCH_TIME_NOW, (int64_t)(200LL * (int64_t)NSEC_PER_MSEC)),
+			    dispatch_get_global_queue(0, 0), ^{
+				rw_ak_auth_run(self, _cmd, ctx, origDone, seq, attempt + 1u);
+			});
+			return;
+		}
+		if (seq < 48u) {
+			NSString *keysStr = resDict != nil ? [[resDict allKeys] componentsJoinedByString:@","] : @"";
+			rw_log("redwood_store[%s]: AKAuth[%u] done res_cnt=%lu keys=%.96s err=%s:%ld %s\n",
+			    g_proc, seq, resDict != nil ? (unsigned long)resDict.count : 0UL,
+			    keysStr.UTF8String != NULL ? keysStr.UTF8String : "",
+			    edom, ecode, detail);
+		}
+		if (origDone != nil) {
+			origDone(results, error);
+		}
+	};
+	orig_ak_auth_ctx(self, _cmd, ctx, wrapped);
+}
+
 static void
 hook_ak_auth_ctx(id self, SEL _cmd, id ctx, id completion)
 {
 	uint32_t seq = __atomic_fetch_add(&g_ak_auth_log_cnt, 1u, __ATOMIC_RELAXED);
-	if (seq < 24u) {
+	if (seq < 48u) {
 		long svc_type = (ctx != nil && [ctx respondsToSelector:sel_registerName("serviceType")])
 		    ? ((long (*)(id, SEL))objc_msgSend)(ctx, sel_registerName("serviceType")) : -1L;
 		unsigned long auth_type = (ctx != nil && [ctx respondsToSelector:sel_registerName("authenticationType")])
@@ -6981,31 +7106,8 @@ hook_ak_auth_ctx(id self, SEL _cmd, id ctx, id completion)
 		    g_proc, seq, svc_type, auth_type, user != nil ? 1 : 0, alt != nil ? 1 : 0,
 		    editable ? 1 : 0, eph ? 1 : 0, pvc != nil ? 1 : 0, apc_s);
 	}
-	if (completion != nil && seq < 24u) {
-		void (^origDone)(id, id) = [(void (^)(id, id))completion copy];
-		void (^wrapped)(id, id) = ^(id results, id error) {
-			NSDictionary *resDict = [results isKindOfClass:[NSDictionary class]] ? (NSDictionary *)results : nil;
-			NSError *errObj = [error isKindOfClass:[NSError class]] ? (NSError *)error : nil;
-			const char *edom = (errObj != nil && errObj.domain.UTF8String != NULL)
-			    ? errObj.domain.UTF8String : "none";
-			long ecode = errObj != nil ? (long)errObj.code : 0L;
-			char detail[256];
-			rw_format_error_detail(errObj, detail, sizeof(detail));
-			NSString *keysStr = resDict != nil ? [[resDict allKeys] componentsJoinedByString:@","] : @"";
-			rw_log("redwood_store[%s]: AKAuth[%u] done res_cnt=%lu keys=%.96s err=%s:%ld %s\n",
-			    g_proc, seq, resDict != nil ? (unsigned long)resDict.count : 0UL,
-			    keysStr.UTF8String != NULL ? keysStr.UTF8String : "",
-			    edom, ecode, detail);
-			origDone(results, error);
-		};
-		if (orig_ak_auth_ctx != NULL) {
-			orig_ak_auth_ctx(self, _cmd, ctx, wrapped);
-		}
-		return;
-	}
-	if (orig_ak_auth_ctx != NULL) {
-		orig_ak_auth_ctx(self, _cmd, ctx, completion);
-	}
+	void (^origDone)(id, id) = completion != nil ? [(void (^)(id, id))completion copy] : nil;
+	rw_ak_auth_run(self, _cmd, ctx, origDone, seq, 0u);
 }
 
 static id (*orig_ams_auth_perf)(id, SEL);
