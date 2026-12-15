@@ -1456,6 +1456,7 @@ struct AnisetteState {
 					@"X-Apple-AMD": rw_safe_nsstr(otp.c_str(), @""),
 					@"X-Apple-AMD-M": rw_safe_nsstr(mid.c_str(), @""),
 					@"X-Apple-AMD-RINFO": rw_safe_nsstr(routing_info.c_str(), @RW_ANI_DEFAULT_RINFO),
+					@"store_guid": rw_safe_nsstr(store_guid.c_str(), @""),
 				};
 				NSData *json = [NSJSONSerialization dataWithJSONObject:d options:0 error:nil];
 				if (json.length) {

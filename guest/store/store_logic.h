@@ -233,6 +233,271 @@ rw_auth_native_should_skip_silent(
 	return cooldown_until_ms > 0LL && now_ms < cooldown_until_ms;
 }
 
+#define RW_ERR_WALK_MAX_DEPTH 4
+
+static inline bool
+rw_err_walk_depth_allowed(int depth)
+{
+	return depth >= 0 && depth <= RW_ERR_WALK_MAX_DEPTH;
+}
+
+static inline int
+rw_store_ascii_tolower(int c)
+{
+	return (c >= 'A' && c <= 'Z') ? (c + ('a' - 'A')) : c;
+}
+
+static inline bool
+rw_store_str_eq_ci(const char *a, const char *b)
+{
+	if (a == NULL || b == NULL) {
+		return false;
+	}
+	while (*a != '\0' && *b != '\0') {
+		if (rw_store_ascii_tolower((unsigned char)*a) !=
+		    rw_store_ascii_tolower((unsigned char)*b)) {
+			return false;
+		}
+		a++;
+		b++;
+	}
+	return *a == '\0' && *b == '\0';
+}
+
+static inline bool
+rw_store_has_prefix_ci(const char *s, const char *pfx)
+{
+	if (s == NULL || pfx == NULL) {
+		return false;
+	}
+	while (*pfx != '\0') {
+		if (*s == '\0' ||
+		    rw_store_ascii_tolower((unsigned char)*s) !=
+		    rw_store_ascii_tolower((unsigned char)*pfx)) {
+			return false;
+		}
+		s++;
+		pfx++;
+	}
+	return true;
+}
+
+static inline bool
+rw_diag_is_tok_char(uint8_t c)
+{
+	return (c >= '0' && c <= '9') ||
+	       (c >= 'a' && c <= 'z') ||
+	       (c >= 'A' && c <= 'Z') ||
+	       c == '.' || c == '_' || c == '+' || c == '-' || c == '@';
+}
+
+/*
+ * Sanitize raw HTTP response bytes into a bounded, zero-PII ASCII head snippet.
+ * Strips control/non-ASCII bytes, collapses spaces, and redacts emails, >=10-digit
+ * numbers, and long (>=24 char) mixed/token strings with "<R>".
+ */
+static inline void
+rw_diag_sanitize_ascii_head(
+    const uint8_t *src,
+    size_t src_len,
+    char *out,
+    size_t cap,
+    size_t max_chars)
+{
+	if (out == NULL || cap == 0u) {
+		return;
+	}
+	out[0] = '\0';
+	if (src == NULL || src_len == 0u || cap < 2u || max_chars == 0u) {
+		return;
+	}
+	size_t limit = cap - 1u;
+	if (max_chars < limit) {
+		limit = max_chars;
+	}
+	size_t opos = 0u;
+	size_t i = 0u;
+	bool last_space = true;
+
+	while (i < src_len && opos < limit) {
+		uint8_t c = src[i];
+		if (c <= 0x20u || c >= 0x7fu) {
+			if (!last_space && opos < limit) {
+				out[opos++] = ' ';
+				last_space = true;
+			}
+			i++;
+			continue;
+		}
+		if (!rw_diag_is_tok_char(c)) {
+			out[opos++] = (char)c;
+			last_space = false;
+			i++;
+			continue;
+		}
+		size_t t0 = i;
+		size_t digits = 0u;
+		size_t letters = 0u;
+		bool has_at = false;
+		while (i < src_len && rw_diag_is_tok_char(src[i])) {
+			uint8_t tc = src[i];
+			if (tc >= '0' && tc <= '9') {
+				digits++;
+			} else if ((tc >= 'a' && tc <= 'z') || (tc >= 'A' && tc <= 'Z')) {
+				letters++;
+			} else if (tc == '@') {
+				has_at = true;
+			}
+			i++;
+		}
+		size_t tlen = i - t0;
+		bool email_like = has_at && tlen >= 3u && src[t0] != '@' && src[i - 1u] != '@';
+		bool long_digits = digits >= 10u;
+		bool long_token = (tlen >= 24u && digits > 0u && letters > 0u) || tlen >= 32u;
+		if (email_like || long_digits || long_token) {
+			if (opos + 3u > limit) {
+				break;
+			}
+			out[opos++] = '<';
+			out[opos++] = 'R';
+			out[opos++] = '>';
+			last_space = false;
+		} else {
+			for (size_t j = 0u; j < tlen && opos < limit; j++) {
+				out[opos++] = (char)src[t0 + j];
+			}
+			last_space = false;
+		}
+	}
+	while (opos > 0u && out[opos - 1u] == ' ') {
+		opos--;
+	}
+	out[opos] = '\0';
+}
+
+static inline bool
+rw_path_is_purchase_or_history_c(const char *path)
+{
+	if (path == NULL || path[0] == '\0') {
+		return false;
+	}
+	return strcmp(path, "/WebObjects/MZBuy.woa/wa/buyProduct") == 0 ||
+	       strcmp(path, "/WebObjects/MZFinance.woa/wa/buyProduct") == 0 ||
+	       strstr(path, "purchaseHistory") != NULL ||
+	       strstr(path, "viewPurchased") != NULL ||
+	       strstr(path, "library") != NULL ||
+	       strstr(path, "entitlement") != NULL ||
+	       strstr(path, "MZPurchaseDaap") != NULL;
+}
+
+static inline const char *
+rw_auth_native_mode_label(int mode)
+{
+	switch (mode) {
+	case 0: return "off";
+	case 1: return "fast";
+	case 2: return "itunes-ua";
+	case 3: return "mac-pet";
+	case 4: return "configurator";
+	default: return "unknown";
+	}
+}
+
+static inline bool
+rw_auth_native_is_imd_header(const char *name)
+{
+	if (name == NULL || name[0] == '\0') {
+		return false;
+	}
+	return rw_store_has_prefix_ci(name, "X-Apple-I-MD") ||
+	       rw_store_str_eq_ci(name, "X-Apple-I-SRL-NO") ||
+	       rw_store_str_eq_ci(name, "X-Apple-I-Client-Time") ||
+	       rw_store_str_eq_ci(name, "X-Apple-I-TimeZone") ||
+	       rw_store_str_eq_ci(name, "X-Apple-Locale");
+}
+
+static inline bool
+rw_auth_native_is_amd_header(const char *name)
+{
+	if (name == NULL || name[0] == '\0') {
+		return false;
+	}
+	return rw_store_has_prefix_ci(name, "X-Apple-AMD") ||
+	       rw_store_str_eq_ci(name, "X-Apple-MD") ||
+	       rw_store_str_eq_ci(name, "X-Apple-MD-M");
+}
+
+static inline bool
+rw_auth_native_is_adi_header(const char *name)
+{
+	return rw_auth_native_is_imd_header(name) || rw_auth_native_is_amd_header(name);
+}
+
+static inline int
+rw_store_hex_nibble(unsigned char c)
+{
+	if (c >= '0' && c <= '9') return (int)(c - '0');
+	if (c >= 'a' && c <= 'f') return (int)(c - 'a' + 10);
+	if (c >= 'A' && c <= 'F') return (int)(c - 'A' + 10);
+	return -1;
+}
+
+static inline size_t
+rw_store_extract_hex(const char *raw, char out[41])
+{
+	if (out != NULL) {
+		out[0] = '\0';
+	}
+	if (raw == NULL || out == NULL) {
+		return 0u;
+	}
+	size_t n = 0u;
+	for (size_t i = 0u; raw[i] != '\0'; i++) {
+		if (i >= 64u) {
+			out[0] = '\0';
+			return 0u;
+		}
+		unsigned char c = (unsigned char)raw[i];
+		if (c == '-' || c == ':') {
+			continue;
+		}
+		int v = rw_store_hex_nibble(c);
+		if (v < 0 || n >= 40u) {
+			out[0] = '\0';
+			return 0u;
+		}
+		out[n++] = (char)(v < 10 ? ('0' + v) : ('a' + (v - 10)));
+	}
+	out[n] = '\0';
+	return n;
+}
+
+static inline bool
+rw_dd_guids_hex_equal(const char *a, const char *b)
+{
+	char ha[41];
+	char hb[41];
+	size_t na = rw_store_extract_hex(a, ha);
+	size_t nb = rw_store_extract_hex(b, hb);
+	return na > 0u && na == nb && memcmp(ha, hb, na) == 0;
+}
+
+/*
+ * Choose the GUID sent on DownloadDispatch requests so it ALWAYS matches the
+ * hardware GUID used to generate kbsync (avoiding 24-hex UDID vs 12-hex store_guid mismatch).
+ */
+static inline const char *
+rw_dd_select_eff_guid(const char *guid_src, const char *win_buy_guid_raw, const char *kbsync_guid)
+{
+	if (guid_src != NULL && strcmp(guid_src, "store_guid") != 0 &&
+	    win_buy_guid_raw != NULL && win_buy_guid_raw[0] != '\0' &&
+	    kbsync_guid != NULL && rw_dd_guids_hex_equal(win_buy_guid_raw, kbsync_guid)) {
+		return win_buy_guid_raw;
+	}
+	return (kbsync_guid != NULL && kbsync_guid[0] != '\0') ? kbsync_guid : "";
+}
+
 #ifdef __cplusplus
 }
 #endif
+

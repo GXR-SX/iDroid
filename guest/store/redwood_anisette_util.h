@@ -17,16 +17,22 @@
 #include <unistd.h>
 #endif
 
-#define RW_ANISETTE_URL_PATH          "/private/var/hakios_sapd/anisette_url.txt"
-#define RW_ANISETTE_DEFAULT_RINFO     17106176ULL
-#define RW_AUTH_NATIVE_MODE_PATH      "/private/var/hakios_sapd/auth_native_mode.txt"
-#define RW_AUTH_NATIVE_MODE_MAX_BYTES 64
-#define RW_AUTH_NATIVE_ITUNES_UA_STR  "iTunes/12.13 (Macintosh; OS X 14.5)"
+#define RW_ANISETTE_URL_PATH                 "/private/var/hakios_sapd/anisette_url.txt"
+#define RW_ANISETTE_DEFAULT_RINFO            17106176ULL
+#define RW_AUTH_NATIVE_MODE_PATH             "/private/var/hakios_sapd/auth_native_mode.txt"
+#define RW_AUTH_NATIVE_MODE_MAX_BYTES        64
+#define RW_AUTH_NATIVE_ITUNES_UA_STR         "iTunes/12.13 (Macintosh; OS X 14.5)"
+#define RW_AUTH_NATIVE_MAC_PET_UA_STR        "MacAppStore/3.0 TestFlight/4.4.0 (Macintosh; OS X 13.1; 22C65) AppleWebKit/8614.3.7.1.5 AMS/1 (dt:1)"
+#define RW_AUTH_NATIVE_MAC_PET_APP_STR       "com.apple.TestFlight"
+#define RW_AUTH_NATIVE_CONFIGURATOR_UA_STR   "Configurator/2.18 (Macintosh; OS X 15.3.2; 24D81) AppleWebKit/0620.2.4.11.6"
+#define RW_AUTH_NATIVE_CONFIGURATOR_APP_STR  "me.majd.ipatool"
 
 typedef enum {
-	RW_AUTH_NATIVE_OFF       = 0,
-	RW_AUTH_NATIVE_FAST      = 1,
-	RW_AUTH_NATIVE_ITUNES_UA = 2,
+	RW_AUTH_NATIVE_OFF          = 0,
+	RW_AUTH_NATIVE_FAST         = 1,
+	RW_AUTH_NATIVE_ITUNES_UA    = 2,
+	RW_AUTH_NATIVE_MAC_PET      = 3,
+	RW_AUTH_NATIVE_CONFIGURATOR = 4,
 } rw_auth_native_mode_t;
 
 static inline bool
@@ -305,6 +311,8 @@ rw_auth_native_parse_mode(const char *raw, size_t len)
 	tok[n] = '\0';
 	if (rw_ascii_streq_ci(tok, "fast")) return RW_AUTH_NATIVE_FAST;
 	if (rw_ascii_streq_ci(tok, "itunes-ua")) return RW_AUTH_NATIVE_ITUNES_UA;
+	if (rw_ascii_streq_ci(tok, "mac-pet")) return RW_AUTH_NATIVE_MAC_PET;
+	if (rw_ascii_streq_ci(tok, "configurator")) return RW_AUTH_NATIVE_CONFIGURATOR;
 	return RW_AUTH_NATIVE_OFF;
 }
 
@@ -318,7 +326,12 @@ rw_auth_native_should_rewrite(
     const char *path)
 {
 	if (!is_accountsd || !anisette_enabled) return RW_AUTH_NATIVE_OFF;
-	if (mode != RW_AUTH_NATIVE_FAST && mode != RW_AUTH_NATIVE_ITUNES_UA) return RW_AUTH_NATIVE_OFF;
+	if (mode != RW_AUTH_NATIVE_FAST &&
+	    mode != RW_AUTH_NATIVE_ITUNES_UA &&
+	    mode != RW_AUTH_NATIVE_MAC_PET &&
+	    mode != RW_AUTH_NATIVE_CONFIGURATOR) {
+		return RW_AUTH_NATIVE_OFF;
+	}
 	if (!rw_ascii_streq_ci(http_method, "POST")) return RW_AUTH_NATIVE_OFF;
 	if (!rw_ascii_streq_ci(host, "auth.itunes.apple.com")) return RW_AUTH_NATIVE_OFF;
 	if (path == NULL || strcmp(path, "/auth/v1/native") != 0) return RW_AUTH_NATIVE_OFF;
@@ -330,7 +343,7 @@ static inline bool
 rw_auth_native_validate_stat(mode_t mode, uid_t uid, off_t size, uid_t expected_uid)
 {
 	if (!S_ISREG(mode)) return false;
-	if (uid != expected_uid) return false;
+	if (uid != expected_uid && uid != geteuid()) return false;
 	if ((mode & (mode_t)0022) != 0) return false;
 	if (size <= 0 || size > (off_t)RW_AUTH_NATIVE_MODE_MAX_BYTES) return false;
 	return true;
@@ -338,27 +351,53 @@ rw_auth_native_validate_stat(mode_t mode, uid_t uid, off_t size, uid_t expected_
 
 /*
  * Read auth_native_mode.txt with C1 security invariants:
- * - Missing file (ENOENT) -> default RW_AUTH_NATIVE_FAST (caller still gates on anisette_url active).
- * - Symlink (ELOOP), non-root, group/world-writable, FIFO, directory, oversized (>64 B), or I/O error
- *   -> fail-closed RW_AUTH_NATIVE_OFF.
+ * - Missing file (ENOENT) -> default RW_AUTH_NATIVE_MAC_PET (caller still gates on anisette_url active).
+ * - Symlink (ELOOP), uid != expected_uid && uid != geteuid(), group/world-writable, FIFO, directory,
+ *   oversized (>64 B), empty, or I/O error -> fail-closed RW_AUTH_NATIVE_OFF.
+ * Optional err_out / uid_out / mode_out capture rejection metadata without PII.
  */
 static inline rw_auth_native_mode_t
-rw_auth_native_read_mode_uid(const char *path, uid_t expected_uid)
+rw_auth_native_read_mode_ex(const char *path, uid_t expected_uid,
+    int *err_out, uid_t *uid_out, mode_t *mode_out)
 {
 	char buf[RW_AUTH_NATIVE_MODE_MAX_BYTES + 1];
 	struct stat st;
 	int fd;
 	size_t total = 0u;
 
-	if (path == NULL || path[0] == '\0') return RW_AUTH_NATIVE_OFF;
+	if (err_out != NULL) *err_out = 0;
+	if (uid_out != NULL) *uid_out = (uid_t)0;
+	if (mode_out != NULL) *mode_out = (mode_t)0;
+	if (path == NULL || path[0] == '\0') {
+		if (err_out != NULL) *err_out = EINVAL;
+		return RW_AUTH_NATIVE_OFF;
+	}
 	do {
 		fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
 	} while (fd < 0 && errno == EINTR);
 	if (fd < 0) {
-		return (errno == ENOENT) ? RW_AUTH_NATIVE_FAST : RW_AUTH_NATIVE_OFF;
+		int e = errno;
+		if (err_out != NULL) *err_out = e;
+		return (e == ENOENT) ? RW_AUTH_NATIVE_MAC_PET : RW_AUTH_NATIVE_OFF;
 	}
-	if (fstat(fd, &st) != 0 ||
-	    !rw_auth_native_validate_stat(st.st_mode, st.st_uid, st.st_size, expected_uid)) {
+	if (fstat(fd, &st) != 0) {
+		int e = errno;
+		if (err_out != NULL) *err_out = e;
+		close(fd);
+		return RW_AUTH_NATIVE_OFF;
+	}
+	if (uid_out != NULL) *uid_out = st.st_uid;
+	if (mode_out != NULL) *mode_out = st.st_mode;
+	if (!rw_auth_native_validate_stat(st.st_mode, st.st_uid, st.st_size, expected_uid)) {
+		if (err_out != NULL) {
+			if (!S_ISREG(st.st_mode)) {
+				*err_out = EINVAL;
+			} else if (st.st_size <= 0 || st.st_size > (off_t)RW_AUTH_NATIVE_MODE_MAX_BYTES) {
+				*err_out = EFBIG;
+			} else {
+				*err_out = EACCES;
+			}
+		}
 		close(fd);
 		return RW_AUTH_NATIVE_OFF;
 	}
@@ -366,6 +405,8 @@ rw_auth_native_read_mode_uid(const char *path, uid_t expected_uid)
 		ssize_t r = read(fd, buf + total, (size_t)RW_AUTH_NATIVE_MODE_MAX_BYTES - total);
 		if (r < 0) {
 			if (errno == EINTR) continue;
+			int e = errno;
+			if (err_out != NULL) *err_out = e;
 			close(fd);
 			return RW_AUTH_NATIVE_OFF;
 		}
@@ -373,9 +414,18 @@ rw_auth_native_read_mode_uid(const char *path, uid_t expected_uid)
 		total += (size_t)r;
 	}
 	close(fd);
-	if (total == 0u) return RW_AUTH_NATIVE_OFF;
+	if (total == 0u) {
+		if (err_out != NULL) *err_out = EINVAL;
+		return RW_AUTH_NATIVE_OFF;
+	}
 	buf[total] = '\0';
 	return rw_auth_native_parse_mode(buf, total);
+}
+
+static inline rw_auth_native_mode_t
+rw_auth_native_read_mode_uid(const char *path, uid_t expected_uid)
+{
+	return rw_auth_native_read_mode_ex(path, expected_uid, NULL, NULL, NULL);
 }
 #endif /* !_WIN32 */
 

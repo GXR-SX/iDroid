@@ -6789,14 +6789,143 @@ hook_mreq_setURL(id self, SEL _cmd, NSURL *url)
 }
 
 static NSString *rw_anisette_configured_url(void);
+static NSDictionary *rw_fetch_anisette_headers(void);
+static NSDictionary *rw_fetch_store_amd_ex(NSString *__autoreleasing *storeGuidOut);
+static NSData *rw_sapd_sign(NSData *data);
+static void rw_dd_capture_buy_resp_diag(NSData *data, long httpStatus);
+
+static char kRwTaskRecvBufKey;
+static pthread_mutex_t g_task_recv_mu = PTHREAD_MUTEX_INITIALIZER;
+
+#define RW_TASK_RECV_BUF_MAX 16384u
 
 /*
- * accountsd MZAuth legacy SAP v200 compatibility rewrite:
+ * accountsd MZAuth /auth/v1/native compatibility rewrite:
  * Strictly scoped to g_is_accountsd + active anisette_url + POST https://auth.itunes.apple.com/auth/v1/native.
- * Preserves all AMSURLRequestEncoder headers (X-Apple-AMD*, X-Apple-ActionSignature, X-Apple-GS-Token,
- * x-apple-age-area-compliance-id), cookies, and HTTP body verbatim on a mutableCopy.
+ * Supports mac-pet (default on ENOENT), configurator, itunes-ua, and fast.
  */
 static volatile int g_auth_native_log_cnt = 0;
+
+static bool
+rw_rewrite_auth_body_plist(
+    NSMutableURLRequest *mreq,
+    NSString *storeGuid,
+    bool addMacPetFields,
+    int *guidLenOut,
+    int *serialStrippedOut,
+    int *sigResignedOut,
+    NSString *__autoreleasing *dsidOut)
+{
+	if (guidLenOut != NULL) *guidLenOut = 0;
+	if (serialStrippedOut != NULL) *serialStrippedOut = 0;
+	if (sigResignedOut != NULL) *sigResignedOut = 0;
+	if (dsidOut != NULL) *dsidOut = nil;
+	if (mreq == nil) {
+		return false;
+	}
+	NSData *origBody = mreq.HTTPBody;
+	if (origBody == nil || origBody.length == 0u) {
+		return false;
+	}
+	id parsed = [NSPropertyListSerialization propertyListWithData:origBody
+	                                                      options:NSPropertyListMutableContainersAndLeaves
+	                                                       format:NULL
+	                                                        error:nil];
+	if (![parsed isKindOfClass:[NSMutableDictionary class]]) {
+		return false;
+	}
+	NSMutableDictionary *bd = (NSMutableDictionary *)parsed;
+	if (dsidOut != NULL) {
+		id dv = bd[@"dsid"] ?: bd[@"dsPersonId"];
+		if ([dv isKindOfClass:[NSNumber class]]) {
+			unsigned long long dval = [(NSNumber *)dv unsignedLongLongValue];
+			if (dval > 0ULL) {
+				*dsidOut = [NSString stringWithFormat:@"%llu", dval];
+			}
+		} else if ([dv isKindOfClass:[NSString class]] &&
+		    rw_anisette_parse_u64_strict([(NSString *)dv UTF8String], NULL)) {
+			*dsidOut = (NSString *)dv;
+		}
+	}
+	int stripped = 0;
+	if (bd[@"serialNumber"] != nil) {
+		[bd removeObjectForKey:@"serialNumber"];
+		stripped = 1;
+	}
+	if (storeGuid != nil && storeGuid.length > 0u) {
+		bd[@"guid"] = storeGuid;
+	}
+	if (addMacPetFields) {
+		bd[@"createSession"] = @YES;
+		bd[@"rmp"] = @"0";
+		bd[@"deviceOffersCheck"] = @"true";
+	}
+	id gv = bd[@"guid"];
+	int glen = [gv isKindOfClass:[NSString class]] ? (int)[(NSString *)gv length] : 0;
+	NSData *newBody = [NSPropertyListSerialization dataWithPropertyList:bd
+	                                                           format:NSPropertyListXMLFormat_v1_0
+	                                                          options:0
+	                                                            error:nil];
+	if (newBody == nil || newBody.length == 0u) {
+		return false;
+	}
+	/* Sign newBody BEFORE committing HTTPBody so sapd failure never leaves a stale signature. */
+	NSData *sig = rw_sapd_sign(newBody);
+	if (sig == nil || sig.length == 0u) {
+		return false;
+	}
+	NSString *sigB64 = [sig base64EncodedStringWithOptions:0];
+	if (sigB64 == nil || sigB64.length == 0u) {
+		return false;
+	}
+	mreq.HTTPBody = newBody;
+	[mreq setValue:nil forHTTPHeaderField:@"Content-Length"];
+	NSString *ct = [mreq valueForHTTPHeaderField:@"Content-Type"];
+	if (ct == nil || ct.length == 0u) {
+		[mreq setValue:@"application/x-apple-plist" forHTTPHeaderField:@"Content-Type"];
+	}
+	[mreq setValue:sigB64 forHTTPHeaderField:@"X-Apple-ActionSignature"];
+	if (guidLenOut != NULL) *guidLenOut = glen;
+	if (serialStrippedOut != NULL) *serialStrippedOut = stripped;
+	if (sigResignedOut != NULL) *sigResignedOut = 1;
+	return true;
+}
+
+static void
+rw_auth_native_strip_adi_headers(NSMutableURLRequest *mreq)
+{
+	if (mreq == nil) {
+		return;
+	}
+	NSDictionary<NSString *, NSString *> *hdrs = mreq.allHTTPHeaderFields;
+	if (hdrs == nil || hdrs.count == 0u) {
+		return;
+	}
+	NSArray<NSString *> *keys = [hdrs allKeys];
+	for (NSString *k in keys) {
+		if ([k isKindOfClass:[NSString class]] && k.UTF8String != NULL &&
+		    rw_auth_native_is_adi_header(k.UTF8String)) {
+			[mreq setValue:nil forHTTPHeaderField:k];
+		}
+	}
+}
+
+static void
+rw_auth_native_hdr_presence(NSMutableURLRequest *mreq, int *amdOut, int *imdOut)
+{
+	int hasAmd = 0;
+	int hasImd = 0;
+	if (mreq != nil) {
+		NSString *amd = [mreq valueForHTTPHeaderField:@"X-Apple-AMD"];
+		NSString *amdm = [mreq valueForHTTPHeaderField:@"X-Apple-AMD-M"];
+		NSString *imd = [mreq valueForHTTPHeaderField:@"X-Apple-I-MD"];
+		NSString *imdm = [mreq valueForHTTPHeaderField:@"X-Apple-I-MD-M"];
+		hasAmd = (amd.length > 0u && amdm.length > 0u) ? 1 : 0;
+		hasImd = (imd.length > 0u && imdm.length > 0u) ? 1 : 0;
+	}
+	if (amdOut != NULL) *amdOut = hasAmd;
+	if (imdOut != NULL) *imdOut = hasImd;
+}
 
 static id
 rw_rewrite_accountsd_auth_request(id req)
@@ -6820,9 +6949,21 @@ rw_rewrite_accountsd_auth_request(id req)
 	if (rw_anisette_configured_url() == nil) {
 		return req;
 	}
-	rw_auth_native_mode_t rawMode = rw_auth_native_read_mode_uid(RW_AUTH_NATIVE_MODE_PATH, (uid_t)0);
+	int modeErr = 0;
+	uid_t modeUid = (uid_t)0;
+	mode_t modePerm = (mode_t)0;
+	rw_auth_native_mode_t rawMode = rw_auth_native_read_mode_ex(
+	    RW_AUTH_NATIVE_MODE_PATH, (uid_t)0, &modeErr, &modeUid, &modePerm);
 	rw_auth_native_mode_t effMode = rw_auth_native_should_rewrite(
 	    g_is_accountsd, true, rawMode, method.UTF8String, host.UTF8String, path.UTF8String);
+	bool doLog = (__atomic_load_n(&g_auth_native_log_cnt, __ATOMIC_RELAXED) < 4 &&
+	    __atomic_fetch_add(&g_auth_native_log_cnt, 1, __ATOMIC_RELAXED) < 4);
+	if (doLog) {
+		rw_log("redwood_store[accountsd]: auth_native select mode=%s raw=%s errno=%d uid=%u perm=%04o\n",
+		    rw_auth_native_mode_label((int)effMode),
+		    rw_auth_native_mode_label((int)rawMode),
+		    modeErr, (unsigned)modeUid, (unsigned)(modePerm & 07777));
+	}
 	if (effMode == RW_AUTH_NATIVE_FAST) {
 		NSURLComponents *comps = [NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:NO];
 		if (comps == nil) {
@@ -6838,9 +6979,95 @@ rw_rewrite_accountsd_auth_request(id req)
 			return req;
 		}
 		mreq.URL = newURL;
-		if (__atomic_load_n(&g_auth_native_log_cnt, __ATOMIC_RELAXED) < 4 &&
-		    __atomic_fetch_add(&g_auth_native_log_cnt, 1, __ATOMIC_RELAXED) < 4) {
+		if (doLog) {
 			rw_log("redwood_store[accountsd]: auth_native mode=fast path=/auth/v1/native -> /auth/v1/native/fast\n");
+		}
+		return mreq;
+	}
+	if (effMode == RW_AUTH_NATIVE_MAC_PET) {
+		NSMutableURLRequest *mreq = [urlReq mutableCopy];
+		if (mreq == nil) {
+			return req;
+		}
+		[mreq setValue:@RW_AUTH_NATIVE_MAC_PET_UA_STR forHTTPHeaderField:@"User-Agent"];
+		[mreq setValue:@RW_AUTH_NATIVE_MAC_PET_APP_STR forHTTPHeaderField:@"X-Apple-Client-Application"];
+		[mreq setValue:@"0" forHTTPHeaderField:@"X-Apple-Tz"];
+		[mreq setValue:@"*/*" forHTTPHeaderField:@"Accept"];
+
+		NSDictionary *imdHdrs = rw_fetch_anisette_headers();
+		if (imdHdrs != nil) {
+			for (id k in imdHdrs) {
+				if (![k isKindOfClass:[NSString class]] || ((NSString *)k).UTF8String == NULL) {
+					continue;
+				}
+				if (!rw_auth_native_is_imd_header(((NSString *)k).UTF8String)) {
+					continue;
+				}
+				id v = imdHdrs[k];
+				if ([v isKindOfClass:[NSString class]] && [(NSString *)v length] > 0u) {
+					[mreq setValue:(NSString *)v forHTTPHeaderField:(NSString *)k];
+				}
+			}
+		}
+		NSString *storeGuid = nil;
+		NSDictionary *amdHdrs = rw_fetch_store_amd_ex(&storeGuid);
+		if (amdHdrs != nil) {
+			id amd = amdHdrs[@"X-Apple-AMD"];
+			id amdm = amdHdrs[@"X-Apple-AMD-M"];
+			if ([amd isKindOfClass:[NSString class]] && [(NSString *)amd length] > 0u) {
+				[mreq setValue:(NSString *)amd forHTTPHeaderField:@"X-Apple-AMD"];
+			}
+			if ([amdm isKindOfClass:[NSString class]] && [(NSString *)amdm length] > 0u) {
+				[mreq setValue:(NSString *)amdm forHTTPHeaderField:@"X-Apple-AMD-M"];
+			}
+		}
+		int guidLen = 0, serialStripped = 0, sigResigned = 0;
+		NSString *bodyDsid = nil;
+		if (!rw_rewrite_auth_body_plist(mreq, storeGuid, true,
+		        &guidLen, &serialStripped, &sigResigned, &bodyDsid)) {
+			if (doLog) {
+				rw_log("redwood_store[accountsd]: auth_native mode=mac-pet abort (sapd sign/plist failed, passthrough)\n");
+			}
+			return req;
+		}
+		NSString *dsidVal = [mreq valueForHTTPHeaderField:@"X-DSID"] ?: bodyDsid;
+		if (dsidVal != nil && dsidVal.length > 0u) {
+			[mreq setValue:nil forHTTPHeaderField:@"X-Dsid"];
+			[mreq setValue:dsidVal forHTTPHeaderField:@"X-DSID"];
+		}
+		int hasAmd = 0, hasImd = 0;
+		rw_auth_native_hdr_presence(mreq, &hasAmd, &hasImd);
+		if (doLog) {
+			rw_log("redwood_store[accountsd]: auth_native mode=mac-pet ua=MacAppStore/3.0 guid_len=%d serial_stripped=%d sig_resigned=%d amd=%d imd=%d\n",
+			    guidLen, serialStripped, sigResigned, hasAmd, hasImd);
+		}
+		return mreq;
+	}
+	if (effMode == RW_AUTH_NATIVE_CONFIGURATOR) {
+		NSMutableURLRequest *mreq = [urlReq mutableCopy];
+		if (mreq == nil) {
+			return req;
+		}
+		[mreq setValue:@RW_AUTH_NATIVE_CONFIGURATOR_UA_STR forHTTPHeaderField:@"User-Agent"];
+		[mreq setValue:@RW_AUTH_NATIVE_CONFIGURATOR_APP_STR forHTTPHeaderField:@"X-Apple-Client-Application"];
+		[mreq setValue:@"0" forHTTPHeaderField:@"X-Apple-Tz"];
+		rw_auth_native_strip_adi_headers(mreq);
+
+		NSString *storeGuid = nil;
+		(void)rw_fetch_store_amd_ex(&storeGuid);
+		int guidLen = 0, serialStripped = 0, sigResigned = 0;
+		if (!rw_rewrite_auth_body_plist(mreq, storeGuid, false,
+		        &guidLen, &serialStripped, &sigResigned, NULL)) {
+			if (doLog) {
+				rw_log("redwood_store[accountsd]: auth_native mode=configurator abort (sapd sign/plist failed, passthrough)\n");
+			}
+			return req;
+		}
+		int hasAmd = 0, hasImd = 0;
+		rw_auth_native_hdr_presence(mreq, &hasAmd, &hasImd);
+		if (doLog) {
+			rw_log("redwood_store[accountsd]: auth_native mode=configurator ua=Configurator/2.18 guid_len=%d serial_stripped=%d sig_resigned=%d amd=%d imd=%d\n",
+			    guidLen, serialStripped, sigResigned, hasAmd, hasImd);
 		}
 		return mreq;
 	}
@@ -6850,9 +7077,21 @@ rw_rewrite_accountsd_auth_request(id req)
 			return req;
 		}
 		[mreq setValue:@RW_AUTH_NATIVE_ITUNES_UA_STR forHTTPHeaderField:@"User-Agent"];
-		if (__atomic_load_n(&g_auth_native_log_cnt, __ATOMIC_RELAXED) < 4 &&
-		    __atomic_fetch_add(&g_auth_native_log_cnt, 1, __ATOMIC_RELAXED) < 4) {
-			rw_log("redwood_store[accountsd]: auth_native mode=itunes-ua path=/auth/v1/native ua=iTunes/12.13\n");
+		NSString *storeGuid = nil;
+		(void)rw_fetch_store_amd_ex(&storeGuid);
+		int guidLen = 0, serialStripped = 0, sigResigned = 0;
+		if (!rw_rewrite_auth_body_plist(mreq, storeGuid, false,
+		        &guidLen, &serialStripped, &sigResigned, NULL)) {
+			if (doLog) {
+				rw_log("redwood_store[accountsd]: auth_native mode=itunes-ua abort (sapd sign/plist failed, passthrough)\n");
+			}
+			return req;
+		}
+		int hasAmd = 0, hasImd = 0;
+		rw_auth_native_hdr_presence(mreq, &hasAmd, &hasImd);
+		if (doLog) {
+			rw_log("redwood_store[accountsd]: auth_native mode=itunes-ua ua=iTunes/12.13 guid_len=%d serial_stripped=%d sig_resigned=%d amd=%d imd=%d\n",
+			    guidLen, serialStripped, sigResigned, hasAmd, hasImd);
 		}
 		return mreq;
 	}
@@ -6861,6 +7100,138 @@ rw_rewrite_accountsd_auth_request(id req)
 
 static void rw_dd_capture_request_headers(id req);
 static void rw_dd_capture_response_cookies(id result);
+
+typedef struct {
+	long ams_http;
+	char reason[128];
+	char dbg[128];
+	char ams_reason[128];
+	char u1_desc[128];
+	char under1_dom[48];
+	long under1_code;
+	char under2_dom[48];
+	long under2_code;
+	char under_chain[220];
+	size_t chain_pos;
+	int under_count;
+	int visited;
+	__unsafe_unretained NSDictionary *server_payload_dict;
+	__unsafe_unretained NSData *server_payload_data;
+} rw_err_walk_ctx_t;
+
+static void
+rw_walk_error_node(NSError *err, int depth, rw_err_walk_ctx_t *ctx)
+{
+	if (err == nil || ctx == NULL || !rw_err_walk_depth_allowed(depth) || ctx->visited >= 32) {
+		return;
+	}
+	ctx->visited++;
+	const char *dom = (err.domain != nil && err.domain.UTF8String != NULL) ? err.domain.UTF8String : "none";
+	long code = (long)err.code;
+	if (depth >= 1) {
+		if (ctx->under_count == 0) {
+			strlcpy(ctx->under1_dom, dom, sizeof(ctx->under1_dom));
+			ctx->under1_code = code;
+			NSString *ld = err.localizedDescription;
+			if ([ld isKindOfClass:[NSString class]] && ld.UTF8String != NULL && ld.UTF8String[0] != '\0') {
+				strlcpy(ctx->u1_desc, ld.UTF8String, sizeof(ctx->u1_desc));
+			}
+		} else if (ctx->under_count == 1) {
+			strlcpy(ctx->under2_dom, dom, sizeof(ctx->under2_dom));
+			ctx->under2_code = code;
+		}
+		if (ctx->chain_pos + 1u < sizeof(ctx->under_chain)) {
+			int n = snprintf(ctx->under_chain + ctx->chain_pos,
+			    sizeof(ctx->under_chain) - ctx->chain_pos,
+			    "%sd%d:%.28s:%ld", ctx->chain_pos > 0u ? "," : "", depth, dom, code);
+			if (n > 0) {
+				size_t adv = (size_t)n;
+				if (ctx->chain_pos + adv >= sizeof(ctx->under_chain)) {
+					ctx->chain_pos = sizeof(ctx->under_chain) - 1u;
+				} else {
+					ctx->chain_pos += adv;
+				}
+			}
+		}
+		ctx->under_count++;
+	}
+	NSDictionary *ui = [err.userInfo isKindOfClass:[NSDictionary class]] ? err.userInfo : nil;
+	if (ui != nil) {
+		if (ctx->ams_http == 0L) {
+			id amsCode = ui[@"AMSStatusCode"];
+			if ([amsCode respondsToSelector:@selector(longValue)]) {
+				long st = [amsCode longValue];
+				if (st > 0L) {
+					ctx->ams_http = st;
+				}
+			}
+		}
+		if (ctx->reason[0] == '\0') {
+			id fr = ui[NSLocalizedFailureReasonErrorKey] ?: ui[@"AMSFailureReason"];
+			if ([fr isKindOfClass:[NSString class]] && ((NSString *)fr).UTF8String != NULL &&
+			    ((NSString *)fr).UTF8String[0] != '\0') {
+				strlcpy(ctx->reason, ((NSString *)fr).UTF8String, sizeof(ctx->reason));
+			}
+		}
+		if (ctx->ams_reason[0] == '\0') {
+			id ar = ui[@"AMSFailureReason"];
+			if ([ar isKindOfClass:[NSString class]] && ((NSString *)ar).UTF8String != NULL &&
+			    ((NSString *)ar).UTF8String[0] != '\0') {
+				strlcpy(ctx->ams_reason, ((NSString *)ar).UTF8String, sizeof(ctx->ams_reason));
+			}
+		}
+		if (ctx->dbg[0] == '\0') {
+			id dv = ui[@"NSDebugDescription"];
+			if ([dv isKindOfClass:[NSString class]] && ((NSString *)dv).UTF8String != NULL &&
+			    ((NSString *)dv).UTF8String[0] != '\0') {
+				strlcpy(ctx->dbg, ((NSString *)dv).UTF8String, sizeof(ctx->dbg));
+			}
+		}
+		if (depth >= 1 && ctx->u1_desc[0] == '\0') {
+			const char *fb = (ctx->ams_reason[0] != '\0') ? ctx->ams_reason
+			    : (ctx->reason[0] != '\0' ? ctx->reason : ctx->dbg);
+			if (fb[0] != '\0') {
+				strlcpy(ctx->u1_desc, fb, sizeof(ctx->u1_desc));
+			}
+		}
+		if (ctx->server_payload_dict == nil && ctx->server_payload_data == nil) {
+			id sp = ui[@"AMSServerPayload"] ?: ui[@"AMSJSONData"] ?: ui[@"AMSURLResponseData"];
+			if ([sp isKindOfClass:[NSDictionary class]]) {
+				ctx->server_payload_dict = (NSDictionary *)sp;
+			} else if ([sp isKindOfClass:[NSData class]]) {
+				ctx->server_payload_data = (NSData *)sp;
+			}
+		}
+		if (depth < RW_ERR_WALK_MAX_DEPTH) {
+			id under = ui[NSUnderlyingErrorKey];
+			if ([under isKindOfClass:[NSError class]]) {
+				rw_walk_error_node((NSError *)under, depth + 1, ctx);
+			}
+			id multi = ui[@"NSMultipleUnderlyingErrorsKey"];
+			if ([multi isKindOfClass:[NSArray class]]) {
+				for (id item in (NSArray *)multi) {
+					if (ctx->visited >= 32) {
+						break;
+					}
+					if ([item isKindOfClass:[NSError class]]) {
+						rw_walk_error_node((NSError *)item, depth + 1, ctx);
+					}
+				}
+			}
+		}
+	}
+}
+
+static void
+rw_walk_error_init(NSError *errObj, rw_err_walk_ctx_t *ctx)
+{
+	memset(ctx, 0, sizeof(*ctx));
+	strlcpy(ctx->under1_dom, "none", sizeof(ctx->under1_dom));
+	strlcpy(ctx->under2_dom, "none", sizeof(ctx->under2_dom));
+	if (errObj != nil) {
+		rw_walk_error_node(errObj, 0, ctx);
+	}
+}
 
 static void
 rw_format_error_detail(NSError *errObj, char *buf, size_t cap)
@@ -6872,27 +7243,18 @@ rw_format_error_detail(NSError *errObj, char *buf, size_t cap)
 	if (errObj == nil) {
 		return;
 	}
-	NSDictionary *ui = errObj.userInfo;
-	id amsCode = ui != nil ? ui[@"AMSStatusCode"] : nil;
-	long status = [amsCode respondsToSelector:@selector(longValue)] ? [amsCode longValue] : 0L;
-	NSError *u1 = (ui != nil && [ui[NSUnderlyingErrorKey] isKindOfClass:[NSError class]])
-	    ? (NSError *)ui[NSUnderlyingErrorKey] : nil;
-	NSError *u2 = nil;
-	if (u1 != nil && u1.userInfo != nil) {
-		id sub = u1.userInfo[NSUnderlyingErrorKey];
-		if ([sub isKindOfClass:[NSError class]]) {
-			u2 = (NSError *)sub;
-		}
+	rw_err_walk_ctx_t ctx;
+	rw_walk_error_init(errObj, &ctx);
+	if (ctx.under_count > 2 || strstr(ctx.under_chain, "d2:") != NULL ||
+	    strstr(ctx.under_chain, "d3:") != NULL || strstr(ctx.under_chain, "d4:") != NULL) {
+		snprintf(buf, cap, "ams_http=%ld reason=%.80s under1=%s:%ld under2=%s:%ld chain=[%s]",
+		    ctx.ams_http, ctx.reason, ctx.under1_dom, ctx.under1_code,
+		    ctx.under2_dom, ctx.under2_code, ctx.under_chain);
+	} else {
+		snprintf(buf, cap, "ams_http=%ld reason=%.80s under1=%s:%ld under2=%s:%ld",
+		    ctx.ams_http, ctx.reason, ctx.under1_dom, ctx.under1_code,
+		    ctx.under2_dom, ctx.under2_code);
 	}
-	const char *failReason = (ui != nil && [ui[NSLocalizedFailureReasonErrorKey] isKindOfClass:[NSString class]] &&
-	    ((NSString *)ui[NSLocalizedFailureReasonErrorKey]).UTF8String != NULL)
-	    ? ((NSString *)ui[NSLocalizedFailureReasonErrorKey]).UTF8String : "";
-	snprintf(buf, cap, "ams_http=%ld reason=%.80s under1=%s:%ld under2=%s:%ld",
-	    status, failReason,
-	    u1 != nil && u1.domain.UTF8String != NULL ? u1.domain.UTF8String : "none",
-	    u1 != nil ? (long)u1.code : 0L,
-	    u2 != nil && u2.domain.UTF8String != NULL ? u2.domain.UTF8String : "none",
-	    u2 != nil ? (long)u2.code : 0L);
 }
 
 /* Capture storefront apiToken (non-accountsd) or rewrite accountsd /auth/v1/native on AMSURLSession */
@@ -6962,7 +7324,7 @@ static void
 rw_diag_log_auth_req(id req)
 {
 	if (![req isKindOfClass:[NSURLRequest class]] ||
-	    __atomic_fetch_add(&g_store_auth_req_log_cnt, 1u, __ATOMIC_RELAXED) >= 24u) {
+	    __atomic_fetch_add(&g_store_auth_req_log_cnt, 1u, __ATOMIC_RELAXED) >= 48u) {
 		return;
 	}
 	NSURLRequest *ur = (NSURLRequest *)req;
@@ -7035,27 +7397,21 @@ rw_diag_log_auth_req(id req)
 }
 
 static void
-rw_diag_format_resp_error(id result, NSError *errObj, char *buf, size_t cap)
+rw_diag_format_resp_error_ex(id result, NSError *errObj, NSData *rxBuf, char *buf, size_t cap)
 {
 	if (buf == NULL || cap == 0u) {
 		return;
 	}
 	buf[0] = '\0';
 	char ukeys[128] = "none";
-	const char *dbg_s = "";
-	const char *ams_r = "";
+	rw_err_walk_ctx_t ctx;
+	rw_walk_error_init(errObj, &ctx);
 	if (errObj != nil && errObj.userInfo != nil) {
-		NSDictionary *ui = errObj.userInfo;
-		rw_diag_collect_dict_keys(ui, ukeys, sizeof(ukeys));
-		id dv = ui[@"NSDebugDescription"];
-		id rv = ui[@"AMSFailureReason"];
-		if ([dv isKindOfClass:[NSString class]] && ((NSString *)dv).UTF8String != NULL) {
-			dbg_s = ((NSString *)dv).UTF8String;
-		}
-		if ([rv isKindOfClass:[NSString class]] && ((NSString *)rv).UTF8String != NULL) {
-			ams_r = ((NSString *)rv).UTF8String;
-		}
+		rw_diag_collect_dict_keys(errObj.userInfo, ukeys, sizeof(ukeys));
 	}
+	const char *dbg_s = ctx.dbg;
+	const char *ams_r = ctx.ams_reason;
+
 	NSData *pdata = nil;
 	NSDictionary *pdict = nil;
 	if (result != nil) {
@@ -7065,21 +7421,22 @@ rw_diag_format_resp_error(id result, NSError *errObj, char *buf, size_t cap)
 				pdict = (NSDictionary *)obj;
 			}
 		}
-		if (pdata == nil && [result respondsToSelector:sel_registerName("data")]) {
+		if ([result respondsToSelector:sel_registerName("data")]) {
 			id d = ((id (*)(id, SEL))objc_msgSend)(result, sel_registerName("data"));
 			if ([d isKindOfClass:[NSData class]]) {
 				pdata = (NSData *)d;
 			}
 		}
 	}
-	if (pdict == nil && pdata == nil && errObj != nil && errObj.userInfo != nil) {
-		NSDictionary *ui = errObj.userInfo;
-		id sp = ui[@"AMSServerPayload"] ?: ui[@"AMSJSONData"] ?: ui[@"AMSURLResponseData"];
-		if ([sp isKindOfClass:[NSDictionary class]]) {
-			pdict = (NSDictionary *)sp;
-		} else if ([sp isKindOfClass:[NSData class]]) {
-			pdata = (NSData *)sp;
+	if (pdict == nil && pdata == nil) {
+		if (ctx.server_payload_dict != nil) {
+			pdict = ctx.server_payload_dict;
+		} else if (ctx.server_payload_data != nil) {
+			pdata = ctx.server_payload_data;
 		}
+	}
+	if (pdict == nil && (pdata == nil || pdata.length == 0u) && rxBuf != nil && rxBuf.length > 0u) {
+		pdata = rxBuf;
 	}
 	if (pdict == nil && pdata != nil && pdata.length > 0u) {
 		id parsed = [NSJSONSerialization JSONObjectWithData:pdata options:0 error:nil];
@@ -7109,22 +7466,32 @@ rw_diag_format_resp_error(id result, NSError *errObj, char *buf, size_t cap)
 		}
 		NSString *fts = [ft respondsToSelector:@selector(description)] ? [ft description] : @"";
 		NSString *msgs = [msg isKindOfClass:[NSString class]] ? (NSString *)msg : @"";
-		snprintf(buf, cap, "ui=[%s] ar=%.48s dbg=%.64s pkeys=[%s] ft=%.24s msg=%.64s dlg=%.80s",
+		char safeMsg[72] = "none";
+		char safeDlg[72] = "none";
+		if (msgs.UTF8String != NULL && msgs.UTF8String[0] != '\0') {
+			rw_dd_sanitize_customer_msg(msgs.UTF8String, safeMsg, sizeof(safeMsg));
+		}
+		if (dlgs.UTF8String != NULL && dlgs.UTF8String[0] != '\0') {
+			rw_dd_sanitize_customer_msg(dlgs.UTF8String, safeDlg, sizeof(safeDlg));
+		}
+		char headRaw[104] = "";
+		if (pdata != nil && pdata.length > 0u && pdata.bytes != NULL) {
+			rw_diag_sanitize_ascii_head((const uint8_t *)pdata.bytes, (size_t)pdata.length,
+			    headRaw, sizeof(headRaw), 96u);
+		}
+		snprintf(buf, cap,
+		    "ui=[%s] ar=%.48s dbg=%.64s pkeys=[%s] ft=%.24s msg=%s dlg=%s%s%s",
 		    ukeys, ams_r, dbg_s, pkeys,
 		    fts.UTF8String != NULL ? fts.UTF8String : "",
-		    msgs.UTF8String != NULL ? msgs.UTF8String : "",
-		    dlgs.UTF8String != NULL ? dlgs.UTF8String : "");
+		    safeMsg, safeDlg,
+		    headRaw[0] != '\0' ? " head=" : "",
+		    headRaw);
 		return;
 	}
 	if (pdata != nil && pdata.length > 0u && pdata.bytes != NULL) {
-		char raw[128];
-		size_t n = pdata.length > (sizeof(raw) - 1u) ? (sizeof(raw) - 1u) : (size_t)pdata.length;
-		const uint8_t *bp = (const uint8_t *)pdata.bytes;
-		for (size_t i = 0u; i < n; i++) {
-			uint8_t c = bp[i];
-			raw[i] = (c >= 0x20u && c < 0x7fu) ? (char)c : ' ';
-		}
-		raw[n] = '\0';
+		char raw[168];
+		rw_diag_sanitize_ascii_head((const uint8_t *)pdata.bytes, (size_t)pdata.length,
+		    raw, sizeof(raw), 160u);
 		snprintf(buf, cap, "ui=[%s] ar=%.64s dbg=%.96s raw(%lu)=%s",
 		    ukeys, ams_r, dbg_s, (unsigned long)pdata.length, raw);
 		return;
@@ -7132,38 +7499,27 @@ rw_diag_format_resp_error(id result, NSError *errObj, char *buf, size_t cap)
 	snprintf(buf, cap, "ui=[%s] ar=%.64s dbg=%.96s", ukeys, ams_r, dbg_s);
 }
 
+static void
+rw_diag_format_resp_error(id result, NSError *errObj, char *buf, size_t cap)
+{
+	rw_diag_format_resp_error_ex(result, errObj, nil, buf, cap);
+}
+
 static long
 rw_extract_ams_http_status(NSError *errObj)
 {
-	NSError *cur = errObj;
-	for (int depth = 0; cur != nil && depth < 5; depth++) {
-		NSDictionary *ui = cur.userInfo;
-		if ([ui isKindOfClass:[NSDictionary class]]) {
-			id amsCode = ui[@"AMSStatusCode"];
-			if ([amsCode respondsToSelector:@selector(longValue)]) {
-				long st = [amsCode longValue];
-				if (st > 0L) {
-					return st;
-				}
-			}
-		}
-		id under = [ui isKindOfClass:[NSDictionary class]] ? ui[NSUnderlyingErrorKey] : nil;
-		cur = [under isKindOfClass:[NSError class]] ? (NSError *)under : nil;
+	if (errObj == nil) {
+		return 0L;
 	}
-	return 0L;
+	rw_err_walk_ctx_t ctx;
+	rw_walk_error_init(errObj, &ctx);
+	return ctx.ams_http;
 }
 
 static bool
 rw_path_is_purchase_or_history(const char *path)
 {
-	if (path == NULL || path[0] == '\0') {
-		return false;
-	}
-	return rw_dd_is_buy_product_path(path) ||
-	       strstr(path, "purchaseHistory") != NULL ||
-	       strstr(path, "viewPurchased") != NULL ||
-	       strstr(path, "library") != NULL ||
-	       strstr(path, "entitlement") != NULL;
+	return rw_path_is_purchase_or_history_c(path);
 }
 
 static int64_t g_ams_reg_cooldown_until_ms = 0;
@@ -7173,6 +7529,7 @@ static int64_t g_auth_native_429_until_ms = 0;
 static uint32_t g_auth_native_429_arm_cnt = 0u;
 static uint32_t g_auth_native_429_skip_cnt = 0u;
 static uint32_t g_store_purchase_err_log_cnt = 0u;
+static uint32_t g_store_diag_target_log_cnt = 0u;
 
 static void (*orig_sess_create)(id, SEL, id, unsigned long long, id, id, id);
 static void
@@ -7181,11 +7538,15 @@ hook_sess_create(id self, SEL _cmd, id req, unsigned long long sp, id activity, 
 	id effReq = g_is_accountsd ? rw_rewrite_accountsd_auth_request(req) : req;
 	NSURL *u = [effReq respondsToSelector:@selector(URL)]
 	    ? ((NSURL *(*)(id, SEL))objc_msgSend)(effReq, @selector(URL)) : nil;
-	bool is_auth_native = (g_is_accountsd && u.host != nil &&
-	    [u.host isEqualToString:@"auth.itunes.apple.com"] && u.path != nil &&
+	bool is_acd_auth = (g_is_accountsd && u.host != nil &&
+	    [u.host isEqualToString:@"auth.itunes.apple.com"]);
+	bool is_appstored_buy = (g_is_appstored && u.path != nil && u.path.UTF8String != NULL &&
+	    rw_dd_is_buy_product_path(u.path.UTF8String));
+	bool is_diag_target = is_acd_auth || is_appstored_buy;
+	bool is_auth_native = (is_acd_auth && u.path != nil &&
 	    ([u.path isEqualToString:@"/auth/v1/native"] ||
 	     [u.path isEqualToString:@"/auth/v1/native/fast"]));
-	if (g_is_accountsd && u.host != nil && [u.host isEqualToString:@"auth.itunes.apple.com"]) {
+	if (is_acd_auth) {
 		rw_diag_log_auth_req(effReq);
 	}
 	if (is_auth_native) {
@@ -7244,10 +7605,53 @@ hook_sess_create(id self, SEL _cmd, id req, unsigned long long sp, id activity, 
 	    g_is_accountsd || strcmp(g_proc, "amsaccountsd") == 0 ||
 	    strcmp(g_proc, "amsengagementd") == 0);
 	if ((want_api_tok || want_dd_cap || want_diag || g_is_store_proc) && h2 != nil) {
+		__block id capturedTask = nil;
+		id effH1 = h1;
+		if (is_diag_target) {
+			if (h1 != nil) {
+				void (^origH1)(__unsafe_unretained id, __unsafe_unretained id) =
+				    [(void (^)(__unsafe_unretained id, __unsafe_unretained id))h1 copy];
+				effH1 = [^( __unsafe_unretained id task, __unsafe_unretained id taskErr) {
+					if (task != nil) {
+						pthread_mutex_lock(&g_task_recv_mu);
+						capturedTask = task;
+						pthread_mutex_unlock(&g_task_recv_mu);
+					}
+					origH1(task, taskErr);
+				} copy];
+			} else {
+				effH1 = [^( __unsafe_unretained id task, __unsafe_unretained id taskErr) {
+					(void)taskErr;
+					if (task != nil) {
+						pthread_mutex_lock(&g_task_recv_mu);
+						capturedTask = task;
+						pthread_mutex_unlock(&g_task_recv_mu);
+					}
+				} copy];
+			}
+		}
 		void (^origDone)(id, id) = [(void (^)(id, id))h2 copy];
 		NSString *hostCopy = [u.host copy];
 		NSString *pathCopy = [u.path copy];
 		void (^wrapped)(id, id) = ^(id result, id error) {
+			id taskObj = nil;
+			NSData *rxData = nil;
+			if (is_diag_target) {
+				pthread_mutex_lock(&g_task_recv_mu);
+				taskObj = capturedTask;
+				capturedTask = nil;
+				if (taskObj == nil && result != nil && [result respondsToSelector:sel_registerName("task")]) {
+					taskObj = ((id (*)(id, SEL))objc_msgSend)(result, sel_registerName("task"));
+				}
+				if (taskObj != nil) {
+					id bufObj = objc_getAssociatedObject(taskObj, &kRwTaskRecvBufKey);
+					if ([bufObj isKindOfClass:[NSData class]] && [(NSData *)bufObj length] > 0u) {
+						rxData = [(NSData *)bufObj copy];
+					}
+					objc_setAssociatedObject(taskObj, &kRwTaskRecvBufKey, nil, OBJC_ASSOCIATION_ASSIGN);
+				}
+				pthread_mutex_unlock(&g_task_recv_mu);
+			}
 			if (want_api_tok && result != nil && [result respondsToSelector:sel_registerName("data")]) {
 				NSData *d = ((NSData *(*)(id, SEL))objc_msgSend)(result, sel_registerName("data"));
 				rw_capture_api_token(d);
@@ -7257,6 +7661,9 @@ hook_sess_create(id self, SEL _cmd, id req, unsigned long long sp, id activity, 
 			}
 			id resp = (result != nil && [result respondsToSelector:sel_registerName("response")])
 			    ? ((id (*)(id, SEL))objc_msgSend)(result, sel_registerName("response")) : nil;
+			if (resp == nil && taskObj != nil && [taskObj respondsToSelector:sel_registerName("response")]) {
+				resp = ((id (*)(id, SEL))objc_msgSend)(taskObj, sel_registerName("response"));
+			}
 			if (g_is_store_proc && [resp isKindOfClass:[NSHTTPURLResponse class]]) {
 				NSDictionary *rh = [(NSHTTPURLResponse *)resp allHeaderFields];
 				for (id rk in rh) {
@@ -7271,6 +7678,10 @@ hook_sess_create(id self, SEL _cmd, id req, unsigned long long sp, id activity, 
 				long http_st = 0L;
 				if ([resp isKindOfClass:[NSHTTPURLResponse class]]) {
 					http_st = (long)[(NSHTTPURLResponse *)resp statusCode];
+				}
+				if (is_appstored_buy && result == nil &&
+				    rxData != nil && rxData.length > 0u && rxData.length <= 2u * 1024u * 1024u) {
+					rw_dd_capture_buy_resp_diag(rxData, http_st);
 				}
 				NSError *errObj = [error isKindOfClass:[NSError class]] ? (NSError *)error : nil;
 				long ams_http_st = rw_extract_ams_http_status(errObj);
@@ -7291,7 +7702,50 @@ hook_sess_create(id self, SEL _cmd, id req, unsigned long long sp, id activity, 
 					}
 				}
 				bool is_xp = (hostCopy != nil && [hostCopy isEqualToString:@"xp.apple.com"]);
-				if (errObj != nil || http_st != 200L) {
+				if (is_diag_target) {
+					if (__atomic_fetch_add(&g_store_diag_target_log_cnt, 1u, __ATOMIC_RELAXED) < 256u) {
+						const char *edom = errObj != nil && errObj.domain.UTF8String != NULL
+						    ? errObj.domain.UTF8String : "none";
+						long ecode = errObj != nil ? (long)errObj.code : 0L;
+						const char *edesc = errObj != nil && errObj.localizedDescription.UTF8String != NULL
+						    ? errObj.localizedDescription.UTF8String : "";
+						char detail[384];
+						rw_format_error_detail(errObj, detail, sizeof(detail));
+						char extra[512] = "";
+						rw_diag_format_resp_error_ex(result, errObj, rxData, extra, sizeof(extra));
+						NSDictionary *rh = [resp isKindOfClass:[NSHTTPURLResponse class]]
+						    ? [(NSHTTPURLResponse *)resp allHeaderFields] : nil;
+						char rkeys[160] = "none";
+						if (rh != nil) rw_diag_collect_dict_keys(rh, rkeys, sizeof(rkeys));
+						id clen = rh[@"Content-Length"] ?: rh[@"content-length"];
+						id ctype = rh[@"Content-Type"] ?: rh[@"content-type"];
+						id obj = (result != nil && [result respondsToSelector:sel_registerName("object")])
+						    ? ((id (*)(id, SEL))objc_msgSend)(result, sel_registerName("object")) : nil;
+						id dat = (result != nil && [result respondsToSelector:sel_registerName("data")])
+						    ? ((id (*)(id, SEL))objc_msgSend)(result, sel_registerName("data")) : nil;
+						unsigned long dlen = [dat isKindOfClass:[NSData class]]
+						    ? (unsigned long)[(NSData *)dat length] : 0UL;
+						unsigned long rxlen = rxData != nil ? (unsigned long)rxData.length : 0UL;
+						const char *loc_s = "";
+						id lv = rh[@"Location"] ?: rh[@"location"];
+						if ([lv isKindOfClass:[NSString class]] && ((NSString *)lv).UTF8String != NULL) {
+							loc_s = ((NSString *)lv).UTF8String;
+						}
+						rw_log("redwood_store[%s]: AMSURL %s%s -> http=%ld err=%s:%ld %.120s %s loc=%.96s %s rcls=%.32s ocls=%.32s dlen=%lu rxlen=%lu cl=%.16s ct=%.40s rh=[%s]\n",
+						    g_proc,
+						    hostCopy.UTF8String != NULL ? hostCopy.UTF8String : "(nil)",
+						    pathCopy.UTF8String != NULL ? pathCopy.UTF8String : "",
+						    http_st, edom, ecode, edesc, detail, loc_s, extra,
+						    result != nil ? class_getName([result class]) : "nil",
+						    obj != nil ? class_getName([obj class]) : "nil",
+						    dlen, rxlen,
+						    [clen respondsToSelector:@selector(description)] &&
+						        [clen description].UTF8String ? [clen description].UTF8String : "?",
+						    [ctype isKindOfClass:[NSString class]] &&
+						        ((NSString *)ctype).UTF8String ? ((NSString *)ctype).UTF8String : "?",
+						    rkeys);
+					}
+				} else if (errObj != nil || http_st != 200L) {
 					bool is_ph = (pathCopy != nil && pathCopy.UTF8String != NULL &&
 					    rw_path_is_purchase_or_history(pathCopy.UTF8String));
 					uint32_t max_n = is_xp ? 2u : (is_ph ? 32u : 200u);
@@ -7303,9 +7757,9 @@ hook_sess_create(id self, SEL _cmd, id req, unsigned long long sp, id activity, 
 						long ecode = errObj != nil ? (long)errObj.code : 0L;
 						const char *edesc = errObj != nil && errObj.localizedDescription.UTF8String != NULL
 						    ? errObj.localizedDescription.UTF8String : "";
-						char detail[256];
+						char detail[384];
 						rw_format_error_detail(errObj, detail, sizeof(detail));
-						char extra[320] = "";
+						char extra[384] = "";
 						if (!is_xp && (g_is_accountsd || http_st >= 400L || ams_http_st >= 400L)) {
 							rw_diag_format_resp_error(result, errObj, extra, sizeof(extra));
 						}
@@ -7323,54 +7777,17 @@ hook_sess_create(id self, SEL _cmd, id req, unsigned long long sp, id activity, 
 						    pathCopy.UTF8String != NULL ? pathCopy.UTF8String : "",
 						    http_st, edom, ecode, edesc, detail, loc_s, extra);
 					}
-				} else if ((g_is_accountsd && hostCopy != nil &&
-				    [hostCopy isEqualToString:@"auth.itunes.apple.com"]) ||
-				    (g_is_appstored && pathCopy != nil &&
-				     pathCopy.UTF8String != NULL &&
-				     rw_dd_is_buy_product_path(pathCopy.UTF8String)) ||
-				    __atomic_fetch_add(&g_store_ams_ok_log_cnt, 1u, __ATOMIC_RELAXED) < 256u) {
-					char extra[320] = "";
-					char hdr_extra[256] = "";
-					if ((g_is_accountsd && hostCopy != nil &&
-					    [hostCopy isEqualToString:@"auth.itunes.apple.com"]) ||
-					    (g_is_appstored && pathCopy != nil &&
-					     pathCopy.UTF8String != NULL &&
-					     rw_dd_is_buy_product_path(pathCopy.UTF8String))) {
-						rw_diag_format_resp_error(result, errObj, extra, sizeof(extra));
-						NSDictionary *rh = [resp isKindOfClass:[NSHTTPURLResponse class]]
-						    ? [(NSHTTPURLResponse *)resp allHeaderFields] : nil;
-						char rkeys[160] = "none";
-						if (rh != nil) rw_diag_collect_dict_keys(rh, rkeys, sizeof(rkeys));
-						id clen = rh[@"Content-Length"] ?: rh[@"content-length"];
-						id ctype = rh[@"Content-Type"] ?: rh[@"content-type"];
-						id obj = (result != nil && [result respondsToSelector:sel_registerName("object")])
-						    ? ((id (*)(id, SEL))objc_msgSend)(result, sel_registerName("object")) : nil;
-						id dat = (result != nil && [result respondsToSelector:sel_registerName("data")])
-						    ? ((id (*)(id, SEL))objc_msgSend)(result, sel_registerName("data")) : nil;
-						unsigned long dlen = [dat isKindOfClass:[NSData class]]
-						    ? (unsigned long)[(NSData *)dat length] : 0UL;
-						snprintf(hdr_extra, sizeof(hdr_extra),
-						    " rcls=%.32s ocls=%.32s dlen=%lu cl=%.16s ct=%.40s rh=[%s]",
-						    result != nil ? class_getName([result class]) : "nil",
-						    obj != nil ? class_getName([obj class]) : "nil",
-						    dlen,
-						    [clen respondsToSelector:@selector(description)] &&
-						        [clen description].UTF8String ? [clen description].UTF8String : "?",
-						    [ctype isKindOfClass:[NSString class]] &&
-						        ((NSString *)ctype).UTF8String ? ((NSString *)ctype).UTF8String : "?",
-						    rkeys);
-					}
-					rw_log("redwood_store[%s]: AMSURL %s%s -> http=200 %s%s\n",
+				} else if (__atomic_fetch_add(&g_store_ams_ok_log_cnt, 1u, __ATOMIC_RELAXED) < 256u) {
+					rw_log("redwood_store[%s]: AMSURL %s%s -> http=200 \n",
 					    g_proc,
 					    hostCopy.UTF8String != NULL ? hostCopy.UTF8String : "(nil)",
-					    pathCopy.UTF8String != NULL ? pathCopy.UTF8String : "",
-					    extra, hdr_extra);
+					    pathCopy.UTF8String != NULL ? pathCopy.UTF8String : "");
 				}
 			}
 			origDone(result, error);
 		};
 		if (orig_sess_create != NULL) {
-			orig_sess_create(self, _cmd, effReq, sp, activity, h1, wrapped);
+			orig_sess_create(self, _cmd, effReq, sp, activity, effH1, wrapped);
 		}
 		return;
 	}
@@ -7432,7 +7849,7 @@ rw_ak_auth_run(id self, SEL _cmd, id ctx, void (^origDone)(id, id), uint32_t seq
 		const char *edom = (errObj != nil && errObj.domain.UTF8String != NULL)
 		    ? errObj.domain.UTF8String : "none";
 		long ecode = errObj != nil ? (long)errObj.code : 0L;
-		char detail[256];
+		char detail[384];
 		detail[0] = '\0';
 		if (errObj != nil && (seq < 48u || attempt < 2u)) {
 			rw_format_error_detail(errObj, detail, sizeof(detail));
@@ -7505,7 +7922,7 @@ static id
 rw_trace_ams_auth_task(id self, SEL _cmd, id (*orig_fn)(id, SEL), const char *tag)
 {
 	uint32_t seq = __atomic_fetch_add(&g_ams_auth_log_cnt, 1u, __ATOMIC_RELAXED);
-	if (seq < 24u) {
+	if (seq < 64u) {
 		id acct = [self respondsToSelector:sel_registerName("account")]
 		    ? ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("account")) : nil;
 		id opts = [self respondsToSelector:sel_registerName("options")]
@@ -7520,7 +7937,7 @@ rw_trace_ams_auth_task(id self, SEL _cmd, id (*orig_fn)(id, SEL), const char *ta
 		    make_active ? 1 : 0);
 	}
 	id promise = orig_fn != NULL ? orig_fn(self, _cmd) : nil;
-	if (seq < 24u && promise != nil && [promise respondsToSelector:sel_registerName("addFinishBlock:")]) {
+	if (seq < 64u && promise != nil && [promise respondsToSelector:sel_registerName("addFinishBlock:")]) {
 		void (^onFinish)(id, id) = ^(id res, id error) {
 			NSError *errObj = [error isKindOfClass:[NSError class]] ? (NSError *)error : nil;
 			const char *edom = (errObj != nil && errObj.domain.UTF8String != NULL)
@@ -7528,17 +7945,16 @@ rw_trace_ams_auth_task(id self, SEL _cmd, id (*orig_fn)(id, SEL), const char *ta
 			long ecode = errObj != nil ? (long)errObj.code : 0L;
 			const char *edesc = (errObj != nil && errObj.localizedDescription.UTF8String != NULL)
 			    ? errObj.localizedDescription.UTF8String : "";
-			char detail[256];
+			char detail[384];
 			rw_format_error_detail(errObj, detail, sizeof(detail));
-			char extra[320] = "";
+			char extra[512] = "";
+			const char *u1desc = "";
+			rw_err_walk_ctx_t wctx;
+			rw_walk_error_init(errObj, &wctx);
 			if (errObj != nil) {
 				rw_diag_format_resp_error(nil, errObj, extra, sizeof(extra));
+				u1desc = wctx.u1_desc;
 			}
-			NSError *u1 = (errObj != nil && errObj.userInfo != nil &&
-			    [errObj.userInfo[NSUnderlyingErrorKey] isKindOfClass:[NSError class]])
-			    ? (NSError *)errObj.userInfo[NSUnderlyingErrorKey] : nil;
-			const char *u1desc = (u1 != nil && u1.localizedDescription.UTF8String != NULL)
-			    ? u1.localizedDescription.UTF8String : "";
 			const char *res_cls = res != nil ? object_getClassName(res) : "nil";
 			rw_log("redwood_store[%s]: %s[%u] done res=%s err=%s:%ld %.96s %s %s u1d=%.96s\n",
 			    g_proc, tag, seq, res_cls != NULL ? res_cls : "nil", edom, ecode,
@@ -8043,14 +8459,44 @@ static uint32_t g_ams_auth_resp_data_cnt = 0u;
 static void
 hook_ams_did_recv_data(id self, SEL _cmd, id session, id dataTask, id data)
 {
-	if (g_is_accountsd && [data isKindOfClass:[NSData class]] && [(NSData *)data length] > 0u) {
+	if ((g_is_accountsd || g_is_appstored) && dataTask != nil &&
+	    [data isKindOfClass:[NSData class]] && [(NSData *)data length] > 0u) {
 		NSURLRequest *cur = [dataTask respondsToSelector:@selector(currentRequest)]
 		    ? ((NSURLRequest *(*)(id, SEL))objc_msgSend)(dataTask, @selector(currentRequest)) : nil;
-		NSString *host = cur.URL.host;
-		if (host != nil && [host isEqualToString:@"auth.itunes.apple.com"] &&
+		NSURLRequest *origReq = [dataTask respondsToSelector:@selector(originalRequest)]
+		    ? ((NSURLRequest *(*)(id, SEL))objc_msgSend)(dataTask, @selector(originalRequest)) : nil;
+		NSString *host = cur.URL.host ?: origReq.URL.host;
+		NSString *path = cur.URL.path ?: origReq.URL.path;
+		bool is_acd_auth = (g_is_accountsd &&
+		    ((cur.URL.host != nil && [cur.URL.host isEqualToString:@"auth.itunes.apple.com"]) ||
+		     (origReq.URL.host != nil && [origReq.URL.host isEqualToString:@"auth.itunes.apple.com"])));
+		bool is_appstored_buy = (g_is_appstored &&
+		    ((cur.URL.path != nil && cur.URL.path.UTF8String != NULL &&
+		      rw_dd_is_buy_product_path(cur.URL.path.UTF8String)) ||
+		     (origReq.URL.path != nil && origReq.URL.path.UTF8String != NULL &&
+		      rw_dd_is_buy_product_path(origReq.URL.path.UTF8String))));
+		(void)host;
+		(void)path;
+		NSData *nd = (NSData *)data;
+		if (is_acd_auth || is_appstored_buy) {
+			pthread_mutex_lock(&g_task_recv_mu);
+			NSMutableData *buf = objc_getAssociatedObject(dataTask, &kRwTaskRecvBufKey);
+			if (![buf isKindOfClass:[NSMutableData class]]) {
+				buf = [NSMutableData dataWithCapacity:4096];
+				objc_setAssociatedObject(dataTask, &kRwTaskRecvBufKey, buf, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+			}
+			if (buf.length < RW_TASK_RECV_BUF_MAX && nd.bytes != NULL) {
+				size_t room = RW_TASK_RECV_BUF_MAX - (size_t)buf.length;
+				size_t take = (size_t)nd.length < room ? (size_t)nd.length : room;
+				if (take > 0u) {
+					[buf appendBytes:nd.bytes length:take];
+				}
+			}
+			pthread_mutex_unlock(&g_task_recv_mu);
+		}
+		if (is_acd_auth &&
 		    __atomic_fetch_add(&g_ams_auth_resp_data_cnt, 1u, __ATOMIC_RELAXED) < 6u) {
 			char extra[384] = "";
-			NSData *nd = (NSData *)data;
 			id parsed = [NSJSONSerialization JSONObjectWithData:nd options:0 error:nil];
 			if (parsed == nil) {
 				parsed = [NSPropertyListSerialization propertyListWithData:nd
@@ -8066,18 +8512,15 @@ hook_ams_did_recv_data(id self, SEL _cmd, id session, id dataTask, id data)
 				id msg = pdict[@"customerMessage"] ?: pdict[@"errorMessage"] ?: pdict[@"message"];
 				NSString *fts = [ft respondsToSelector:@selector(description)] ? [ft description] : @"";
 				NSString *msgs = [msg isKindOfClass:[NSString class]] ? (NSString *)msg : @"";
-				snprintf(extra, sizeof(extra), "pkeys=[%s] ft=%.32s msg=%.120s",
-				    pkeys, fts.UTF8String != NULL ? fts.UTF8String : "",
-				    msgs.UTF8String != NULL ? msgs.UTF8String : "");
-			} else if (nd.bytes != NULL) {
-				size_t n = nd.length > 200u ? 200u : (size_t)nd.length;
-				const uint8_t *bp = (const uint8_t *)nd.bytes;
-				size_t pos = 0u;
-				for (size_t i = 0u; i < n && pos + 1u < sizeof(extra); i++) {
-					uint8_t c = bp[i];
-					extra[pos++] = (c >= 0x20u && c < 0x7fu) ? (char)c : ' ';
+				char safeMsg[72] = "none";
+				if (msgs.UTF8String != NULL && msgs.UTF8String[0] != '\0') {
+					rw_dd_sanitize_customer_msg(msgs.UTF8String, safeMsg, sizeof(safeMsg));
 				}
-				extra[pos] = '\0';
+				snprintf(extra, sizeof(extra), "pkeys=[%s] ft=%.32s msg=%s",
+				    pkeys, fts.UTF8String != NULL ? fts.UTF8String : "", safeMsg);
+			} else if (nd.bytes != NULL) {
+				rw_diag_sanitize_ascii_head((const uint8_t *)nd.bytes, (size_t)nd.length,
+				    extra, sizeof(extra), 200u);
 			}
 			rw_log("redwood_store[accountsd]: AuthRespChunk bytes=%lu %s\n",
 			    (unsigned long)nd.length, extra);
@@ -8805,12 +9248,17 @@ hook_asd_ph_exec(id self, SEL _cmd, id query, id handler)
 			unsigned long cnt = [results isKindOfClass:[NSArray class]]
 			    ? (unsigned long)[(NSArray *)results count] : 0UL;
 			NSError *errObj = [error isKindOfClass:[NSError class]] ? (NSError *)error : nil;
-			rw_log("redwood_store[%s]: ASDPurchaseHistory[%u] executeQuery done cnt=%lu err=%s:%ld %.120s\n",
+			char detail[384] = "";
+			if (errObj != nil) {
+				rw_format_error_detail(errObj, detail, sizeof(detail));
+			}
+			rw_log("redwood_store[%s]: ASDPurchaseHistory[%u] executeQuery done cnt=%lu err=%s:%ld %.120s %s\n",
 			    g_proc, seq, cnt,
 			    errObj != nil && errObj.domain.UTF8String != NULL ? errObj.domain.UTF8String : "none",
 			    errObj != nil ? (long)errObj.code : 0L,
 			    errObj != nil && errObj.localizedDescription.UTF8String != NULL
-			        ? errObj.localizedDescription.UTF8String : "");
+			        ? errObj.localizedDescription.UTF8String : "",
+			    detail);
 		}
 		origCb(results, error);
 	};
@@ -8836,12 +9284,17 @@ hook_asd_ph_upd(id self, SEL _cmd, NSUInteger ctx, id handler)
 	void (^wrapped)(id) = ^(id error) {
 		if (seq < 24u) {
 			NSError *errObj = [error isKindOfClass:[NSError class]] ? (NSError *)error : nil;
-			rw_log("redwood_store[%s]: ASDPurchaseHistory[%u] updateWithContext done err=%s:%ld %.120s\n",
+			char detail[384] = "";
+			if (errObj != nil) {
+				rw_format_error_detail(errObj, detail, sizeof(detail));
+			}
+			rw_log("redwood_store[%s]: ASDPurchaseHistory[%u] updateWithContext done err=%s:%ld %.120s %s\n",
 			    g_proc, seq,
 			    errObj != nil && errObj.domain.UTF8String != NULL ? errObj.domain.UTF8String : "none",
 			    errObj != nil ? (long)errObj.code : 0L,
 			    errObj != nil && errObj.localizedDescription.UTF8String != NULL
-			        ? errObj.localizedDescription.UTF8String : "");
+			        ? errObj.localizedDescription.UTF8String : "",
+			    detail);
 		}
 		origCb(error);
 	};
@@ -8867,12 +9320,17 @@ hook_asd_ph_upd_acct(id self, SEL _cmd, id accountID, NSUInteger ctx, id handler
 	void (^wrapped)(id) = ^(id error) {
 		if (seq < 24u) {
 			NSError *errObj = [error isKindOfClass:[NSError class]] ? (NSError *)error : nil;
-			rw_log("redwood_store[%s]: ASDPurchaseHistory[%u] updateForAccountID done err=%s:%ld %.120s\n",
+			char detail[384] = "";
+			if (errObj != nil) {
+				rw_format_error_detail(errObj, detail, sizeof(detail));
+			}
+			rw_log("redwood_store[%s]: ASDPurchaseHistory[%u] updateForAccountID done err=%s:%ld %.120s %s\n",
 			    g_proc, seq,
 			    errObj != nil && errObj.domain.UTF8String != NULL ? errObj.domain.UTF8String : "none",
 			    errObj != nil ? (long)errObj.code : 0L,
 			    errObj != nil && errObj.localizedDescription.UTF8String != NULL
-			        ? errObj.localizedDescription.UTF8String : "");
+			        ? errObj.localizedDescription.UTF8String : "",
+			    detail);
 		}
 		origCb(error);
 	};
@@ -8999,6 +9457,7 @@ install_store_hooks(void)
 	static bool done_acd = false;
 	static bool done_acd_ams = false;
 	static bool done_ams = false;
+	static bool done_ams_recv_data = false;
 	static bool done_rp = false;
 	static bool done_req = false;
 	static bool done_asd = false;
@@ -9008,7 +9467,7 @@ install_store_hooks(void)
 
 	rw_install_appstore_ui_hooks();
 
-	if (!done_serial && objc_getClass("AMSDevice") != Nil) {
+	if (!g_is_accountsd && !done_serial && objc_getClass("AMSDevice") != Nil) {
 		if (rw_hook_method("AMSDevice", "serialNumber", true,
 		        (IMP)hook_ams_device_serial, (IMP *)&orig_ams_device_serial)) {
 			done_serial = true;
@@ -9025,6 +9484,13 @@ install_store_hooks(void)
 			}
 		}
 	}
+	if ((g_is_accountsd || g_is_appstored) && !done_ams_recv_data &&
+	    objc_getClass("AMSURLSession") != Nil) {
+		if (rw_hook_method("AMSURLSession", "URLSession:dataTask:didReceiveData:", false,
+		        (IMP)hook_ams_did_recv_data, (IMP *)&orig_ams_did_recv_data)) {
+			done_ams_recv_data = true;
+		}
+	}
 	if (g_is_accountsd && !done_acd_ams && objc_getClass("AMSURLSession") != Nil) {
 		int cnt = 0;
 		cnt += rw_hook_method("AMSURLSession",
@@ -9036,8 +9502,6 @@ install_store_hooks(void)
 		    (IMP)hook_no_remote_signing, NULL) ? 1 : 0;
 		cnt += rw_hook_method("AMSUserAgent", "_sharedComponentFairPlayDeviceType", false,
 		    (IMP)hook_fp_devtype_accountsd, (IMP *)&orig_fp_devtype_acd) ? 1 : 0;
-		rw_hook_method("AMSURLSession", "URLSession:dataTask:didReceiveData:", false,
-		    (IMP)hook_ams_did_recv_data, (IMP *)&orig_ams_did_recv_data);
 		rw_hook_method("AMSURLProtocolHandler", "decodeMutableData:task:error:", false,
 		    (IMP)hook_ph_decode_mut, (IMP *)&orig_ph_decode_mut);
 		rw_hook_method("AMSURLProtocolHandler", "decodeData:task:error:", false,
@@ -10868,8 +11332,11 @@ hook_apc_prov_comp(id self, SEL _cmd, void (^completion)(BOOL, NSError *))
 }
 
 static NSDictionary *
-rw_fetch_store_amd_headers(void)
+rw_fetch_store_amd_ex(NSString *__autoreleasing *storeGuidOut)
 {
+	if (storeGuidOut != NULL) {
+		*storeGuidOut = nil;
+	}
 	if (t_in_anisette_fetch > 0 || rw_cb_is_open(&g_ani_cb_mu, &g_ani_cb)) {
 		return nil;
 	}
@@ -10919,6 +11386,13 @@ rw_fetch_store_amd_headers(void)
 		return nil;
 	}
 	NSDictionary *dict = (NSDictionary *)parsed;
+	id sg = dict[@"store_guid"];
+	if (storeGuidOut != NULL && [sg isKindOfClass:[NSString class]] && [(NSString *)sg UTF8String] != NULL) {
+		char sg12[13] = "";
+		if (rw_dd_parse_guid6_hex([(NSString *)sg UTF8String], NULL, sg12)) {
+			*storeGuidOut = [NSString stringWithUTF8String:sg12];
+		}
+	}
 	id otp = dict[@"X-Apple-AMD"];
 	id mid = dict[@"X-Apple-AMD-M"];
 	if (![otp isKindOfClass:[NSString class]] || [(NSString *)otp length] == 0 ||
@@ -10930,6 +11404,12 @@ rw_fetch_store_amd_headers(void)
 		@"X-Apple-AMD": otp,
 		@"X-Apple-AMD-M": mid,
 	};
+}
+
+static NSDictionary *
+rw_fetch_store_amd_headers(void)
+{
+	return rw_fetch_store_amd_ex(NULL);
 }
 
 /* AMSAnisette + AMSAnisetteProvisionTask hooks:
@@ -14930,16 +15410,25 @@ rw_dd_fetch_plaintext_asset(uint64_t itemId, uint64_t evid, uint64_t dsidHint,
 	char rawGuid[48] = "";
 	const char *guidSrc = "none";
 	NSData *kbsyncData = nil;
-	if (winBuyGuid.length > 0) {
+	char hwCheck[41] = "";
+	if (winBuyGuid.length > 0 && winBuyGuid.UTF8String != NULL &&
+	    rw_kbsync_sanitize_hw_guid(winBuyGuid.UTF8String, hwCheck, sizeof(hwCheck))) {
 		kbsyncData = rw_fetch_local_kbsync_for_hw(dsid, winBuyGuid, false, rawGuid, sizeof(rawGuid));
 		if (kbsyncData.length >= 64) {
-			guidSrc = "win_buy";
+			guidSrc = rw_dd_guids_hex_equal(winBuyGuid.UTF8String, rawGuid) ? "win_buy" : "store_guid";
 		}
 	}
 	if (kbsyncData.length < 64) {
 		kbsyncData = rw_fetch_local_kbsync_for_hw(dsid, nil, false, rawGuid, sizeof(rawGuid));
 		if (kbsyncData.length >= 64) {
-			guidSrc = "dev_guid";
+			Class devCls = objc_getClass("AMSDevice");
+			SEL guidSel = sel_registerName("deviceGUID");
+			id devGuidObj = (devCls != Nil && [(id)devCls respondsToSelector:guidSel])
+			    ? ((id (*)(id, SEL))objc_msgSend)((id)devCls, guidSel) : nil;
+			const char *devGuidS = ([devGuidObj isKindOfClass:[NSString class]])
+			    ? [(NSString *)devGuidObj UTF8String] : NULL;
+			guidSrc = (devGuidS != NULL && rw_dd_guids_hex_equal(devGuidS, rawGuid))
+			    ? "dev_guid" : "store_guid";
 		}
 	}
 	if (kbsyncData.length < 64) {
@@ -14961,7 +15450,11 @@ rw_dd_fetch_plaintext_asset(uint64_t itemId, uint64_t evid, uint64_t dsidHint,
 	NSString *serialB64 = [[NSData dataWithBytes:serial9 length:sizeof(serial9)] base64EncodedStringWithOptions:0];
 	NSString *kbsyncB64 = [kbsyncData base64EncodedStringWithOptions:0];
 	NSString *guidStr = [NSString stringWithUTF8String:cleanGuid];
-	NSString *effGuid = (winBuyGuidRaw.length > 0) ? winBuyGuidRaw : guidStr;
+	const char *effGuidC = rw_dd_select_eff_guid(
+	    guidSrc,
+	    winBuyGuidRaw.length > 0 ? winBuyGuidRaw.UTF8String : NULL,
+	    guidStr.UTF8String);
+	NSString *effGuid = [NSString stringWithUTF8String:effGuidC];
 	NSString *dsidStr = [NSString stringWithFormat:@"%llu", (unsigned long long)dsid];
 	NSString *itemStr = [NSString stringWithFormat:@"%llu", (unsigned long long)itemId];
 	NSString *evidStr = (evid > 0ULL) ? [NSString stringWithFormat:@"%llu", (unsigned long long)evid] : nil;

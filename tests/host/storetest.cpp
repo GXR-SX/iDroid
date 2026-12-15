@@ -1,12 +1,19 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// Host unit test of guest/store/store_logic.h helpers:
-// verifies registerSuccess cooldown arming (including http=0 + ams_http=500),
-// storefront parsing and CN/HK conflict resolution, AppStore account notification
-// deduplication, and CommerceDialogHandler ViewControllerNotInWindowHierarchyError matching.
+// Host unit test of guest/store/store_logic.h and guest/store/redwood_anisette_util.h helpers:
+// verifies registerSuccess cooldown arming, storefront parsing and CN/HK conflict resolution,
+// AppStore account notification deduplication, CommerceDialogHandler error matching,
+// depth-4 error walk bounds, zero-PII ASCII head sanitization, MZPurchaseDaap matching,
+// auth_native modes/stat/read_mode_ex/ADI header classification, and DownloadDispatch GUID alignment.
+#include <cerrno>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
+#include "../../guest/store/redwood_anisette_util.h"
 #include "../../guest/store/store_logic.h"
 
 static int failures;
@@ -149,12 +156,231 @@ static void test_auth_native_429_cooldown() {
         "silent auth allowed once cooldown expires");
 }
 
+static void test_diag_helpers() {
+  check(rw_err_walk_depth_allowed(0), "depth 0 allowed");
+  check(rw_err_walk_depth_allowed(4), "depth 4 allowed");
+  check(!rw_err_walk_depth_allowed(-1), "depth -1 rejected");
+  check(!rw_err_walk_depth_allowed(5), "depth 5 rejected");
+
+  check(rw_path_is_purchase_or_history_c("/WebObjects/MZBuy.woa/wa/buyProduct"),
+        "matches MZBuy buyProduct");
+  check(rw_path_is_purchase_or_history_c("/WebObjects/MZFinance.woa/wa/buyProduct"),
+        "matches MZFinance buyProduct");
+  check(rw_path_is_purchase_or_history_c("/WebObjects/MZPurchaseDaap.woa/wa/items"),
+        "matches MZPurchaseDaap");
+  check(rw_path_is_purchase_or_history_c("/v1/purchaseHistory"),
+        "matches purchaseHistory");
+  check(!rw_path_is_purchase_or_history_c("/bag.xml"),
+        "does not match bag.xml");
+  check(!rw_path_is_purchase_or_history_c(nullptr),
+        "null path returns false");
+
+  char out[128];
+  const char* sample =
+      "{\"status\":400,\"failureType\":\"2002\",\"appleId\":\"alice@example.com\","
+      "\"dsid\":12345678901,\"tok\":\"AbCdEfGhIjKlMnOpQrStUvWxYz012345\"}";
+  rw_diag_sanitize_ascii_head(reinterpret_cast<const uint8_t*>(sample), strlen(sample),
+                              out, sizeof(out), 120u);
+  check(strstr(out, "\"status\":400") != nullptr, "ascii head keeps status:400");
+  check(strstr(out, "\"failureType\":\"2002\"") != nullptr, "ascii head keeps failureType:2002");
+  check(strstr(out, "alice@example.com") == nullptr, "ascii head redacts email");
+  check(strstr(out, "12345678901") == nullptr, "ascii head redacts 11-digit DSID");
+  check(strstr(out, "AbCdEfGhIjKlMnOpQrStUvWxYz012345") == nullptr,
+        "ascii head redacts long token");
+  check(strstr(out, "<R>") != nullptr, "ascii head emits <R> marker");
+
+  const uint8_t bin_in[] = { '\n', 'O', 'K', '\t', 0x80, 0x01, 'E', 'N', 'D' };
+  rw_diag_sanitize_ascii_head(bin_in, sizeof(bin_in), out, sizeof(out), 32u);
+  check(strcmp(out, "OK END") == 0, "ascii head normalizes control/non-ASCII bytes to single space");
+}
+
+static void test_auth_native_modes_and_headers() {
+  check(rw_auth_native_parse_mode("mac-pet\n", 8u) == RW_AUTH_NATIVE_MAC_PET,
+        "parses mac-pet mode");
+  check(rw_auth_native_parse_mode("  CONFIGURATOR \r\n", 17u) == RW_AUTH_NATIVE_CONFIGURATOR,
+        "parses configurator mode case-insensitively");
+  check(rw_auth_native_parse_mode("itunes-ua", 9u) == RW_AUTH_NATIVE_ITUNES_UA,
+        "parses itunes-ua mode");
+  check(rw_auth_native_parse_mode("fast", 4u) == RW_AUTH_NATIVE_FAST,
+        "parses fast mode");
+  check(rw_auth_native_parse_mode("# mac-pet\n", 10u) == RW_AUTH_NATIVE_OFF,
+        "comment line fails closed to OFF");
+  check(rw_auth_native_parse_mode("bogus", 5u) == RW_AUTH_NATIVE_OFF,
+        "unknown mode fails closed to OFF");
+
+  check(rw_auth_native_should_rewrite(true, true, RW_AUTH_NATIVE_MAC_PET,
+                                      "POST", "auth.itunes.apple.com", "/auth/v1/native") == RW_AUTH_NATIVE_MAC_PET,
+        "allows rewrite in mac-pet");
+  check(rw_auth_native_should_rewrite(true, true, RW_AUTH_NATIVE_CONFIGURATOR,
+                                      "POST", "auth.itunes.apple.com", "/auth/v1/native") == RW_AUTH_NATIVE_CONFIGURATOR,
+        "allows rewrite in configurator");
+  check(rw_auth_native_should_rewrite(false, true, RW_AUTH_NATIVE_MAC_PET,
+                                      "POST", "auth.itunes.apple.com", "/auth/v1/native") == RW_AUTH_NATIVE_OFF,
+        "blocks rewrite outside accountsd");
+  check(rw_auth_native_should_rewrite(true, true, RW_AUTH_NATIVE_MAC_PET,
+                                      "GET", "auth.itunes.apple.com", "/auth/v1/native") == RW_AUTH_NATIVE_OFF,
+        "blocks non-POST rewrite");
+  check(rw_auth_native_should_rewrite(true, true, RW_AUTH_NATIVE_MAC_PET,
+                                      "POST", "buy.itunes.apple.com", "/auth/v1/native") == RW_AUTH_NATIVE_OFF,
+        "blocks non-auth host rewrite");
+
+  check(strcmp(rw_auth_native_mode_label(RW_AUTH_NATIVE_OFF), "off") == 0, "label off");
+  check(strcmp(rw_auth_native_mode_label(RW_AUTH_NATIVE_FAST), "fast") == 0, "label fast");
+  check(strcmp(rw_auth_native_mode_label(RW_AUTH_NATIVE_ITUNES_UA), "itunes-ua") == 0, "label itunes-ua");
+  check(strcmp(rw_auth_native_mode_label(RW_AUTH_NATIVE_MAC_PET), "mac-pet") == 0, "label mac-pet");
+  check(strcmp(rw_auth_native_mode_label(RW_AUTH_NATIVE_CONFIGURATOR), "configurator") == 0, "label configurator");
+  check(strcmp(rw_auth_native_mode_label(99), "unknown") == 0, "label unknown");
+
+  check(rw_auth_native_is_imd_header("X-Apple-I-MD"), "imd X-Apple-I-MD");
+  check(rw_auth_native_is_imd_header("x-apple-i-md-m"), "imd case-insensitive X-Apple-I-MD-M");
+  check(rw_auth_native_is_imd_header("X-Apple-I-Client-Time"), "imd X-Apple-I-Client-Time");
+  check(!rw_auth_native_is_imd_header("X-Apple-AMD"), "amd not classified as imd");
+  check(rw_auth_native_is_amd_header("X-Apple-AMD"), "amd X-Apple-AMD");
+  check(rw_auth_native_is_amd_header("x-apple-amd-m"), "amd case-insensitive X-Apple-AMD-M");
+  check(rw_auth_native_is_adi_header("X-Apple-I-MD-RINFO"), "adi includes imd");
+  check(rw_auth_native_is_adi_header("X-Apple-AMD-M"), "adi includes amd");
+  check(!rw_auth_native_is_adi_header("X-Apple-ActionSignature"), "ActionSignature not stripped as ADI");
+  check(!rw_auth_native_is_adi_header("User-Agent"), "User-Agent not classified as ADI");
+}
+
+static void test_auth_native_stat_and_read_ex() {
+  uid_t me = geteuid();
+  check(rw_auth_native_validate_stat(S_IFREG | 0644, 0, 8, 0),
+        "validate_stat accepts root 0644");
+  check(rw_auth_native_validate_stat(S_IFREG | 0600, me, 8, 0),
+        "validate_stat accepts geteuid() 0600");
+  check(!rw_auth_native_validate_stat(S_IFREG | 0644, me + 999, 8, 0),
+        "validate_stat rejects foreign uid");
+  check(!rw_auth_native_validate_stat(S_IFREG | 0664, me, 8, 0),
+        "validate_stat rejects group-writable 0664");
+  check(!rw_auth_native_validate_stat(S_IFDIR | 0755, me, 8, 0),
+        "validate_stat rejects directory");
+  check(!rw_auth_native_validate_stat(S_IFREG | 0644, me, 0, 0),
+        "validate_stat rejects empty file");
+  check(!rw_auth_native_validate_stat(S_IFREG | 0644, me, RW_AUTH_NATIVE_MODE_MAX_BYTES + 1, 0),
+        "validate_stat rejects oversized file");
+
+  char tmpdir[] = "/tmp/storetest_XXXXXX";
+  char* dir = mkdtemp(tmpdir);
+  check(dir != nullptr, "mkdtemp succeeds");
+  if (dir == nullptr) return;
+
+  char p_missing[256], p_valid[256], p_gw[256], p_empty[256], p_big[256], p_sym[256];
+  snprintf(p_missing, sizeof(p_missing), "%s/missing.txt", dir);
+  snprintf(p_valid, sizeof(p_valid), "%s/valid.txt", dir);
+  snprintf(p_gw, sizeof(p_gw), "%s/gw.txt", dir);
+  snprintf(p_empty, sizeof(p_empty), "%s/empty.txt", dir);
+  snprintf(p_big, sizeof(p_big), "%s/big.txt", dir);
+  snprintf(p_sym, sizeof(p_sym), "%s/sym.txt", dir);
+
+  int err = 0;
+  uid_t u = 12345;
+  mode_t m = 0;
+  check(rw_auth_native_read_mode_ex(p_missing, 0, &err, &u, &m) == RW_AUTH_NATIVE_MAC_PET &&
+        err == ENOENT,
+        "ENOENT defaults to RW_AUTH_NATIVE_MAC_PET with err=ENOENT");
+
+  int fd = open(p_valid, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+  if (fd >= 0) {
+    check(write(fd, "configurator\n", 13) == 13, "write valid.txt");
+    close(fd);
+    (void)chmod(p_valid, 0644);
+  }
+  err = -1; u = 99999; m = 0;
+  check(rw_auth_native_read_mode_ex(p_valid, 0, &err, &u, &m) == RW_AUTH_NATIVE_CONFIGURATOR &&
+        err == 0 && u == me,
+        "read_mode_ex reads valid configurator file owned by geteuid()");
+
+  fd = open(p_gw, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+  if (fd >= 0) {
+    check(write(fd, "fast\n", 5) == 5, "write gw.txt");
+    close(fd);
+    (void)chmod(p_gw, 0664);
+  }
+  err = 0;
+  check(rw_auth_native_read_mode_ex(p_gw, 0, &err, &u, &m) == RW_AUTH_NATIVE_OFF &&
+        err == EACCES,
+        "read_mode_ex rejects group-writable file with EACCES");
+
+  fd = open(p_empty, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+  if (fd >= 0) close(fd);
+  (void)chmod(p_empty, 0644);
+  err = 0;
+  check(rw_auth_native_read_mode_ex(p_empty, 0, &err, &u, &m) == RW_AUTH_NATIVE_OFF &&
+        err == EFBIG,
+        "read_mode_ex rejects empty file with EFBIG");
+
+  fd = open(p_big, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+  if (fd >= 0) {
+    char bigbuf[80];
+    memset(bigbuf, 'a', sizeof(bigbuf));
+    check(write(fd, bigbuf, sizeof(bigbuf)) == (ssize_t)sizeof(bigbuf), "write big.txt");
+    close(fd);
+    (void)chmod(p_big, 0644);
+  }
+  err = 0;
+  check(rw_auth_native_read_mode_ex(p_big, 0, &err, &u, &m) == RW_AUTH_NATIVE_OFF &&
+        err == EFBIG,
+        "read_mode_ex rejects >64B file with EFBIG");
+
+  if (symlink(p_valid, p_sym) == 0) {
+    err = 0;
+    check(rw_auth_native_read_mode_ex(p_sym, 0, &err, &u, &m) == RW_AUTH_NATIVE_OFF &&
+          err == ELOOP,
+          "read_mode_ex rejects symlink with ELOOP");
+    unlink(p_sym);
+  }
+
+  unlink(p_valid);
+  unlink(p_gw);
+  unlink(p_empty);
+  unlink(p_big);
+  rmdir(dir);
+
+  const char* store_json =
+      "{\"X-Apple-AMD\":\"otpval\",\"X-Apple-AMD-M\":\"midval\",\"store_guid\":\"A1B2C3D4E5F6\"}";
+  bool has_amd_m = false, has_amd = false;
+  char sg[32] = "";
+  check(rw_anisette_check_store_json_body(store_json, strlen(store_json), &has_amd_m, &has_amd) &&
+        has_amd_m && has_amd,
+        "check_store_json_body validates AMD headers");
+  check(rw_anisette_find_json_value(store_json, strlen(store_json), "store_guid", sg, sizeof(sg)) &&
+        strcmp(sg, "A1B2C3D4E5F6") == 0,
+        "parses store_guid from /store JSON");
+}
+
+static void test_download_dispatch_guid_alignment() {
+  check(rw_dd_guids_hex_equal("a1b2c3d4-e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2",
+                              "A1B2C3D4E5F6A1B2C3D4E5F6A1B2C3D4E5F6A1B2"),
+        "guids_hex_equal handles dashes and case (32-hex)");
+  check(!rw_dd_guids_hex_equal("00008110-001234567890ABCD", "A1B2C3D4E5F6"),
+        "24-hex UDID does not equal 12-hex store_guid");
+
+  const char* udid24 = "00008110-001234567890ABCD";
+  const char* sg12 = "A1B2C3D4E5F6";
+  check(strcmp(rw_dd_select_eff_guid("store_guid", udid24, sg12), sg12) == 0,
+        "store_guid source uses 12-hex store_guid instead of 24-hex UDID");
+  check(strcmp(rw_dd_select_eff_guid("win_buy", udid24, sg12), sg12) == 0,
+        "mismatched win_buy source falls back to kbsync 12-hex store_guid");
+
+  const char* udid40_raw = "00112233-445566778899AABBCCDDEEFF00112233";
+  const char* udid40_clean = "00112233445566778899AABBCCDDEEFF00112233";
+  check(strcmp(rw_dd_select_eff_guid("win_buy", udid40_raw, udid40_clean), udid40_raw) == 0,
+        "matching 40-hex win_buy preserves raw formatting");
+  check(strcmp(rw_dd_select_eff_guid("dev_guid", nullptr, udid40_clean), udid40_clean) == 0,
+        "dev_guid without win_buy uses kbsync guid");
+}
+
 int main() {
   test_register_success_cooldown();
   test_storefront_sync();
   test_account_notif_dedup();
   test_commerce_dialog_helpers();
   test_auth_native_429_cooldown();
+  test_diag_helpers();
+  test_auth_native_modes_and_headers();
+  test_auth_native_stat_and_read_ex();
+  test_download_dispatch_guid_alignment();
   if (failures) {
     fprintf(stderr, "storetest: %d failed\n", failures);
     return 1;
@@ -162,3 +388,4 @@ int main() {
   printf("storetest: all ok\n");
   return 0;
 }
+
