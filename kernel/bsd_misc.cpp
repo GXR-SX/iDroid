@@ -46,7 +46,7 @@ T* gp(uint64_t addr) { return reinterpret_cast<T*>(addr); }
 std::atomic<uint64_t> g_next_coalition{100};
 
 // Personas (usermanagerd registers them; others look them up). Kept in the shared arena so
-// every process sees the same set; no process is ever in a persona (PIDINFO/GET: ESRCH).
+// every process sees the same set (defaulting to PERSONA_DEFAULT on iOS, kSystemPersona on watch).
 struct PersonaTable {
   shm::Lock lock;
   uint32_t next_id;

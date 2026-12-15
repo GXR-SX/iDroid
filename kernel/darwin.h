@@ -18,6 +18,7 @@ enum : int {
   ECONNREFUSED_ = 61, ELOOP_ = 62, ENAMETOOLONG_ = 63, ENOTEMPTY_ = 66, ENOLCK_ = 77,
   ENOSYS_ = 78, EOVERFLOW_ = 84, ECANCELED_ = 89, ENOATTR_ = 93, EOPNOTSUPP_ = 102,
   EOWNERDEAD_ = 105,
+  ENOTCAPABLE_ = 107,
 };
 
 // Linux errno -> Darwin errno.

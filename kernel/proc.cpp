@@ -233,7 +233,7 @@ Proc* by_pid(int32_t pid) {
 // posix_spawn's persona attributes (_posix_spawn_persona_info: id, flags, uid, gid): the
 // process enters the persona, with the ids the flags name (POSIX_SPAWN_PERSONA_UID/GID).
 void adopt_persona(Proc& p, const uint32_t* info) {
-  p.persona = info[0];
+  if (info[0] && info[0] != kNoPersona) p.persona = info[0];
   if (info[1] & 0x10000) p.cred.ruid = p.cred.euid = p.cred.svuid = info[2];
   if (info[1] & 0x20000) p.cred.rgid = p.cred.egid = p.cred.svgid = info[3];
 }
@@ -1413,7 +1413,8 @@ uint32_t persona_of_pid(int32_t pid) {
   shm::Hold h(g->lock);
   Proc* p = by_pid(pid);
   if (!p) return kNoPersona;
-  if (p->persona == kNoPersona && identity::watch()) return kSystemPersona;
+  if (p->persona == kNoPersona)
+    return identity::watch() ? kSystemPersona : kDefaultPersona;
   return p->persona;
 }
 

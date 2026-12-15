@@ -161,6 +161,124 @@ int at(int64_t dirfd, uint64_t p, bool follow, char* host_out, char* guest_out =
   return at_path(dirfd, g, follow, host_out, guest_out, no_link_anywhere);
 }
 
+bool append_guest(char* p, size_t* len, const char* c, size_t n) {
+  if (*len + 1 + n + 1 > path::kMax) return false;
+  if (*len == 0 || p[*len - 1] != '/') p[(*len)++] = '/';
+  memcpy(p + *len, c, n);
+  *len += n;
+  p[*len] = 0;
+  return true;
+}
+
+void pop_guest(char* p, size_t* len) {
+  while (*len > 1 && p[*len - 1] != '/') --*len;
+  if (*len > 1) --*len;
+  p[*len] = 0;
+}
+
+bool guest_to_host(const char* guest, char* host_out) {
+  if (strncmp(guest, "/dev/", 5) == 0 || strcmp(guest, "/dev") == 0) {
+    size_t n = strlen(guest);
+    if (n >= path::kMax) return false;
+    memcpy(host_out, guest, n + 1);
+    return true;
+  }
+  const char* root = path::root();
+  size_t rl = path::root_len();
+  size_t n = strlen(guest);
+  if (rl + n + 1 > path::kMax) return false;
+  memcpy(host_out, root, rl);
+  memcpy(host_out + rl, guest, n + 1);
+  return true;
+}
+
+// Resolves `guest` while enforcing FSOPT_RESOLVE_BENEATH relative to `dirfd` (or cwd for AT_FDCWD).
+// Rejects absolute paths, `..` stepping above the starting directory, and absolute symlinks
+// with ENOTCAPABLE (107), matching XNU.
+int resolve_beneath(int64_t dirfd, const char* guest, bool follow_last, bool no_link_anywhere,
+                    char* host_out, char* guest_out = nullptr) {
+  if (!guest) return d::EFAULT_;
+  size_t plen = strlen(guest);
+  if (plen >= path::kMax) return d::ENAMETOOLONG_;
+  if (plen == 0) return d::ENOENT_;
+  if (static_cast<int32_t>(dirfd) != d::AT_FDCWD_) {
+    struct stat ds;
+    if (fstat(static_cast<int>(dirfd), &ds) != 0) return d::EBADF_;
+    if (!S_ISDIR(ds.st_mode)) return d::ENOTDIR_;
+  }
+  if (guest[0] == '/') return d::ENOTCAPABLE_;
+
+  char out[path::kMax], pending[path::kMax], link[path::kMax], tmp[path::kMax];
+  if (static_cast<int32_t>(dirfd) == d::AT_FDCWD_) {
+    const char* c = path::cwd();
+    size_t cl = strlen(c);
+    if (cl >= sizeof out) return d::ENAMETOOLONG_;
+    memcpy(out, c, cl + 1);
+  } else if (int e = fd_guest_path(static_cast<int>(dirfd), out)) {
+    return e;
+  }
+  size_t olen = strlen(out);
+  memcpy(pending, guest, plen + 1);
+
+  size_t depth = 0;
+  int links = 0;
+  size_t pos = 0;
+  while (true) {
+    while (pending[pos] == '/') ++pos;
+    if (!pending[pos]) break;
+    size_t end = pos;
+    while (pending[end] && pending[end] != '/') ++end;
+    size_t n = end - pos;
+    bool last = true;
+    for (size_t k = end; pending[k]; ++k)
+      if (pending[k] != '/') { last = false; break; }
+    if (n == 1 && pending[pos] == '.') {
+      if (!guest_to_host(out, tmp)) return d::ENAMETOOLONG_;
+      struct stat st;
+      if (lstat(tmp, &st) != 0) return d::err(errno);
+      if (!S_ISDIR(st.st_mode)) return d::ENOTDIR_;
+      pos = end;
+      continue;
+    }
+    if (n == 2 && pending[pos] == '.' && pending[pos + 1] == '.') {
+      if (depth == 0) return d::ENOTCAPABLE_;
+      if (!guest_to_host(out, tmp)) return d::ENAMETOOLONG_;
+      struct stat st;
+      if (lstat(tmp, &st) != 0) return d::err(errno);
+      if (!S_ISDIR(st.st_mode)) return d::ENOTDIR_;
+      pop_guest(out, &olen);
+      --depth;
+      pos = end;
+      continue;
+    }
+    size_t saved = olen;
+    if (!append_guest(out, &olen, pending + pos, n)) return d::ENAMETOOLONG_;
+    ++depth;
+    pos = end;
+    if (last && !follow_last) break;
+    if (!guest_to_host(out, tmp)) return d::ENAMETOOLONG_;
+    struct stat st;
+    if (lstat(tmp, &st) != 0) continue;
+    if (!S_ISLNK(st.st_mode)) continue;
+    if (no_link_anywhere || ++links > 32) return d::ELOOP_;
+    ssize_t ln = readlink(tmp, link, sizeof link - 1);
+    if (ln <= 0) continue;
+    link[ln] = 0;
+    if (link[0] == '/') return d::ENOTCAPABLE_;
+    size_t rest = strlen(pending + pos);
+    if (static_cast<size_t>(ln) + rest + 1 >= sizeof pending) return d::ENAMETOOLONG_;
+    memmove(pending + ln, pending + pos, rest + 1);
+    memcpy(pending, link, static_cast<size_t>(ln));
+    pos = 0;
+    olen = saved;
+    out[olen] = 0;
+    --depth;
+  }
+  if (guest_out) memcpy(guest_out, out, olen + 1);
+  if (!guest_to_host(out, host_out)) return d::ENAMETOOLONG_;
+  return 0;
+}
+
 // A path of the guest's as XNU's copyinstr takes it: EFAULT where it cannot be read,
 // ENAMETOOLONG where it does not end within MAXPATHLEN (1024). `out` holds that many bytes.
 constexpr size_t kDarwinPathMax = 1024;
@@ -709,13 +827,8 @@ int xattr_name(const char* darwin_name, char* out, size_t cap) {
 // options (FSOPT_*).
 constexpr uint32_t kCmnSet = 0x51C7FF00u, kCmnVolSet = 0x00006700u, kVolSet = 0x80002000u, kFileSet = 0x20u;
 constexpr uint64_t kAttrMaxBuffer = 8192;
-// Not following a link, which FSOPT_NOFOLLOW and FSOPT_NOFOLLOW_ANY ask for, is done below.
-// The other restriction a lookup can carry - nothing outside the starting directory,
-// FSOPT_RESOLVE_BENEATH - is not one ikernel can keep: a path is resolved to a host path
-// here (path::resolve) and the host then looks that up again for each operation, so what
-// was checked is not held until the file is changed. A call that asks for it is refused
-// before anything is looked at, not answered as if the restriction held.
-constexpr uint64_t kFsoptRestrictedLookup = kFsoptResolveBeneath;
+// FSOPT_NOFOLLOW, FSOPT_NOFOLLOW_ANY, and FSOPT_RESOLVE_BENEATH are enforced during path
+// lookup before opening `held` with O_PATH.
 
 // Whether the caller may write the file, by the guest's owner and mode of it (the host's
 // say nothing: every guest user is the one host user).
@@ -1151,11 +1264,13 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       *out = Sys::ok(static_cast<uint64_t>(k));
       return true;
     }
-    case B_mkdir: case B_mkdirat: {
+    case B_mkdir: case B_mkdirat: case B_mkdir_extended: {
+      // mkdir_extended(path, uid, gid, mode, xsecurity): like open_extended, ACLs and explicit
+      // owners are not kept (a new directory takes its creator's credentials).
       bool isat = n == B_mkdirat;
       if ((e = at(isat ? static_cast<int64_t>(a[0]) : d::AT_FDCWD_, a[isat ? 1 : 0], false, hp))) { *out = Sys::fail(e); return true; }
       if (d::is_macos_sealed_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
-      uint32_t want = static_cast<uint32_t>(a[isat ? 2 : 1]) & 07777;
+      uint32_t want = static_cast<uint32_t>(a[n == B_mkdir_extended ? 3 : isat ? 2 : 1]) & 07777;
       if (mkdir(hp, want | 0700) != 0) { *out = Sys::fail(d::err(errno)); return true; }
       if ((want & 0700) != 0700) d::set_guest_mode(hp, -1, want);
       d::set_owner(hp, -1, proc::cred().euid, proc::cred().egid, true, true);
@@ -1471,8 +1586,13 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       const bool dir_only = len > 0 && gpth[len - 1] == '/';
       const bool follow = dir_only || !(opts & (kFsoptNoFollow | kFsoptNoFollowAny));
       const bool no_links = (opts & kFsoptNoFollowAny) != 0;
-      if ((e = at_path(isat ? static_cast<int64_t>(a[0]) : d::AT_FDCWD_, gpth, follow, hp,
-                       gpath, no_links))) { *out = Sys::fail(e); return true; }
+      const int64_t dfd = isat ? static_cast<int64_t>(a[0]) : d::AT_FDCWD_;
+      if ((opts & kFsoptResolveBeneath)
+              ? (e = resolve_beneath(dfd, gpth, follow, no_links, hp, gpath))
+              : (e = at_path(dfd, gpth, follow, hp, gpath, no_links))) {
+        *out = Sys::fail(e);
+        return true;
+      }
       *out = do_getattrlist(hp, gpath, a[isat ? 2 : 1], a[isat ? 3 : 2], a[isat ? 4 : 3], opts, -1, dir_only);
       return true;
     }
@@ -1495,12 +1615,6 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       bool isat = n == B_setattrlistat;
       int64_t dirfd = isat ? static_cast<int64_t>(a[0]) : d::AT_FDCWD_;
       uint64_t opts = isat ? a[5] : a[4];
-      if (opts & kFsoptRestrictedLookup) {
-        ILOG(kMissing, "%s: lookup options %#llx are not kept", bsd_name(n),
-             static_cast<unsigned long long>(opts & kFsoptRestrictedLookup));
-        *out = Sys::fail(d::ENOTSUP_);
-        return true;
-      }
       char name[kDarwinPathMax];
       if ((e = copy_in_path(a[isat ? 1 : 0], name))) { *out = Sys::fail(e); return true; }
       // A path that ends in a slash names a directory: a link there is followed, and
@@ -1518,7 +1632,12 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       // FSOPT_NOFOLLOW_ANY refuses a link anywhere in the path, not only in the last
       // component: the resolver answers ELOOP for one in the middle.
       const bool no_links = (opts & kFsoptNoFollowAny) != 0;
-      if ((e = at_path(dirfd, name, follow, hp, nullptr, no_links))) { *out = Sys::fail(e); return true; }
+      if ((opts & kFsoptResolveBeneath)
+              ? (e = resolve_beneath(dirfd, name, follow, no_links, hp))
+              : (e = at_path(dirfd, name, follow, hp, nullptr, no_links))) {
+        *out = Sys::fail(e);
+        return true;
+      }
       if (d::is_macos_sealed_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
       // The file itself, held from here to the last change (do_setattrlist).
       int held = open(hp, O_PATH | O_CLOEXEC | (follow ? 0 : O_NOFOLLOW) | (dir_only ? O_DIRECTORY : 0));

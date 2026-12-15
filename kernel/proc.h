@@ -350,12 +350,13 @@ extern int g_nguest_env;
 // added to the environment of every program.
 extern const char* g_panel_env;
 // The persona a process runs in (kNoPersona: none, or no such process): the one it was
-// spawned into, or its parent's. A process no spawn put into one is in none on the phone's
-// root, as this kernel has always answered there, and in the system persona on any other
-// (the watch's): its containermanagerd refuses a client that is in no persona. The one answer
-// for every caller, persona(2) and the task's bank voucher alike.
+// spawned into, or its parent's. A process no spawn put into one runs in the system
+// persona on a watch (containermanagerd refuses a client in none) and in the personal
+// default persona (1000) elsewhere (iOS daemons and apps expect uid 501's persona).
+// The one answer for every caller, persona(2) and the task's bank voucher alike.
 inline constexpr uint32_t kNoPersona = 0xffffffffu;
-inline constexpr uint32_t kSystemPersona = 99;  // PERSONA_SYSTEM_UID
+inline constexpr uint32_t kSystemPersona = 99;     // PERSONA_SYSTEM_UID
+inline constexpr uint32_t kDefaultPersona = 1000;  // PERSONA_DEFAULT
 uint32_t persona_of_pid(int32_t pid);
 // The audit session id (au_asid_t) of this process or another (default 100000).
 int32_t asid();
