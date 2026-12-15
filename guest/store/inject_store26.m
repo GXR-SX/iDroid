@@ -4339,6 +4339,43 @@ hook_fpd_ext_prov_with_id(id self, SEL _cmd, id ident, NSError *__autoreleasing 
 			    ext_cnt, extNames.UTF8String != NULL ? extNames.UTF8String : "",
 			    (extErr != nil && extErr.domain.UTF8String != NULL) ? extErr.domain.UTF8String : "none",
 			    extErr != nil ? (long)extErr.code : 0L);
+			NSFileManager *fm = [NSFileManager defaultManager];
+			NSURL *grpIcloud = [fm containerURLForSecurityApplicationGroupIdentifier:@"group.com.apple.iCloudDrive"];
+			NSURL *grpLocal = [fm containerURLForSecurityApplicationGroupIdentifier:@"group.com.apple.FileProvider.LocalStorage"];
+			id lsGrps = (lsRec != nil && [lsRec respondsToSelector:sel_registerName("groupContainerURLs")])
+			    ? ((id (*)(id, SEL))objc_msgSend)(lsRec, sel_registerName("groupContainerURLs")) : nil;
+			unsigned long ls_grp_cnt = [lsGrps isKindOfClass:[NSDictionary class]]
+			    ? (unsigned long)[(NSDictionary *)lsGrps count] : 0UL;
+			NSMutableString *fpdMethods = [NSMutableString string];
+			const char *k_fpd_classes[2] = { "FPDExtensionManager", "FPDVolume" };
+			for (int ci = 0; ci < 2; ci++) {
+				Class mc = objc_getClass(k_fpd_classes[ci]);
+				if (mc == Nil) continue;
+				unsigned int mcnt = 0;
+				Method *ml = class_copyMethodList(mc, &mcnt);
+				for (unsigned int mi = 0; mi < mcnt; mi++) {
+					const char *sn = sel_getName(method_getName(ml[mi]));
+					if (sn == NULL) continue;
+					if (strstr(sn, "provider") != NULL || strstr(sn, "Provider") != NULL ||
+					    strstr(sn, "domain") != NULL || strstr(sn, "Domain") != NULL ||
+					    strstr(sn, "support") != NULL || strstr(sn, "Support") != NULL ||
+					    strstr(sn, "eligible") != NULL || strstr(sn, "role") != NULL ||
+					    strstr(sn, "Role") != NULL || strstr(sn, "load") != NULL ||
+					    strstr(sn, "Load") != NULL || strstr(sn, "group") != NULL ||
+					    strstr(sn, "Group") != NULL) {
+						if (fpdMethods.length > 0) [fpdMethods appendString:@","];
+						[fpdMethods appendFormat:@"%s.%s", ci == 0 ? "M" : "V", sn];
+						if (fpdMethods.length >= 600) break;
+					}
+				}
+				if (ml != NULL) free(ml);
+			}
+			rw_log("redwood_store[%s]: FPD probe grp icloud=%.96s local=%.96s ls_grps=%lu methods=[%.600s]\n",
+			    g_proc,
+			    (grpIcloud != nil && grpIcloud.path.UTF8String != NULL) ? grpIcloud.path.UTF8String : "nil",
+			    (grpLocal != nil && grpLocal.path.UTF8String != NULL) ? grpLocal.path.UTF8String : "nil",
+			    ls_grp_cnt,
+			    fpdMethods.UTF8String != NULL ? fpdMethods.UTF8String : "");
 		}
 	}
 	return res;
@@ -6167,6 +6204,8 @@ hook_update_sf(id self, SEL _cmd, id account)
 	return nil;
 }
 
+static void rw_format_error_detail(NSError *errObj, char *buf, size_t cap);
+
 static void (*orig_asd_start_purchase)(id, SEL, id, id);
 static void
 hook_asd_start_purchase(id self, SEL _cmd, id purchase, id handler)
@@ -6193,9 +6232,83 @@ hook_asd_start_purchase(id self, SEL _cmd, id purchase, id handler)
 	    ? bidStr.UTF8String : "nil";
 	rw_log("redwood_store[%s]: ASDPurchaseManager startPurchase item=%lld bundle=%s\n",
 	    g_proc, item_id, bundle);
-	if (orig_asd_start_purchase != NULL) {
-		orig_asd_start_purchase(self, _cmd, purchase, handler);
+	id effHandler = handler;
+	if (handler != nil) {
+		void (^origCb)(id, id) = [(void (^)(id, id))handler copy];
+		void (^wrapped)(id, id) = ^(id res, id err) {
+			NSError *errObj = [err isKindOfClass:[NSError class]] ? (NSError *)err : nil;
+			char detail[256] = "";
+			if (errObj != nil) {
+				rw_format_error_detail(errObj, detail, sizeof(detail));
+			}
+			rw_log("redwood_store[%s]: ASDPurchaseManager startPurchase done item=%lld bundle=%s res=%d err=%s:%ld %.140s %s\n",
+			    g_proc, item_id, bundle, res != nil ? 1 : 0,
+			    (errObj != nil && errObj.domain.UTF8String != NULL) ? errObj.domain.UTF8String : "none",
+			    errObj != nil ? (long)errObj.code : 0L,
+			    (errObj != nil && errObj.localizedDescription.UTF8String != NULL) ? errObj.localizedDescription.UTF8String : "",
+			    detail);
+			origCb(res, err);
+		};
+		effHandler = wrapped;
 	}
+	if (orig_asd_start_purchase != NULL) {
+		orig_asd_start_purchase(self, _cmd, purchase, effHandler);
+	}
+}
+
+static id (*orig_ams_perform_purchase)(id, SEL);
+static id
+hook_ams_perform_purchase(id self, SEL _cmd)
+{
+	int has_acct = 0;
+	int is_free = -1;
+	int has_bp = 0;
+	unsigned long long dsid_v = 0ULL;
+	SEL infoSel = sel_registerName("purchaseInfo");
+	id info = (self != nil && [self respondsToSelector:infoSel])
+	    ? ((id (*)(id, SEL))objc_msgSend)(self, infoSel) : nil;
+	if (info != nil) {
+		SEL acctSel = sel_registerName("account");
+		if ([info respondsToSelector:acctSel]) {
+			id acct = ((id (*)(id, SEL))objc_msgSend)(info, acctSel);
+			has_acct = (acct != nil) ? 1 : 0;
+			SEL dsidSel = sel_registerName("ams_DSID");
+			if (acct != nil && [acct respondsToSelector:dsidSel]) {
+				id dv = ((id (*)(id, SEL))objc_msgSend)(acct, dsidSel);
+				if ([dv respondsToSelector:@selector(unsignedLongLongValue)]) {
+					dsid_v = [dv unsignedLongLongValue];
+				}
+			}
+		}
+		SEL freeSel = sel_registerName("isFree");
+		if ([info respondsToSelector:freeSel]) {
+			is_free = ((BOOL (*)(id, SEL))objc_msgSend)(info, freeSel) ? 1 : 0;
+		}
+		SEL bpSel = sel_registerName("buyParams");
+		if ([info respondsToSelector:bpSel]) {
+			has_bp = (((id (*)(id, SEL))objc_msgSend)(info, bpSel) != nil) ? 1 : 0;
+		}
+	}
+	rw_log("redwood_store[%s]: AMSPurchaseTask performPurchase acct=%d dsid=%llu free=%d bp=%d\n",
+	    g_proc, has_acct, dsid_v, is_free, has_bp);
+	id prom = orig_ams_perform_purchase != NULL ? orig_ams_perform_purchase(self, _cmd) : nil;
+	if (prom != nil && [prom respondsToSelector:sel_registerName("addFinishBlock:")]) {
+		void (^finishCb)(id, id) = ^(id res, id err) {
+			NSError *errObj = [err isKindOfClass:[NSError class]] ? (NSError *)err : nil;
+			char detail[256] = "";
+			if (errObj != nil) {
+				rw_format_error_detail(errObj, detail, sizeof(detail));
+			}
+			rw_log("redwood_store[%s]: AMSPurchaseTask done res=%d err=%s:%ld %.140s %s\n",
+			    g_proc, res != nil ? 1 : 0,
+			    (errObj != nil && errObj.domain.UTF8String != NULL) ? errObj.domain.UTF8String : "none",
+			    errObj != nil ? (long)errObj.code : 0L,
+			    (errObj != nil && errObj.localizedDescription.UTF8String != NULL) ? errObj.localizedDescription.UTF8String : "",
+			    detail);
+		};
+		((void (*)(id, SEL, id))objc_msgSend)(prom, sel_registerName("addFinishBlock:"), finishCb);
+	}
+	return prom;
 }
 
 static NSString *rw_anisette_configured_url(void);
@@ -7678,6 +7791,7 @@ install_store_hooks(void)
 		cnt += rw_hook_method("AMSMediaTokenService", "fetchMediaToken", false, (IMP)hook_fetch_media_token, (IMP *)&orig_fetch_media_token) ? 1 : 0;
 		cnt += rw_hook_method("AMSURLResult", "data", false, (IMP)hook_result_data, (IMP *)&orig_result_data) ? 1 : 0;
 		cnt += rw_hook_method("AMSPurchaseRequestEncoder", "encodeRequest", false, (IMP)hook_ams_encode_purchase, (IMP *)&orig_ams_encode_purchase) ? 1 : 0;
+		cnt += rw_hook_method("AMSPurchaseTask", "performPurchase", false, (IMP)hook_ams_perform_purchase, (IMP *)&orig_ams_perform_purchase) ? 1 : 0;
 		if (cnt > 0) {
 			done_ams = true;
 			rw_record_boot_hooks(RW_GRP_AMS, cnt);
