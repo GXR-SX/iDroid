@@ -4297,12 +4297,34 @@ hook_fpd_ext_prov_with_id(id self, SEL _cmd, id ident, NSError *__autoreleasing 
 			}
 			id ap = [self respondsToSelector:sel_registerName("allProviders")]
 			    ? ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("allProviders")) : nil;
-			unsigned long ap_cnt = [ap respondsToSelector:sel_registerName("count")]
-			    ? (unsigned long)((NSUInteger (*)(id, SEL))objc_msgSend)(ap, sel_registerName("count")) : 0UL;
-			rw_log("redwood_store[%s]: FPD probe iCloudExt ls_ok=%d ls_err=%s:%ld allProviders=%lu\n",
+			NSMutableString *apNames = [NSMutableString string];
+			unsigned long ap_cnt = 0UL;
+			if ([ap respondsToSelector:sel_registerName("count")]) {
+				ap_cnt = (unsigned long)((NSUInteger (*)(id, SEL))objc_msgSend)(ap, sel_registerName("count"));
+			}
+			id apList = [ap isKindOfClass:[NSSet class]] ? [(NSSet *)ap allObjects]
+			    : ([ap isKindOfClass:[NSArray class]] ? ap : nil);
+			if ([apList isKindOfClass:[NSArray class]]) {
+				for (id p in (NSArray *)apList) {
+					id pid = [p respondsToSelector:sel_registerName("identifier")]
+					    ? ((id (*)(id, SEL))objc_msgSend)(p, sel_registerName("identifier")) : [p description];
+					if (apNames.length > 0) [apNames appendString:@","];
+					[apNames appendFormat:@"%@", pid];
+				}
+			}
+			Class extCls = objc_getClass("NSExtension");
+			NSError *__autoreleasing extErr = nil;
+			id exts = extCls != Nil ? ((id (*)(id, SEL, id, NSError *__autoreleasing *))objc_msgSend)(
+			    (id)extCls, sel_registerName("extensionsWithMatchingAttributes:error:"),
+			    @{@"NSExtensionPointName": @"com.apple.fileprovider-nonui"}, &extErr) : nil;
+			unsigned long ext_cnt = [exts isKindOfClass:[NSArray class]] ? (unsigned long)[(NSArray *)exts count] : 0UL;
+			rw_log("redwood_store[%s]: FPD probe iCloudExt ls_ok=%d ls_err=%s:%ld allProviders=%lu [%.140s] nsExt=%lu err=%s:%ld\n",
 			    g_proc, lsRec != nil ? 1 : 0,
 			    (lsErr != nil && lsErr.domain.UTF8String != NULL) ? lsErr.domain.UTF8String : "none",
-			    lsErr != nil ? (long)lsErr.code : 0L, ap_cnt);
+			    lsErr != nil ? (long)lsErr.code : 0L, ap_cnt,
+			    apNames.UTF8String != NULL ? apNames.UTF8String : "", ext_cnt,
+			    (extErr != nil && extErr.domain.UTF8String != NULL) ? extErr.domain.UTF8String : "none",
+			    extErr != nil ? (long)extErr.code : 0L);
 		}
 	}
 	return res;
@@ -16783,6 +16805,8 @@ hook_pref_fmd_exit_auth(id self, SEL _cmd)
 	return r;
 }
 
+static NSUInteger g_pref_last_fmip_state = 0;
+
 static void
 hook_pref_fmd_state(id self, SEL _cmd, id completion)
 {
@@ -16796,6 +16820,9 @@ hook_pref_fmd_state(id self, SEL _cmd, id completion)
 	void (^origCb)(NSUInteger, id) = [(void (^)(NSUInteger, id))completion copy];
 	void (^wrapped)(NSUInteger, id) = ^(NSUInteger state, id error) {
 		NSError *errObj = [error isKindOfClass:[NSError class]] ? (NSError *)error : nil;
+		if (errObj == nil) {
+			__atomic_store_n(&g_pref_last_fmip_state, state, __ATOMIC_RELEASE);
+		}
 		rw_log("redwood_store[Preferences]: FMDFMIPManager.fmipState=%lu err=%s:%ld\n",
 		    (unsigned long)state,
 		    errObj != nil && errObj.domain.UTF8String != NULL ? errObj.domain.UTF8String : "none",
@@ -16855,6 +16882,14 @@ hook_pref_signout_fmd(id self, SEL _cmd, id fc, id acct, id completion)
 		    errObj != nil ? (long)errObj.code : 0L,
 		    errObj != nil && errObj.localizedDescription.UTF8String != NULL
 		        ? errObj.localizedDescription.UTF8String : "");
+		NSUInteger fmipSt = __atomic_load_n(&g_pref_last_fmip_state, __ATOMIC_ACQUIRE);
+		if (!ok && (fmipSt == 3u || fmipSt == 4u) && errObj != nil &&
+		    [errObj.domain isEqualToString:@"com.apple.AppleAccount.Error"] && errObj.code == -12) {
+			rw_log("redwood_store[Preferences]: AAUISignOutFlow disableFMD fmipState=%lu err=-12 -> bypass OK\n",
+			    (unsigned long)fmipSt);
+			origCb(YES, nil);
+			return;
+		}
 		origCb(ok, error);
 	};
 	orig_pref_signout_fmd(self, _cmd, fc, acct, wrapped);
