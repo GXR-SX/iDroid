@@ -592,7 +592,7 @@ int main() {
       for (uint8_t b : uuid) if (b != 0) all_zero = false;
       check("SO_NECP_CLIENTUUID set/get succeeds and zeroes", !su.err && !gu.err && ulen == 16 && all_zero);
 
-      // TCP_CONNECTION_INFO / TCP_INFO on connected socket reports tcpi_state == 4 (ESTABLISHED).
+      // TCP_CONNECTION_INFO (112-byte ConnectionInfo) / TCP_INFO on connected socket reports tcpi_state == 4 (ESTABLISHED).
       uint8_t info[120];
       memset(info, 0xFF, sizeof info);
       socklen_t ilen = sizeof info;
@@ -601,7 +601,7 @@ int main() {
       auto gci = call(B_getsockopt, {static_cast<uint64_t>(cfd), kProtoTcp, kTcpConnectionInfo, G(kData), G(kLen)});
       memcpy(info, gmem + kData, sizeof info);
       memcpy(&ilen, gmem + kLen, sizeof ilen);
-      check("getsockopt TCP_CONNECTION_INFO returns ESTABLISHED", !gci.err && ilen == sizeof info && info[0] == 4);
+      check("getsockopt TCP_CONNECTION_INFO returns ESTABLISHED", !gci.err && ilen == 112 && info[0] == 4);
 
       memset(info, 0xFF, sizeof info);
       ilen = sizeof info;
