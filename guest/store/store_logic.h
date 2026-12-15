@@ -158,7 +158,7 @@ rw_acct_notif_should_drop(
 		return false;
 	}
 	const char *eff_type = (type_id != NULL && type_id[0] != '\0') ? type_id : "*";
-	const char *eff_acct = (acct_id != NULL && acct_id[0] != '\0') ? acct_id : "*";
+	const char *eff_acct = (dsid == 0ULL && acct_id != NULL && acct_id[0] != '\0') ? acct_id : "*";
 	const char *eff_sf = (storefront != NULL && storefront[0] != '\0') ? storefront : "*";
 
 	char k_name[96];

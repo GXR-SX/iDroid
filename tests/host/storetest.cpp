@@ -194,6 +194,10 @@ static void test_account_notif_dedup() {
                                    "com.apple.itunesstore", "acct-sf", 10845596798ULL,
                                    "143465-19,29", 6200LL, 15000LL),
         "sf_norm: actual country change 143463 -> 143465 passes immediately");
+  check(rw_acct_notif_should_drop(&sf_norm, true, "ACAccountStoreDidChangeNotification",
+                                  "com.apple.itunesstore", "acct-uuid-other", 10845596798ULL,
+                                  "143465-19,13", 7000LL, 15000LL),
+        "sf_norm: differing acct_id UUID for same dsid/country drops within window");
 }
 
 static void test_commerce_dialog_helpers() {

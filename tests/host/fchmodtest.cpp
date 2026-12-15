@@ -241,6 +241,24 @@ int main() {
     close(cfd);
   }
 
+  {
+    std::string sym_host = data_dir + "/doc.link";
+    int tfd = open(file_host.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0644);
+    if (tfd >= 0) close(tfd);
+    int dir_flags = d::open_flags_to_linux(d::O_RDONLY_ | d::O_SYMLINK_, data_dir.c_str());
+    check((dir_flags & O_PATH) == 0 && (dir_flags & O_NOFOLLOW) != 0,
+          "O_SYMLINK on directory does not set O_PATH");
+    int reg_flags = d::open_flags_to_linux(d::O_RDONLY_ | d::O_SYMLINK_, file_host.c_str());
+    check((reg_flags & O_PATH) == 0 && (reg_flags & O_NOFOLLOW) != 0,
+          "O_SYMLINK on regular file does not set O_PATH");
+    if (symlink(file_host.c_str(), sym_host.c_str()) == 0) {
+      int sym_flags = d::open_flags_to_linux(d::O_RDONLY_ | d::O_SYMLINK_, sym_host.c_str());
+      check((sym_flags & O_PATH) != 0 && (sym_flags & O_NOFOLLOW) != 0,
+            "O_SYMLINK on symlink sets O_PATH|O_NOFOLLOW");
+      unlink(sym_host.c_str());
+    }
+  }
+
   unlink(file_host.c_str());
   rmdir(sys_lib.c_str());
   rmdir(sys_dir.c_str());

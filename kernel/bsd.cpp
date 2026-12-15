@@ -2459,7 +2459,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       // afterwards (fstat, kevent, close), which a plain read-only descriptor answers.
       dflags &= ~d::O_EVTONLY_;
       // The flags are open(2)'s, with O_SYMLINK and O_NOFOLLOW_ANY already among them.
-      const int lflags = d::open_flags_to_linux(dflags);
+      const int base_lflags = d::open_flags_to_linux(dflags);
       // The descriptor is the call's result, and it is answered only if it is the file that was
       // named: the volume it is on and its number in it. A cached path that has since been
       // replaced (the same name, another file) would otherwise hand back the wrong one.
@@ -2469,7 +2469,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       // before the identity below could say it is the wrong one. O_CREAT has nothing to make
       // here in any case - an object number is a file that already exists - so it is dropped
       // and the truncation is the descriptor's own, once the descriptor is known to be right.
-      const int destructive = lflags & (O_TRUNC | O_APPEND);
+      const int destructive = base_lflags & (O_TRUNC | O_APPEND);
       auto try_open = [&](const char* guest, int* err_out, bool* stale_out) -> int {
         *stale_out = false;
         char host[path::kMax];
@@ -2478,6 +2478,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
           *stale_out = (e == d::ENOENT_ || e == d::ENOTDIR_);
           return -1;
         }
+        const int lflags = d::open_flags_to_linux(dflags, host);
         auto path_stale = [&]() {
           struct stat st;
           int rc = (lflags & O_NOFOLLOW) ? lstat(host, &st) : stat(host, &st);

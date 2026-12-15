@@ -82,12 +82,11 @@ int open_flags_to_linux(int d, const char* host_path) {
   if (d & O_DSYNC_) l |= O_DSYNC;
   if (d & O_CLOEXEC_) l |= O_CLOEXEC;
   if (d & O_SYMLINK_) {
-    // O_SYMLINK opens regular files normally. O_PATH would make fremovexattr
-    // fail with EBADF when BrowserEngineKit marks a completed download syncable.
-    // Keep O_NOFOLLOW even if a link replaces the file between lstat and open.
+    // O_SYMLINK opens a symlink itself as O_PATH|O_NOFOLLOW; regular files and directories
+    // must open normally so fchflags, ffsctl, fsetattrlist, f*xattr, and getdents64 work.
     l |= O_NOFOLLOW;
     struct stat st;
-    if (!host_path || lstat(host_path, &st) != 0 || !S_ISREG(st.st_mode)) l |= O_PATH;
+    if (host_path && lstat(host_path, &st) == 0 && S_ISLNK(st.st_mode)) l |= O_PATH;
   }
   return l;
 }
