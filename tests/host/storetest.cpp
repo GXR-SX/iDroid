@@ -371,6 +371,123 @@ static void test_download_dispatch_guid_alignment() {
         "dev_guid without win_buy uses kbsync guid");
 }
 
+static void test_fp_diag_proc_match() {
+  check(rw_fp_diag_proc_match("fileproviderd"), "matches fileproviderd");
+  check(rw_fp_diag_proc_match("LocalStorageFileProvider"), "matches LocalStorageFileProvider");
+  check(rw_fp_diag_proc_match("com.apple.DocumentManager.Service"),
+        "matches com.apple.DocumentManager.Service");
+  check(rw_fp_diag_proc_match("Files"), "matches Files");
+  check(rw_fp_diag_proc_match("iCloudDriveFileProvider"), "matches iCloudDriveFileProvider");
+  check(!rw_fp_diag_proc_match("bird"), "does not match bird as fp_diag_only");
+  check(!rw_fp_diag_proc_match("iCloudDriveFileProvider2"), "requires exact proc name");
+  check(!rw_fp_diag_proc_match(""), "rejects empty proc name");
+  check(!rw_fp_diag_proc_match(nullptr), "rejects null proc name");
+}
+
+static void test_dsid_validation_and_backfill() {
+  check(!rw_dsid_is_valid(0ULL), "dsid 0 invalid");
+  check(!rw_dsid_is_valid(UINT64_MAX), "dsid UINT64_MAX invalid");
+  check(!rw_dsid_is_valid(UINT64_MAX - 1ULL), "dsid UINT64_MAX-1 invalid");
+  check(rw_dsid_is_valid(12345678901ULL), "11-digit dsid valid");
+
+  uint64_t val = 0ULL;
+  check(rw_dsid_parse_strict("12345678901", &val) && val == 12345678901ULL,
+        "parses strict numeric dsid");
+  check(!rw_dsid_parse_strict("0", &val), "rejects zero dsid");
+  check(!rw_dsid_parse_strict("", &val), "rejects empty dsid");
+  check(!rw_dsid_parse_strict(nullptr, &val), "rejects null dsid");
+  check(!rw_dsid_parse_strict(" 12345", &val), "rejects leading space");
+  check(!rw_dsid_parse_strict("12345abc", &val), "rejects trailing alpha");
+  check(!rw_dsid_parse_strict("18446744073709551615", &val), "rejects UINT64_MAX sentinel");
+  check(!rw_dsid_parse_strict("999999999999999999999", &val), "rejects >20 digit overflow");
+
+  bool backfill = false;
+  int src = RW_DSID_SRC_NONE;
+  check(rw_dsid_resolve_candidates(111ULL, 222ULL, 333ULL, 444ULL, &backfill, &src) == 111ULL &&
+        !backfill && src == RW_DSID_SRC_TOP_LEVEL,
+        "existing top-level dsPersonId needs no backfill");
+  check(rw_dsid_resolve_candidates(0ULL, 222ULL, 333ULL, 444ULL, &backfill, &src) == 222ULL &&
+        backfill && src == RW_DSID_SRC_ACCT_INFO_DS_PERSON_ID,
+        "backfills from accountInfo.dsPersonId first");
+  check(rw_dsid_resolve_candidates(0ULL, 0ULL, 333ULL, 444ULL, &backfill, &src) == 333ULL &&
+        backfill && src == RW_DSID_SRC_ACCT_INFO_PERSON_ID,
+        "falls back to accountInfo.personId");
+  check(rw_dsid_resolve_candidates(0ULL, 0ULL, 0ULL, 444ULL, &backfill, &src) == 444ULL &&
+        backfill && src == RW_DSID_SRC_REQ_X_DSID,
+        "falls back to cached request X-DSID");
+  check(rw_dsid_resolve_candidates(0ULL, 0ULL, 0ULL, 0ULL, &backfill, &src) == 0ULL &&
+        !backfill && src == RW_DSID_SRC_NONE,
+        "returns 0 and no backfill when all candidates invalid");
+}
+
+static void test_configurator_gate_and_redirect() {
+  check(rw_auth_native_configurator_allowed(true, false, 0L),
+        "configurator allowed for non-silent password credentialSource=0");
+  check(!rw_auth_native_configurator_allowed(false, false, 0L),
+        "configurator blocked without password");
+  check(!rw_auth_native_configurator_allowed(true, true, 0L),
+        "configurator blocked for silent auth");
+  check(!rw_auth_native_configurator_allowed(true, false, 5L),
+        "configurator blocked for PET credentialSource=5");
+  check(!rw_auth_native_configurator_allowed(true, false, -1L),
+        "configurator blocked when credentialSource missing");
+
+  bool downgraded = false;
+  check(rw_auth_native_resolve_effective_mode(RW_AUTH_NATIVE_CONFIGURATOR, true, false, 0L, &downgraded) ==
+        RW_AUTH_NATIVE_CONFIGURATOR && !downgraded,
+        "resolve_effective_mode keeps configurator when eligible");
+  check(rw_auth_native_resolve_effective_mode(RW_AUTH_NATIVE_CONFIGURATOR, false, false, 5L, &downgraded) ==
+        RW_AUTH_NATIVE_MAC_PET && downgraded,
+        "resolve_effective_mode downgrades PET to mac-pet");
+  check(rw_auth_native_resolve_effective_mode(RW_AUTH_NATIVE_CONFIGURATOR, true, true, 0L, &downgraded) ==
+        RW_AUTH_NATIVE_MAC_PET && downgraded,
+        "resolve_effective_mode downgrades silent auth to mac-pet");
+  check(rw_auth_native_resolve_effective_mode(RW_AUTH_NATIVE_MAC_PET, false, true, 5L, &downgraded) ==
+        RW_AUTH_NATIVE_MAC_PET && !downgraded,
+        "resolve_effective_mode leaves mac-pet untouched");
+
+  check(rw_auth_is_buy_host_ci("buy.itunes.apple.com"), "buy.itunes.apple.com allowed");
+  check(rw_auth_is_buy_host_ci("P25-Buy.iTunes.Apple.Com"), "pod buy host allowed case-insensitively");
+  check(!rw_auth_is_buy_host_ci("p-buy.itunes.apple.com"), "requires pod digits");
+  check(!rw_auth_is_buy_host_ci("evil-buy.itunes.apple.com"), "rejects non-pod prefix");
+
+  check(rw_auth_is_configurator_auth_path("/WebObjects/MZFinance.woa/wa/authenticate/"),
+        "matches authenticate/ path");
+  check(rw_auth_is_configurator_auth_path("/WebObjects/MZFinance.woa/wa/authenticate"),
+        "matches authenticate path without trailing slash");
+  check(!rw_auth_is_configurator_auth_path("/WebObjects/MZFinance.woa/wa/buyProduct"),
+        "rejects buyProduct path");
+
+  check(rw_auth_is_native_auth_path("/auth/v1/native"), "matches /auth/v1/native");
+  check(rw_auth_is_native_auth_path("/auth/v1/native/fast"), "matches /auth/v1/native/fast");
+  check(!rw_auth_is_native_auth_path("/auth/v1/other"), "rejects other auth path");
+
+  check(rw_auth_configurator_redirect_allowed("https://p42-buy.itunes.apple.com/WebObjects/MZFinance.woa/wa/authenticate/"),
+        "allows pod redirect to authenticate/");
+  check(!rw_auth_configurator_redirect_allowed("http://p42-buy.itunes.apple.com/WebObjects/MZFinance.woa/wa/authenticate/"),
+        "rejects non-HTTPS redirect");
+  check(!rw_auth_configurator_redirect_allowed("https://evil.example.com/WebObjects/MZFinance.woa/wa/authenticate/"),
+        "rejects non-Apple redirect host");
+  check(!rw_auth_configurator_redirect_allowed("https://p42-buy.itunes.apple.com/WebObjects/MZFinance.woa/wa/buyProduct"),
+        "rejects unexpected redirect path");
+
+  check(rw_auth_redirect_should_preserve_post(302L, "POST", true,
+            "https://p25-buy.itunes.apple.com/WebObjects/MZFinance.woa/wa/authenticate/"),
+        "302 POST with body preserves POST to pod authenticate/");
+  check(rw_auth_redirect_should_preserve_post(307L, "POST", true,
+            "https://buy.itunes.apple.com/WebObjects/MZFinance.woa/wa/authenticate/"),
+        "307 POST with body preserves POST");
+  check(!rw_auth_redirect_should_preserve_post(200L, "POST", true,
+            "https://p25-buy.itunes.apple.com/WebObjects/MZFinance.woa/wa/authenticate/"),
+        "non-redirect status does not preserve");
+  check(!rw_auth_redirect_should_preserve_post(302L, "GET", true,
+            "https://p25-buy.itunes.apple.com/WebObjects/MZFinance.woa/wa/authenticate/"),
+        "GET does not preserve POST");
+  check(!rw_auth_redirect_should_preserve_post(302L, "POST", false,
+            "https://p25-buy.itunes.apple.com/WebObjects/MZFinance.woa/wa/authenticate/"),
+        "empty body does not preserve POST");
+}
+
 int main() {
   test_register_success_cooldown();
   test_storefront_sync();
@@ -381,6 +498,9 @@ int main() {
   test_auth_native_modes_and_headers();
   test_auth_native_stat_and_read_ex();
   test_download_dispatch_guid_alignment();
+  test_fp_diag_proc_match();
+  test_dsid_validation_and_backfill();
+  test_configurator_gate_and_redirect();
   if (failures) {
     fprintf(stderr, "storetest: %d failed\n", failures);
     return 1;

@@ -497,6 +497,260 @@ rw_dd_select_eff_guid(const char *guid_src, const char *win_buy_guid_raw, const 
 	return (kbsync_guid != NULL && kbsync_guid[0] != '\0') ? kbsync_guid : "";
 }
 
+static inline bool
+rw_fp_diag_proc_match(const char *proc)
+{
+	if (proc == NULL || proc[0] == '\0') {
+		return false;
+	}
+	return strcmp(proc, "fileproviderd") == 0 ||
+	       strcmp(proc, "LocalStorageFileProvider") == 0 ||
+	       strcmp(proc, "com.apple.DocumentManager.Service") == 0 ||
+	       strcmp(proc, "Files") == 0 ||
+	       strcmp(proc, "iCloudDriveFileProvider") == 0;
+}
+
+typedef enum {
+	RW_DSID_SRC_NONE = -1,
+	RW_DSID_SRC_TOP_LEVEL = 0,
+	RW_DSID_SRC_ACCT_INFO_DS_PERSON_ID = 1,
+	RW_DSID_SRC_ACCT_INFO_PERSON_ID = 2,
+	RW_DSID_SRC_REQ_X_DSID = 3,
+} rw_dsid_source_t;
+
+static inline bool
+rw_dsid_is_valid(uint64_t dsid)
+{
+	return dsid > 0ULL && dsid != UINT64_MAX && dsid != (UINT64_MAX - 1ULL);
+}
+
+static inline bool
+rw_dsid_parse_strict(const char *s, uint64_t *out)
+{
+	if (out != NULL) {
+		*out = 0ULL;
+	}
+	if (s == NULL || s[0] < '0' || s[0] > '9') {
+		return false;
+	}
+	uint64_t val = 0ULL;
+	for (size_t i = 0u; s[i] != '\0'; i++) {
+		unsigned char c = (unsigned char)s[i];
+		if (i >= 20u || c < '0' || c > '9') {
+			return false;
+		}
+		uint64_t d = (uint64_t)(c - '0');
+		if (val > (UINT64_MAX - d) / 10ULL) {
+			return false;
+		}
+		val = val * 10ULL + d;
+	}
+	if (!rw_dsid_is_valid(val)) {
+		return false;
+	}
+	if (out != NULL) {
+		*out = val;
+	}
+	return true;
+}
+
+static inline uint64_t
+rw_dsid_resolve_candidates(
+    uint64_t top_dsid,
+    uint64_t acct_info_ds_person_id,
+    uint64_t acct_info_person_id,
+    uint64_t req_x_dsid,
+    bool *needs_backfill_out,
+    int *source_out)
+{
+	if (needs_backfill_out != NULL) {
+		*needs_backfill_out = false;
+	}
+	if (source_out != NULL) {
+		*source_out = (int)RW_DSID_SRC_NONE;
+	}
+	if (rw_dsid_is_valid(top_dsid)) {
+		if (source_out != NULL) {
+			*source_out = (int)RW_DSID_SRC_TOP_LEVEL;
+		}
+		return top_dsid;
+	}
+	if (rw_dsid_is_valid(acct_info_ds_person_id)) {
+		if (needs_backfill_out != NULL) {
+			*needs_backfill_out = true;
+		}
+		if (source_out != NULL) {
+			*source_out = (int)RW_DSID_SRC_ACCT_INFO_DS_PERSON_ID;
+		}
+		return acct_info_ds_person_id;
+	}
+	if (rw_dsid_is_valid(acct_info_person_id)) {
+		if (needs_backfill_out != NULL) {
+			*needs_backfill_out = true;
+		}
+		if (source_out != NULL) {
+			*source_out = (int)RW_DSID_SRC_ACCT_INFO_PERSON_ID;
+		}
+		return acct_info_person_id;
+	}
+	if (rw_dsid_is_valid(req_x_dsid)) {
+		if (needs_backfill_out != NULL) {
+			*needs_backfill_out = true;
+		}
+		if (source_out != NULL) {
+			*source_out = (int)RW_DSID_SRC_REQ_X_DSID;
+		}
+		return req_x_dsid;
+	}
+	return 0ULL;
+}
+
+static inline bool
+rw_auth_native_configurator_allowed(bool has_password, bool is_silent, long cred_source)
+{
+	return has_password && !is_silent && cred_source == 0L;
+}
+
+/*
+ * Mode values match rw_auth_native_mode_t (3=mac-pet, 4=configurator).
+ * Configurator MZFinance.woa/wa/authenticate/ only accepts credentialSource=0
+ * non-silent password requests; PET (credentialSource=5) or silent auth falls
+ * back to mac-pet so ADI headers and PET payloads are not stripped.
+ */
+static inline int
+rw_auth_native_resolve_effective_mode(
+    int mode,
+    bool has_password,
+    bool is_silent,
+    long cred_source,
+    bool *downgraded_out)
+{
+	if (downgraded_out != NULL) {
+		*downgraded_out = false;
+	}
+	if (mode == 4 && !rw_auth_native_configurator_allowed(has_password, is_silent, cred_source)) {
+		if (downgraded_out != NULL) {
+			*downgraded_out = true;
+		}
+		return 3;
+	}
+	return mode;
+}
+
+static inline bool
+rw_auth_is_buy_host_ci(const char *host)
+{
+	if (host == NULL || host[0] == '\0') {
+		return false;
+	}
+	if (rw_store_str_eq_ci(host, "buy.itunes.apple.com")) {
+		return true;
+	}
+	if (rw_store_ascii_tolower((unsigned char)host[0]) != 'p') {
+		return false;
+	}
+	size_t i = 1u;
+	size_t digits = 0u;
+	while (host[i] >= '0' && host[i] <= '9') {
+		digits++;
+		if (digits > 4u) {
+			return false;
+		}
+		i++;
+	}
+	return digits >= 1u && rw_store_str_eq_ci(host + i, "-buy.itunes.apple.com");
+}
+
+static inline bool
+rw_auth_is_configurator_auth_path(const char *path)
+{
+	if (path == NULL) {
+		return false;
+	}
+	return strcmp(path, "/WebObjects/MZFinance.woa/wa/authenticate/") == 0 ||
+	       strcmp(path, "/WebObjects/MZFinance.woa/wa/authenticate") == 0;
+}
+
+static inline bool
+rw_auth_is_native_auth_path(const char *path)
+{
+	if (path == NULL) {
+		return false;
+	}
+	return strcmp(path, "/auth/v1/native") == 0 ||
+	       strcmp(path, "/auth/v1/native/fast") == 0;
+}
+
+static inline bool
+rw_auth_configurator_redirect_allowed(const char *url)
+{
+	if (url == NULL || !rw_store_has_prefix_ci(url, "https://")) {
+		return false;
+	}
+	size_t len = strlen(url);
+	if (len <= 12u || len > 2048u) {
+		return false;
+	}
+	for (size_t i = 0u; i < len; i++) {
+		unsigned char c = (unsigned char)url[i];
+		if (c <= 0x20u || c >= 0x7fu || c == '\\' || c == '#') {
+			return false;
+		}
+	}
+	const char *h0 = url + 8u;
+	const char *h1 = h0;
+	while (*h1 != '\0' && *h1 != '/' && *h1 != '?') {
+		unsigned char c = (unsigned char)*h1;
+		if (c == '@' || c == ':' || c == '%') {
+			return false;
+		}
+		h1++;
+	}
+	size_t hlen = (size_t)(h1 - h0);
+	if (hlen == 0u || hlen >= 128u || *h1 != '/') {
+		return false;
+	}
+	char host[128];
+	memcpy(host, h0, hlen);
+	host[hlen] = '\0';
+	if (!rw_auth_is_buy_host_ci(host)) {
+		return false;
+	}
+	const char *p0 = h1;
+	const char *p1 = p0;
+	while (*p1 != '\0' && *p1 != '?') {
+		if (*p1 == '%') {
+			return false;
+		}
+		p1++;
+	}
+	size_t plen = (size_t)(p1 - p0);
+	if (plen == 0u || plen >= 128u) {
+		return false;
+	}
+	char path[128];
+	memcpy(path, p0, plen);
+	path[plen] = '\0';
+	return rw_auth_is_configurator_auth_path(path);
+}
+
+static inline bool
+rw_auth_redirect_should_preserve_post(
+    long http_status,
+    const char *orig_method,
+    bool has_body,
+    const char *new_url)
+{
+	if (http_status != 301L && http_status != 302L && http_status != 303L &&
+	    http_status != 307L && http_status != 308L) {
+		return false;
+	}
+	if (!has_body || !rw_store_str_eq_ci(orig_method, "POST")) {
+		return false;
+	}
+	return rw_auth_configurator_redirect_allowed(new_url);
+}
+
 #ifdef __cplusplus
 }
 #endif
