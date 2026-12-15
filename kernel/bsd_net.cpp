@@ -1360,6 +1360,7 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
       case kSoNetServiceType:
       case 0x1117:
       case kSoNetSvcMarkingLevel:
+      case 0x1137:
       case kSoNoWakeFromSleep:
       case kSoNoApnFallbk:
         if (!get) return Sys::ok();

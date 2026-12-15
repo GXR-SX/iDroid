@@ -390,7 +390,15 @@ rw_image_base_wants_rehook(bool is_passd, bool is_preferences, const char *base)
 	}
 	if (is_preferences) {
 		return strcmp(base, "AppleAccount") == 0 ||
-		    strcmp(base, "AuthKit") == 0;
+		    strcmp(base, "AuthKit") == 0 ||
+		    strcmp(base, "AppleAccountUI") == 0 ||
+		    strcmp(base, "AppleAccountSettings") == 0 ||
+		    strcmp(base, "AppleIDSettings") == 0 ||
+		    strcmp(base, "AccountsUI") == 0 ||
+		    strcmp(base, "FindMyDevice") == 0 ||
+		    strcmp(base, "ManagedConfiguration") == 0 ||
+		    strcmp(base, "Preferences") == 0 ||
+		    strcmp(base, "Network") == 0;
 	}
 	return strcmp(base, "NetworkServiceProxy") == 0 ||
 	    strcmp(base, "AppleMediaServices") == 0 ||
@@ -408,7 +416,9 @@ rw_image_base_wants_rehook(bool is_passd, bool is_preferences, const char *base)
 	    strcmp(base, "iTunesStore") == 0 ||
 	    strcmp(base, "FileProvider") == 0 ||
 	    strcmp(base, "FileProviderDaemon") == 0 ||
-	    strcmp(base, "DocumentManager") == 0;
+	    strcmp(base, "DocumentManager") == 0 ||
+	    strcmp(base, "CoreServices") == 0 ||
+	    strcmp(base, "PlugInKit") == 0;
 }
 
 /*
@@ -4143,12 +4153,195 @@ hook_fp_get_domains(id self, SEL _cmd, id completion)
 
 static volatile int g_fpd_all_done = 0;
 static void rw_install_nserror_diag_hooks(void);
+static void rw_format_caller_frame(void *retaddr, char *out, size_t cap);
+
+static id (*orig_fp_pd_begin_mon)(id, SEL, id);
+static void (*orig_fp_pd_domain_with_id)(id, SEL, id, id);
+static void (*orig_fp_pd_fetch_url)(id, SEL, id, id);
+static id (*orig_fpd_ext_prov_with_id)(id, SEL, id, NSError *__autoreleasing *);
+static id (*orig_fpd_ext_dom_with_id)(id, SEL, id, NSError *__autoreleasing *);
+static void (*orig_fp_add_domain)(id, SEL, id, id);
+typedef id (*rw_ls_ext_init_fn_t)(__attribute__((ns_consumed)) id, SEL, id, NSError *__autoreleasing *)
+    __attribute__((ns_returns_retained));
+static rw_ls_ext_init_fn_t orig_ls_ext_init_bid = NULL;
+static uint32_t g_fp_ext_diag_cnt = 0u;
+
+static void
+rw_fp_log_err(const char *tag, const char *subj, id obj, NSError *err)
+{
+	if (__atomic_fetch_add(&g_fp_ext_diag_cnt, 1u, __ATOMIC_RELAXED) >= 64u) {
+		return;
+	}
+	const char *ed = (err != nil && err.domain.UTF8String != NULL) ? err.domain.UTF8String : "none";
+	long ec = err != nil ? (long)err.code : 0L;
+	const char *el = (err != nil && err.localizedDescription.UTF8String != NULL)
+	    ? err.localizedDescription.UTF8String : "";
+	rw_log("redwood_store[%s]: %s subj=%.100s ok=%d err=%s:%ld %.120s\n",
+	    g_proc, tag, subj != NULL ? subj : "(null)", obj != nil ? 1 : 0, ed, ec, el);
+}
+
+static id
+hook_fp_pd_begin_mon(id self, SEL _cmd, id handler)
+{
+	if (orig_fp_pd_begin_mon == NULL) {
+		return nil;
+	}
+	if (handler == nil) {
+		return orig_fp_pd_begin_mon(self, _cmd, handler);
+	}
+	void (^origCb)(id, id) = [(void (^)(id, id))handler copy];
+	void (^wrapped)(id, id) = ^(id domainsByID, id error) {
+		if (__atomic_fetch_add(&g_fp_ext_diag_cnt, 1u, __ATOMIC_RELAXED) < 64u) {
+			NSDictionary *dict = [domainsByID isKindOfClass:[NSDictionary class]]
+			    ? (NSDictionary *)domainsByID : nil;
+			NSError *errObj = [error isKindOfClass:[NSError class]] ? (NSError *)error : nil;
+			NSMutableString *keys = [NSMutableString string];
+			if (dict != nil) {
+				NSArray *allK = [dict allKeys];
+				NSUInteger lim = allK.count < 8u ? allK.count : 8u;
+				for (NSUInteger i = 0u; i < lim; i++) {
+					if (i > 0u) [keys appendString:@","];
+					[keys appendFormat:@"%@", allK[i]];
+				}
+			}
+			rw_log("redwood_store[%s]: FPProviderDomain monitor cnt=%lu keys=[%.140s] err=%s:%ld\n",
+			    g_proc, (unsigned long)(dict != nil ? dict.count : 0u),
+			    keys.UTF8String != NULL ? keys.UTF8String : "",
+			    errObj != nil && errObj.domain.UTF8String != NULL ? errObj.domain.UTF8String : "none",
+			    errObj != nil ? (long)errObj.code : 0L);
+		}
+		origCb(domainsByID, error);
+	};
+	return orig_fp_pd_begin_mon(self, _cmd, wrapped);
+}
+
+static void
+hook_fp_pd_domain_with_id(id self, SEL _cmd, id domainID, id completion)
+{
+	if (orig_fp_pd_domain_with_id == NULL) {
+		return;
+	}
+	if (completion == nil) {
+		orig_fp_pd_domain_with_id(self, _cmd, domainID, completion);
+		return;
+	}
+	NSString *dstr = [domainID description];
+	void (^origCb)(id, id) = [(void (^)(id, id))completion copy];
+	void (^wrapped)(id, id) = ^(id dom, id error) {
+		NSError *errObj = [error isKindOfClass:[NSError class]] ? (NSError *)error : nil;
+		rw_fp_log_err("FPProviderDomain.domainWithID",
+		    dstr.UTF8String != NULL ? dstr.UTF8String : "?", dom, errObj);
+		origCb(dom, error);
+	};
+	orig_fp_pd_domain_with_id(self, _cmd, domainID, wrapped);
+}
+
+static void
+hook_fp_pd_fetch_url(id self, SEL _cmd, id url, id completion)
+{
+	if (orig_fp_pd_fetch_url == NULL) {
+		return;
+	}
+	if (completion == nil) {
+		orig_fp_pd_fetch_url(self, _cmd, url, completion);
+		return;
+	}
+	NSString *ustr = [url isKindOfClass:[NSURL class]] ? [(NSURL *)url path] : [url description];
+	void (^origCb)(id, id) = [(void (^)(id, id))completion copy];
+	void (^wrapped)(id, id) = ^(id dom, id error) {
+		NSError *errObj = [error isKindOfClass:[NSError class]] ? (NSError *)error : nil;
+		rw_fp_log_err("FPProviderDomain.fetchURL",
+		    ustr.UTF8String != NULL ? ustr.UTF8String : "?", dom, errObj);
+		origCb(dom, error);
+	};
+	orig_fp_pd_fetch_url(self, _cmd, url, wrapped);
+}
+
+static id
+hook_fpd_ext_prov_with_id(id self, SEL _cmd, id ident, NSError *__autoreleasing *out_err)
+{
+	if (orig_fpd_ext_prov_with_id == NULL) {
+		return nil;
+	}
+	NSError *__autoreleasing localErr = nil;
+	id res = orig_fpd_ext_prov_with_id(self, _cmd, ident, out_err != NULL ? out_err : &localErr);
+	NSError *effErr = (out_err != NULL) ? *out_err : localErr;
+	const char *s = [ident isKindOfClass:[NSString class]] ? [(NSString *)ident UTF8String] : NULL;
+	if (res == nil || effErr != nil ||
+	    (s != NULL && (strstr(s, "LocalStorage") != NULL || strstr(s, "CloudDocs") != NULL))) {
+		rw_fp_log_err("FPDExtensionManager.providerWithID", s, res, effErr);
+	}
+	return res;
+}
+
+static id
+hook_fpd_ext_dom_with_id(id self, SEL _cmd, id ident, NSError *__autoreleasing *out_err)
+{
+	if (orig_fpd_ext_dom_with_id == NULL) {
+		return nil;
+	}
+	NSError *__autoreleasing localErr = nil;
+	id res = orig_fpd_ext_dom_with_id(self, _cmd, ident, out_err != NULL ? out_err : &localErr);
+	NSError *effErr = (out_err != NULL) ? *out_err : localErr;
+	const char *s = [ident isKindOfClass:[NSString class]] ? [(NSString *)ident UTF8String] : NULL;
+	if (res == nil || effErr != nil ||
+	    (s != NULL && (strstr(s, "LocalStorage") != NULL || strstr(s, "CloudDocs") != NULL))) {
+		rw_fp_log_err("FPDExtensionManager.domainForID", s, res, effErr);
+	}
+	return res;
+}
+
+static void
+hook_fp_add_domain(id self, SEL _cmd, id domain, id completion)
+{
+	if (orig_fp_add_domain == NULL) {
+		return;
+	}
+	if (completion == nil) {
+		orig_fp_add_domain(self, _cmd, domain, completion);
+		return;
+	}
+	NSString *ident = [domain respondsToSelector:sel_registerName("identifier")]
+	    ? [[domain valueForKey:@"identifier"] description] : [domain description];
+	void (^origCb)(id) = [(void (^)(id))completion copy];
+	void (^wrapped)(id) = ^(id error) {
+		NSError *errObj = [error isKindOfClass:[NSError class]] ? (NSError *)error : nil;
+		rw_fp_log_err("NSFileProviderManager.addDomain",
+		    ident.UTF8String != NULL ? ident.UTF8String : "?", errObj == nil ? domain : nil, errObj);
+		origCb(error);
+	};
+	orig_fp_add_domain(self, _cmd, domain, wrapped);
+}
+
+__attribute__((ns_returns_retained))
+static id
+hook_ls_ext_init_bid(__attribute__((ns_consumed)) id self, SEL _cmd,
+    id bundleID, NSError *__autoreleasing *out_err)
+{
+	rw_ls_ext_init_fn_t orig = orig_ls_ext_init_bid;
+	if (orig == NULL) {
+		return nil;
+	}
+	NSError *__autoreleasing localErr = nil;
+	id res = orig(self, _cmd, bundleID, out_err != NULL ? out_err : &localErr);
+	NSError *effErr = (out_err != NULL) ? *out_err : localErr;
+	const char *s = [bundleID isKindOfClass:[NSString class]] ? [(NSString *)bundleID UTF8String] : NULL;
+	if (effErr != nil ||
+	    (s != NULL && (strstr(s, "FileProvider") != NULL ||
+	     strstr(s, "CloudDocs") != NULL || strstr(s, "LocalStorage") != NULL))) {
+		rw_fp_log_err("LSAppExtRecord.initBID", s, res, effErr);
+	}
+	return res;
+}
 
 static void
 rw_install_fpd_hooks(void)
 {
 	static bool done_fpd = false;
 	static bool done_fpm = false;
+	static bool done_fp_pd = false;
+	static bool done_fpd_ext = false;
+	static bool done_ls_ext = false;
 	if (!g_is_fp_diag_only) {
 		return;
 	}
@@ -4164,16 +4357,51 @@ rw_install_fpd_hooks(void)
 			rw_log("redwood_store[%s]: FPDVolume hooks armed (%d)\n", g_proc, cnt);
 		}
 	}
+	if (!done_fpd_ext && objc_getClass("FPDExtensionManager") != Nil) {
+		int cnt = 0;
+		cnt += rw_hook_method("FPDExtensionManager", "providerWithIdentifier:reason:", false,
+		    (IMP)hook_fpd_ext_prov_with_id, (IMP *)&orig_fpd_ext_prov_with_id) ? 1 : 0;
+		cnt += rw_hook_method("FPDExtensionManager", "domainForIdentifier:reason:", false,
+		    (IMP)hook_fpd_ext_dom_with_id, (IMP *)&orig_fpd_ext_dom_with_id) ? 1 : 0;
+		if (cnt > 0) {
+			done_fpd_ext = true;
+			rw_log("redwood_store[%s]: FPDExtensionManager hooks armed (%d)\n", g_proc, cnt);
+		}
+	}
 	if (!done_fpm && objc_getClass("NSFileProviderManager") != Nil) {
-		if (rw_hook_method("NSFileProviderManager", "getDomainsWithCompletionHandler:", true,
-		        (IMP)hook_fp_get_domains, (IMP *)&orig_fp_get_domains)) {
+		int cnt = 0;
+		cnt += rw_hook_method("NSFileProviderManager", "getDomainsWithCompletionHandler:", true,
+		    (IMP)hook_fp_get_domains, (IMP *)&orig_fp_get_domains) ? 1 : 0;
+		cnt += rw_hook_method("NSFileProviderManager", "addDomain:completionHandler:", true,
+		    (IMP)hook_fp_add_domain, (IMP *)&orig_fp_add_domain) ? 1 : 0;
+		if (cnt > 0) {
 			done_fpm = true;
-			rw_log("redwood_store[%s]: NSFileProviderManager getDomains diag armed\n", g_proc);
+			rw_log("redwood_store[%s]: NSFileProviderManager diag armed (%d)\n", g_proc, cnt);
+		}
+	}
+	if (!done_fp_pd && objc_getClass("FPProviderDomain") != Nil) {
+		int cnt = 0;
+		cnt += rw_hook_method("FPProviderDomain", "beginMonitoringProviderDomainChangesWithHandler:", true,
+		    (IMP)hook_fp_pd_begin_mon, (IMP *)&orig_fp_pd_begin_mon) ? 1 : 0;
+		cnt += rw_hook_method("FPProviderDomain", "domainWithID:completionHandler:", true,
+		    (IMP)hook_fp_pd_domain_with_id, (IMP *)&orig_fp_pd_domain_with_id) ? 1 : 0;
+		cnt += rw_hook_method("FPProviderDomain", "fetchDomainForURL:completionHandler:", true,
+		    (IMP)hook_fp_pd_fetch_url, (IMP *)&orig_fp_pd_fetch_url) ? 1 : 0;
+		if (cnt > 0) {
+			done_fp_pd = true;
+			rw_log("redwood_store[%s]: FPProviderDomain diag armed (%d)\n", g_proc, cnt);
+		}
+	}
+	if (!done_ls_ext && objc_getClass("LSApplicationExtensionRecord") != Nil) {
+		if (rw_hook_method("LSApplicationExtensionRecord", "initWithBundleIdentifier:error:", false,
+		        (IMP)hook_ls_ext_init_bid, (IMP *)&orig_ls_ext_init_bid)) {
+			done_ls_ext = true;
+			rw_log("redwood_store[%s]: LSApplicationExtensionRecord diag armed\n", g_proc);
 		}
 	}
 	bool need_fpd = (strcmp(g_proc, "fileproviderd") == 0 ||
 	    strcmp(g_proc, "LocalStorageFileProvider") == 0);
-	if (done_fpm && (!need_fpd || done_fpd)) {
+	if (done_fpm && done_fp_pd && done_ls_ext && (!need_fpd || (done_fpd && done_fpd_ext))) {
 		__atomic_store_n(&g_fpd_all_done, 1, __ATOMIC_RELEASE);
 	}
 }
@@ -16198,16 +16426,20 @@ _Static_assert(RW_STORE_MH_MAGIC_64 == MH_MAGIC_64 &&
     RW_STORE_MIN_DYLIB_NAME_OFF == sizeof(struct dylib_command),
     "Mach-O 64/dylib_command constants mismatch");
 
+static volatile int g_pref_ui_diag_done = 0;
+
 static bool
 rw_store_hooks_complete_for_proc(void)
 {
 	if (g_is_fp_diag_only) {
 		return __atomic_load_n(&g_fpd_all_done, __ATOMIC_ACQUIRE) != 0;
 	}
+	bool pref_done = __atomic_load_n(&g_pref_all_done, __ATOMIC_ACQUIRE) != 0 &&
+	    __atomic_load_n(&g_pref_ui_diag_done, __ATOMIC_ACQUIRE) != 0;
 	return !rw_store_should_register_late_hooks_w22(
 	    g_is_passd, g_is_preferences, g_is_akd, g_is_fp_guard_only,
 	    __atomic_load_n(&g_passd_all_done, __ATOMIC_ACQUIRE) != 0,
-	    __atomic_load_n(&g_pref_all_done, __ATOMIC_ACQUIRE) != 0,
+	    pref_done,
 	    __atomic_load_n(&g_akd_all_done, __ATOMIC_ACQUIRE) != 0,
 	    __atomic_load_n(&g_fp_guard_only_all_done, __ATOMIC_ACQUIRE) != 0);
 }
@@ -16340,6 +16572,19 @@ typedef int (*rw_nw_path_status_fn_t)(void *path);
 static rw_sc_reach_flags_fn_t orig_pref_sc_reach_flags = NULL;
 static rw_nw_path_status_fn_t orig_pref_nw_path_status = NULL;
 static uint32_t g_pref_reach_log_cnt = 0u;
+static uint32_t g_pref_spec_log_cnt = 0u;
+
+static NSInteger (*orig_pref_nwpath_status)(id, SEL);
+static BOOL (*orig_pref_ak_net_reach)(id, SEL);
+static BOOL (*orig_pref_mc_acct_mod)(id, SEL);
+static int (*orig_pref_mc_eff_bool)(id, SEL, id);
+static BOOL (*orig_pref_fmd_lost)(id, SEL);
+static BOOL (*orig_pref_fmd_exit_auth)(id, SEL);
+static void (*orig_pref_fmd_state)(id, SEL, id);
+static void (*orig_pref_spec_set_prop)(id, SEL, id, id);
+static void (*orig_pref_signout_vdl)(id, SEL);
+static void (*orig_pref_signout_fmd)(id, SEL, id, id, id);
+static void (*orig_pref_signout_acct)(id, SEL, id, id, id);
 
 static Boolean
 hook_pref_sc_reach_flags(void *target, uint32_t *flags)
@@ -16370,10 +16615,189 @@ hook_pref_nw_path_status(void *path)
 	return st;
 }
 
+static NSInteger
+hook_pref_nwpath_status(id self, SEL _cmd)
+{
+	NSInteger st = orig_pref_nwpath_status != NULL ? orig_pref_nwpath_status(self, _cmd) : 0;
+	if (__atomic_fetch_add(&g_pref_reach_log_cnt, 1u, __ATOMIC_RELAXED) < 32u) {
+		char caller[128] = "unknown";
+		rw_format_caller_frame(__builtin_return_address(0), caller, sizeof(caller));
+		rw_log("redwood_store[Preferences]: NWPath.status=%ld caller=%s\n", (long)st, caller);
+	}
+	return st;
+}
+
+static BOOL
+hook_pref_ak_net_reach(id self, SEL _cmd)
+{
+	BOOL r = orig_pref_ak_net_reach != NULL ? orig_pref_ak_net_reach(self, _cmd) : NO;
+	if (__atomic_fetch_add(&g_pref_reach_log_cnt, 1u, __ATOMIC_RELAXED) < 32u) {
+		char caller[128] = "unknown";
+		rw_format_caller_frame(__builtin_return_address(0), caller, sizeof(caller));
+		rw_log("redwood_store[Preferences]: AKNetworkObserver.isNetworkReachable=%d caller=%s\n",
+		    r ? 1 : 0, caller);
+	}
+	return r;
+}
+
+static BOOL
+hook_pref_mc_acct_mod(id self, SEL _cmd)
+{
+	BOOL r = orig_pref_mc_acct_mod != NULL ? orig_pref_mc_acct_mod(self, _cmd) : YES;
+	if (__atomic_fetch_add(&g_pref_reach_log_cnt, 1u, __ATOMIC_RELAXED) < 32u) {
+		char caller[128] = "unknown";
+		rw_format_caller_frame(__builtin_return_address(0), caller, sizeof(caller));
+		rw_log("redwood_store[Preferences]: MCProfileConnection.isAccountModificationAllowed=%d caller=%s\n",
+		    r ? 1 : 0, caller);
+	}
+	return r;
+}
+
+static int
+hook_pref_mc_eff_bool(id self, SEL _cmd, id setting)
+{
+	int r = orig_pref_mc_eff_bool != NULL ? orig_pref_mc_eff_bool(self, _cmd, setting) : 0;
+	const char *s = [setting isKindOfClass:[NSString class]] ? [(NSString *)setting UTF8String] : NULL;
+	if (s != NULL && (strstr(s, "Account") != NULL || strstr(s, "account") != NULL ||
+	    strstr(s, "FindMy") != NULL || strstr(s, "Cloud") != NULL) &&
+	    __atomic_fetch_add(&g_pref_reach_log_cnt, 1u, __ATOMIC_RELAXED) < 40u) {
+		rw_log("redwood_store[Preferences]: MC effectiveBool(%s)=%d\n", s, r);
+	}
+	return r;
+}
+
+static BOOL
+hook_pref_fmd_lost(id self, SEL _cmd)
+{
+	BOOL r = orig_pref_fmd_lost != NULL ? orig_pref_fmd_lost(self, _cmd) : NO;
+	if (__atomic_fetch_add(&g_pref_reach_log_cnt, 1u, __ATOMIC_RELAXED) < 40u) {
+		rw_log("redwood_store[Preferences]: FMDFMIPManager.isLostModeActive=%d\n", r ? 1 : 0);
+	}
+	return r;
+}
+
+static BOOL
+hook_pref_fmd_exit_auth(id self, SEL _cmd)
+{
+	BOOL r = orig_pref_fmd_exit_auth != NULL ? orig_pref_fmd_exit_auth(self, _cmd) : NO;
+	if (__atomic_fetch_add(&g_pref_reach_log_cnt, 1u, __ATOMIC_RELAXED) < 40u) {
+		rw_log("redwood_store[Preferences]: FMDFMIPManager.needsLostModeExitAuth=%d\n", r ? 1 : 0);
+	}
+	return r;
+}
+
+static void
+hook_pref_fmd_state(id self, SEL _cmd, id completion)
+{
+	if (orig_pref_fmd_state == NULL) {
+		return;
+	}
+	if (completion == nil) {
+		orig_pref_fmd_state(self, _cmd, completion);
+		return;
+	}
+	void (^origCb)(NSUInteger, id) = [(void (^)(NSUInteger, id))completion copy];
+	void (^wrapped)(NSUInteger, id) = ^(NSUInteger state, id error) {
+		NSError *errObj = [error isKindOfClass:[NSError class]] ? (NSError *)error : nil;
+		rw_log("redwood_store[Preferences]: FMDFMIPManager.fmipState=%lu err=%s:%ld\n",
+		    (unsigned long)state,
+		    errObj != nil && errObj.domain.UTF8String != NULL ? errObj.domain.UTF8String : "none",
+		    errObj != nil ? (long)errObj.code : 0L);
+		origCb(state, error);
+	};
+	orig_pref_fmd_state(self, _cmd, wrapped);
+}
+
+static void
+hook_pref_spec_set_prop(id self, SEL _cmd, id val, id key)
+{
+	if (orig_pref_spec_set_prop != NULL) {
+		orig_pref_spec_set_prop(self, _cmd, val, key);
+	}
+	if ([key isKindOfClass:[NSString class]] && [(NSString *)key isEqualToString:@"enabled"] &&
+	    [val isKindOfClass:[NSNumber class]] && ![(NSNumber *)val boolValue]) {
+		if (__atomic_fetch_add(&g_pref_spec_log_cnt, 1u, __ATOMIC_RELAXED) < 48u) {
+			id ident = [self valueForKey:@"identifier"];
+			id name = [self valueForKey:@"name"];
+			char caller[128] = "unknown";
+			rw_format_caller_frame(__builtin_return_address(0), caller, sizeof(caller));
+			rw_log("redwood_store[Preferences]: PSSpecifier enabled=NO id=%.64s name=%.64s caller=%s\n",
+			    [ident description].UTF8String != NULL ? [ident description].UTF8String : "?",
+			    [name description].UTF8String != NULL ? [name description].UTF8String : "?",
+			    caller);
+		}
+	}
+}
+
+static void
+hook_pref_signout_vdl(id self, SEL _cmd)
+{
+	rw_log("redwood_store[Preferences]: AAUISignOutController viewDidLoad\n");
+	if (orig_pref_signout_vdl != NULL) {
+		orig_pref_signout_vdl(self, _cmd);
+	}
+}
+
+static void
+hook_pref_signout_fmd(id self, SEL _cmd, id fc, id acct, id completion)
+{
+	if (orig_pref_signout_fmd == NULL) {
+		return;
+	}
+	rw_log("redwood_store[Preferences]: AAUISignOutFlow disableFMD start\n");
+	if (completion == nil) {
+		orig_pref_signout_fmd(self, _cmd, fc, acct, completion);
+		return;
+	}
+	void (^origCb)(BOOL, id) = [(void (^)(BOOL, id))completion copy];
+	void (^wrapped)(BOOL, id) = ^(BOOL ok, id error) {
+		NSError *errObj = [error isKindOfClass:[NSError class]] ? (NSError *)error : nil;
+		rw_log("redwood_store[Preferences]: AAUISignOutFlow disableFMD ok=%d err=%s:%ld %.120s\n",
+		    ok ? 1 : 0,
+		    errObj != nil && errObj.domain.UTF8String != NULL ? errObj.domain.UTF8String : "none",
+		    errObj != nil ? (long)errObj.code : 0L,
+		    errObj != nil && errObj.localizedDescription.UTF8String != NULL
+		        ? errObj.localizedDescription.UTF8String : "");
+		origCb(ok, error);
+	};
+	orig_pref_signout_fmd(self, _cmd, fc, acct, wrapped);
+}
+
+static void
+hook_pref_signout_acct(id self, SEL _cmd, id fc, id acct, id completion)
+{
+	if (orig_pref_signout_acct == NULL) {
+		return;
+	}
+	rw_log("redwood_store[Preferences]: AAUISignOutFlow signOutAccount start\n");
+	if (completion == nil) {
+		orig_pref_signout_acct(self, _cmd, fc, acct, completion);
+		return;
+	}
+	void (^origCb)(BOOL, id) = [(void (^)(BOOL, id))completion copy];
+	void (^wrapped)(BOOL, id) = ^(BOOL ok, id error) {
+		NSError *errObj = [error isKindOfClass:[NSError class]] ? (NSError *)error : nil;
+		rw_log("redwood_store[Preferences]: AAUISignOutFlow signOutAccount ok=%d err=%s:%ld %.120s\n",
+		    ok ? 1 : 0,
+		    errObj != nil && errObj.domain.UTF8String != NULL ? errObj.domain.UTF8String : "none",
+		    errObj != nil ? (long)errObj.code : 0L,
+		    errObj != nil && errObj.localizedDescription.UTF8String != NULL
+		        ? errObj.localizedDescription.UTF8String : "");
+		origCb(ok, error);
+	};
+	orig_pref_signout_acct(self, _cmd, fc, acct, wrapped);
+}
+
 static void
 rw_install_preferences_reach_diag(void)
 {
 	static bool logged = false;
+	static bool done_nwpath = false;
+	static bool done_aknet = false;
+	static bool done_mc = false;
+	static bool done_fmd = false;
+	static bool done_spec = false;
+	static bool done_signout = false;
 	if (!g_is_preferences) {
 		return;
 	}
@@ -16403,6 +16827,70 @@ rw_install_preferences_reach_diag(void)
 		rw_log("redwood_store[Preferences]: reach_diag sc=%d nw=%d rebind=%d\n",
 		    orig_pref_sc_reach_flags != NULL ? 1 : 0,
 		    orig_pref_nw_path_status != NULL ? 1 : 0, rc);
+	}
+	if (!done_nwpath && objc_getClass("NWPath") != Nil) {
+		if (rw_hook_method("NWPath", "status", false,
+		        (IMP)hook_pref_nwpath_status, (IMP *)&orig_pref_nwpath_status)) {
+			done_nwpath = true;
+			rw_log("redwood_store[Preferences]: NWPath.status hook armed\n");
+		}
+	}
+	if (!done_aknet && objc_getClass("AKNetworkObserver") != Nil) {
+		if (rw_hook_method("AKNetworkObserver", "isNetworkReachable", false,
+		        (IMP)hook_pref_ak_net_reach, (IMP *)&orig_pref_ak_net_reach)) {
+			done_aknet = true;
+			rw_log("redwood_store[Preferences]: AKNetworkObserver hook armed\n");
+		}
+	}
+	if (!done_mc && objc_getClass("MCProfileConnection") != Nil) {
+		int cnt = 0;
+		cnt += rw_hook_method("MCProfileConnection", "isAccountModificationAllowed", false,
+		    (IMP)hook_pref_mc_acct_mod, (IMP *)&orig_pref_mc_acct_mod) ? 1 : 0;
+		cnt += rw_hook_method("MCProfileConnection", "effectiveBoolValueForSetting:", false,
+		    (IMP)hook_pref_mc_eff_bool, (IMP *)&orig_pref_mc_eff_bool) ? 1 : 0;
+		if (cnt > 0) {
+			done_mc = true;
+			rw_log("redwood_store[Preferences]: MCProfileConnection hooks armed (%d)\n", cnt);
+		}
+	}
+	if (!done_fmd && objc_getClass("FMDFMIPManager") != Nil) {
+		int cnt = 0;
+		cnt += rw_hook_method("FMDFMIPManager", "isLostModeActive", false,
+		    (IMP)hook_pref_fmd_lost, (IMP *)&orig_pref_fmd_lost) ? 1 : 0;
+		cnt += rw_hook_method("FMDFMIPManager", "needsLostModeExitAuth", false,
+		    (IMP)hook_pref_fmd_exit_auth, (IMP *)&orig_pref_fmd_exit_auth) ? 1 : 0;
+		cnt += rw_hook_method("FMDFMIPManager", "fmipStateWithCompletion:", false,
+		    (IMP)hook_pref_fmd_state, (IMP *)&orig_pref_fmd_state) ? 1 : 0;
+		if (cnt > 0) {
+			done_fmd = true;
+			rw_log("redwood_store[Preferences]: FMDFMIPManager hooks armed (%d)\n", cnt);
+		}
+	}
+	if (!done_spec && objc_getClass("PSSpecifier") != Nil) {
+		if (rw_hook_method("PSSpecifier", "setProperty:forKey:", false,
+		        (IMP)hook_pref_spec_set_prop, (IMP *)&orig_pref_spec_set_prop)) {
+			done_spec = true;
+			rw_log("redwood_store[Preferences]: PSSpecifier.setProperty hook armed\n");
+		}
+	}
+	if (!done_signout && (objc_getClass("AAUISignOutController") != Nil ||
+	    objc_getClass("AAUISignOutFlowControllerDelegate") != Nil)) {
+		int cnt = 0;
+		cnt += rw_hook_method("AAUISignOutController", "viewDidLoad", false,
+		    (IMP)hook_pref_signout_vdl, (IMP *)&orig_pref_signout_vdl) ? 1 : 0;
+		cnt += rw_hook_method("AAUISignOutFlowControllerDelegate",
+		    "signOutFlowController:disableFindMyDeviceForAccount:completion:", false,
+		    (IMP)hook_pref_signout_fmd, (IMP *)&orig_pref_signout_fmd) ? 1 : 0;
+		cnt += rw_hook_method("AAUISignOutFlowControllerDelegate",
+		    "signOutFlowController:signOutAccount:completion:", false,
+		    (IMP)hook_pref_signout_acct, (IMP *)&orig_pref_signout_acct) ? 1 : 0;
+		if (cnt > 0) {
+			done_signout = true;
+			rw_log("redwood_store[Preferences]: AAUISignOut hooks armed (%d)\n", cnt);
+		}
+	}
+	if (done_aknet && done_mc && done_fmd && done_spec && done_signout) {
+		__atomic_store_n(&g_pref_ui_diag_done, 1, __ATOMIC_RELEASE);
 	}
 }
 

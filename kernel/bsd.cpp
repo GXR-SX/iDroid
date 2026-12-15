@@ -2119,7 +2119,16 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         return Sys::ok();
       }
       if (policy && strcmp(policy, "Sandbox") == 0) {
-        ILOG(kMissing, "__mac_syscall Sandbox %u (%s)", call, g_exe_path);
+        uint64_t args[4]{};
+        if (a[2] && vm::range_in_guest(a[2], sizeof args)) {
+          memcpy(args, gp<uint8_t>(a[2]), sizeof args);
+          ILOG(kMissing, "__mac_syscall Sandbox %u (%s) args=[%#llx, %#llx, %#llx, %#llx]",
+               call, g_exe_path, (unsigned long long)args[0], (unsigned long long)args[1],
+               (unsigned long long)args[2], (unsigned long long)args[3]);
+        } else {
+          ILOG(kMissing, "__mac_syscall Sandbox %u (%s) a2=%#llx", call, g_exe_path,
+               (unsigned long long)a[2]);
+        }
         return Sys::ok();
       }
       if (policy && strcmp(policy, "Quarantine") == 0) {

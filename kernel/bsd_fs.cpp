@@ -1663,6 +1663,14 @@ Sys fsctl_call(int n, const uint64_t* a) {
     case 0xc0284a20u:  // APFSIOC_GET_DIR_STATS
     case 0x80084a02u:  // APFSIOC_MAINTAIN_DIR_STATS
       break;
+    case 0x80104102u:  // FSIOC_SET_PACKAGE_EXTS
+      return Sys::ok();
+    case 0xc0084a44u:  // APFSIOC_MARK_PURGEABLE
+      if (data && len) {
+        if (!vm::range_in_guest(data, len)) return Sys::fail(d::EFAULT_);
+        memset(gp<uint8_t>(data), 0, len);
+      }
+      return Sys::ok();
     default:
       ILOG(kMissing, "%s request %#x ('%c' %u, %u bytes): zeroes", bsd_name(n), req,
            static_cast<char>((req >> 8) & 0xFF), req & 0xFF, len);

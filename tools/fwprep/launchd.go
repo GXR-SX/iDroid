@@ -15,7 +15,7 @@ import (
 // Bump whenever launchdDisabledLabels, launchdDisabledAppExtensions, or
 // launchdCoreKeepLabels changes so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v23\n"
+const launchdPruneVersion = "p1-2-v24\n"
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
@@ -208,11 +208,9 @@ var launchdDisabledLabels = []string{
 	"com.apple.pfd",
 	"com.apple.mediaanalysisd",
 
-	// Widgets / Spotlight / Accessibility / Background indexers.
-	"com.apple.searchd",
+	// Widgets / Accessibility / Background indexers.
 	"com.apple.AccessibilityUIServer",
 	"com.apple.accessibility.axassetsd",
-	"com.apple.spotlight.IndexAgent",
 	"com.apple.siriappintentsd",
 	"com.apple.remoteappintentsd",
 	"com.apple.contacts.postersyncd",
@@ -330,6 +328,8 @@ var launchdReenabledLabels = append([]string{
 	"com.apple.duetexpertd",
 	"com.apple.mobileassetd",
 	"com.apple.corespotlightservice",
+	"com.apple.searchd",
+	"com.apple.spotlight.IndexAgent",
 }, accountServiceLabels...)
 
 // Poster (wallpaper) AppExtensions removed from launchd.plist's AppExtensions table. None:
