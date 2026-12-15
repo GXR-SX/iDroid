@@ -324,6 +324,32 @@ int set_owner(const char* host_path, int fd, uint32_t uid, uint32_t gid, bool fo
   return 0;
 }
 
+int chmod_extended(const char* host_path, int fd, uint32_t uid, uint32_t gid, int32_t mode,
+                   uint32_t euid) {
+  struct ::stat st;
+  if (host_path) {
+    if (is_macos_sealed_host_path(host_path)) return EROFS_;
+    if (stat(host_path, &st) != 0) return err(errno);
+  } else {
+    if (fstat(fd, &st) != 0) return err(errno);
+    if (is_macos_sealed_fd(fd)) return EROFS_;
+  }
+  auto id_unset = [](uint32_t id) { return id == 0xffffffffu || id == 0xffffff9bu /*KAUTH_UID_NONE*/; };
+  if (!id_unset(uid) || !id_unset(gid)) {
+    apply_guest_mode(st, host_path, fd);
+    if (euid != 0 && ((!id_unset(uid) && uid != st.st_uid) || st.st_uid != euid)) return EPERM_;
+    if (!S_ISLNK(st.st_mode)) {
+      if (int e = set_owner(host_path, fd, id_unset(uid) ? st.st_uid : uid,
+                            id_unset(gid) ? st.st_gid : gid))
+        return e;
+    }
+  }
+  if (mode != -1) {
+    if (int e = set_guest_mode(host_path, fd, static_cast<uint32_t>(mode))) return e;
+  }
+  return 0;
+}
+
 void apply_guest_mode(struct ::stat& st, const char* host_path, int fd, bool follow,
                       bool need_owner, bool need_mode) {
   // WebKit counts a body once while its Blobs entry has at least one record link.

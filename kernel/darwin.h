@@ -88,6 +88,11 @@ void apply_guest_mode(struct ::stat& st, const char* host_path, int fd, bool fol
 // Returns 0 or a Darwin errno when the owner could not be recorded (a symbolic link's
 // cannot: Linux gives a link no user xattrs, and answers EPERM).
 int set_owner(const char* host_path, int fd, uint32_t uid, uint32_t gid, bool follow = true, bool is_new = false);
+// Shared implementation for chmod_extended(2) and fchmod_extended(2): validates path/fd
+// and sealed macOS volume, authorizes and updates owner when uid/gid are not -1 or
+// KAUTH_UID_NONE/KAUTH_GID_NONE, and updates guest mode when mode != -1 (ACLs ignored).
+int chmod_extended(const char* host_path, int fd, uint32_t uid, uint32_t gid, int32_t mode,
+                   uint32_t euid);
 // Whether mobile may not remove, rename or replace the entry at host_path, which is in an
 // installed app's directory: EACCES_ where the guest's owner and mode of its parent forbid it,
 // else 0 (also outside those directories, and, with `existing`, where there is no such entry).

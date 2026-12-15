@@ -1354,13 +1354,15 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       }
       return true;
     }
-    case B_chmod_extended: {
-      // (path, uid, gid, mode, xsecurity): -1 leaves an id or the mode alone; ACLs are
-      // not kept.
-      if ((e = at(d::AT_FDCWD_, a[0], true, hp))) { *out = Sys::fail(e); return true; }
-      if (d::is_macos_sealed_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
-      int r = 0;
-      if (static_cast<int32_t>(a[3]) != -1) r = d::set_guest_mode(hp, -1, static_cast<uint32_t>(a[3]));
+    case B_chmod_extended: case B_fchmod_extended: {
+      // (path|fd, uid, gid, mode, xsecurity): -1 or KAUTH_UID_NONE/KAUTH_GID_NONE leaves an
+      // id alone; -1 leaves the mode alone; ACLs are not kept.
+      const bool by_fd = n == B_fchmod_extended;
+      const int fd = by_fd ? static_cast<int>(a[0]) : -1;
+      if (!by_fd && (e = at(d::AT_FDCWD_, a[0], true, hp))) { *out = Sys::fail(e); return true; }
+      const int r = d::chmod_extended(by_fd ? nullptr : hp, fd, static_cast<uint32_t>(a[1]),
+                                      static_cast<uint32_t>(a[2]), static_cast<int32_t>(a[3]),
+                                      proc::cred().euid);
       *out = r ? Sys::fail(r) : Sys::ok();
       return true;
     }
