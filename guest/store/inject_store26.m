@@ -58,6 +58,7 @@
 
 #include "redwood_anisette_util.h"
 #include "fishhook.h"
+#include "store_logic.h"
 
 #define RW_DYLD_INTERPOSE(_replacement, _replacee) \
     __attribute__((used)) static struct { \
@@ -70,6 +71,7 @@
 
 #define SAPD_SIGN_URL "http://127.0.0.1:8099/sign"
 #define DEFAULT_STOREFRONT "143465-19,29"
+#define RW_RUNTIME_STOREFRONT_PATH "/private/var/tmp/rw_storefront.txt"
 
 static const char *const kAbsintheRequestsJSON =
     "[{\"criteria\":{\"path\":\"/buyProduct\",\"buyParams\":{\"addFunds\":\"true\"},\"host\":\"buy.itunes.apple.com\"},\"body\":true},"
@@ -85,7 +87,9 @@ static const char *const kAbsintheRequestsJSON =
     "{\"criteria\":{\"regex\":\"^(http|https)://amp-api[.]apps-marketplace[.]apple[.]com/report/2/xp_app_install\"},\"body\":true}]";
 
 static char g_proc[64] = "unknown";
+static pthread_mutex_t g_storefront_mu = PTHREAD_MUTEX_INITIALIZER;
 static NSString *g_storefront = nil;
+static bool g_storefront_synced = false;
 static bool g_is_appstore = false;
 static bool g_is_appstored = false;
 static bool g_is_ams_ui_proc = false;
@@ -418,7 +422,8 @@ rw_image_base_wants_rehook(bool is_passd, bool is_preferences, const char *base)
 	    strcmp(base, "FileProviderDaemon") == 0 ||
 	    strcmp(base, "DocumentManager") == 0 ||
 	    strcmp(base, "CoreServices") == 0 ||
-	    strcmp(base, "PlugInKit") == 0;
+	    strcmp(base, "PlugInKit") == 0 ||
+	    rw_proc_wants_store_image_rehook(base);
 }
 
 /*
@@ -6061,13 +6066,150 @@ hook_acd_moc(id self, SEL _cmd)
 	return ctx;
 }
 
-/* Storefront getters */
+/* Storefront synchronization & getters */
+static void (*orig_ams_set_storefront)(id, SEL, id);
+static void (*orig_ams_set_storefront_media)(id, SEL, id, id);
+static _Thread_local int t_in_sf_hook = 0;
+
+static NSString *
+rw_get_storefront(void)
+{
+	pthread_mutex_lock(&g_storefront_mu);
+	NSString *sf = g_storefront != nil ? [g_storefront copy] : @DEFAULT_STOREFRONT;
+	pthread_mutex_unlock(&g_storefront_mu);
+	return sf;
+}
+
+static bool
+rw_storefront_snapshot(char *out, size_t cap)
+{
+	if (out == NULL || cap == 0u) {
+		return false;
+	}
+	pthread_mutex_lock(&g_storefront_mu);
+	bool synced = g_storefront_synced;
+	const char *s = (g_storefront != nil && g_storefront.UTF8String != NULL)
+	    ? g_storefront.UTF8String : DEFAULT_STOREFRONT;
+	rw_store_copy_cstr(out, cap, s);
+	pthread_mutex_unlock(&g_storefront_mu);
+	return synced;
+}
+
+static void
+rw_persist_runtime_storefront(const char *sf)
+{
+	if (!rw_storefront_is_valid(sf)) {
+		return;
+	}
+	char tmp[128];
+	int tn = snprintf(tmp, sizeof(tmp), "%s.tmp.%d", RW_RUNTIME_STOREFRONT_PATH, (int)getpid());
+	if (tn <= 0 || (size_t)tn >= sizeof(tmp)) {
+		return;
+	}
+	int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644);
+	if (fd < 0) {
+		return;
+	}
+	size_t slen = strlen(sf);
+	char line[80];
+	int ln = snprintf(line, sizeof(line), "%.*s\n", (int)(slen < 64u ? slen : 64u), sf);
+	bool ok = false;
+	if (ln > 0 && (size_t)ln < sizeof(line)) {
+		ssize_t nw;
+		do {
+			nw = write(fd, line, (size_t)ln);
+		} while (nw < 0 && errno == EINTR);
+		ok = (nw == (ssize_t)ln);
+	}
+	(void)fchmod(fd, 0644);
+	if (close(fd) != 0) {
+		ok = false;
+	}
+	if (!ok || rename(tmp, RW_RUNTIME_STOREFRONT_PATH) != 0) {
+		(void)unlink(tmp);
+	}
+}
+
+static void
+rw_sync_storefront(id sfObj, const char *src)
+{
+	if (![sfObj isKindOfClass:[NSString class]]) {
+		return;
+	}
+	NSString *sf = [(NSString *)sfObj stringByTrimmingCharactersInSet:
+	    [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+	const char *sfs = sf.UTF8String;
+	if (!rw_storefront_is_valid(sfs)) {
+		return;
+	}
+	bool changed = false;
+	bool country_changed = false;
+	char prev_buf[64] = "";
+	pthread_mutex_lock(&g_storefront_mu);
+	const char *cur = (g_storefront != nil && g_storefront.UTF8String != NULL)
+	    ? g_storefront.UTF8String : DEFAULT_STOREFRONT;
+	rw_store_copy_cstr(prev_buf, sizeof(prev_buf), cur);
+	if (!g_storefront_synced || strcmp(prev_buf, sfs) != 0) {
+		country_changed = rw_storefront_country_differs(prev_buf, sfs);
+		g_storefront = [sf copy];
+		g_storefront_synced = true;
+		changed = true;
+	}
+	pthread_mutex_unlock(&g_storefront_mu);
+	if (country_changed) {
+		pthread_mutex_lock(&g_token_mu);
+		g_api_token[0] = '\0';
+		pthread_mutex_unlock(&g_token_mu);
+	}
+	if (changed) {
+		rw_persist_runtime_storefront(sfs);
+		rw_log("redwood_store[%s]: storefront sync %s -> %s (src=%s country_chg=%d)\n",
+		    g_proc, prev_buf, sfs, src != NULL ? src : "?", country_changed ? 1 : 0);
+	}
+}
+
+static bool
+rw_account_is_local(id acct)
+{
+	if (acct == nil) {
+		return true;
+	}
+	SEL localSel = sel_registerName("ams_isLocalAccount");
+	if ([acct respondsToSelector:localSel]) {
+		return ((BOOL (*)(id, SEL))objc_msgSend)(acct, localSel) != NO;
+	}
+	return false;
+}
+
+static id
+rw_resolve_storefront_value(id was, bool allow_sync_authoritative, const char *src)
+{
+	const char *ws = [was isKindOfClass:[NSString class]] ? [(NSString *)was UTF8String] : NULL;
+	if (allow_sync_authoritative && rw_storefront_is_valid(ws)) {
+		rw_sync_storefront(was, src);
+		return was;
+	}
+	char cur_buf[64] = "";
+	bool synced = rw_storefront_snapshot(cur_buf, sizeof(cur_buf));
+	if (rw_storefront_should_override(ws, cur_buf, synced)) {
+		return rw_get_storefront();
+	}
+	return was != nil ? was : rw_get_storefront();
+}
+
 static id (*orig_ams_storefront)(id, SEL);
 static id
 hook_ams_storefront(id self, SEL _cmd)
 {
 	id was = orig_ams_storefront != NULL ? orig_ams_storefront(self, _cmd) : nil;
-	return was != nil ? was : g_storefront;
+	if (t_in_sf_hook > 0) {
+		return was != nil ? was : rw_get_storefront();
+	}
+	t_in_sf_hook++;
+	bool is_local = rw_account_is_local(self);
+	id ret = rw_resolve_storefront_value(was, !is_local, "ACAccount.ams_storefront");
+	t_in_sf_hook--;
+	return ret;
 }
 
 static id (*orig_ams_storefront_media)(id, SEL, id);
@@ -6075,7 +6217,44 @@ static id
 hook_ams_storefront_media(id self, SEL _cmd, id mediaType)
 {
 	id was = orig_ams_storefront_media != NULL ? orig_ams_storefront_media(self, _cmd, mediaType) : nil;
-	return was != nil ? was : g_storefront;
+	if (t_in_sf_hook > 0) {
+		return was != nil ? was : rw_get_storefront();
+	}
+	t_in_sf_hook++;
+	bool is_local = rw_account_is_local(self);
+	id ret = rw_resolve_storefront_value(was, !is_local, "ACAccount.ams_storefrontForMedia");
+	t_in_sf_hook--;
+	return ret;
+}
+
+static void
+hook_ams_set_storefront(id self, SEL _cmd, id sf)
+{
+	if (orig_ams_set_storefront != NULL) {
+		orig_ams_set_storefront(self, _cmd, sf);
+	}
+	if (t_in_sf_hook == 0) {
+		t_in_sf_hook++;
+		if (!rw_account_is_local(self)) {
+			rw_sync_storefront(sf, "ACAccount.ams_setStorefront");
+		}
+		t_in_sf_hook--;
+	}
+}
+
+static void
+hook_ams_set_storefront_media(id self, SEL _cmd, id sf, id mediaType)
+{
+	if (orig_ams_set_storefront_media != NULL) {
+		orig_ams_set_storefront_media(self, _cmd, sf, mediaType);
+	}
+	if (t_in_sf_hook == 0) {
+		t_in_sf_hook++;
+		if (!rw_account_is_local(self)) {
+			rw_sync_storefront(sf, "ACAccount.ams_setStorefrontMedia");
+		}
+		t_in_sf_hook--;
+	}
 }
 
 static id (*orig_cached_storefront)(id, SEL);
@@ -6083,7 +6262,7 @@ static id
 hook_cached_storefront(id self, SEL _cmd)
 {
 	id was = orig_cached_storefront != NULL ? orig_cached_storefront(self, _cmd) : nil;
-	return was != nil ? was : g_storefront;
+	return rw_resolve_storefront_value(was, false, "AMSBag.cachedStorefront");
 }
 
 static id (*orig_bag_storefront_fixed)(id, SEL, id);
@@ -6091,7 +6270,7 @@ static id
 hook_bag_storefront_fixed(id self, SEL _cmd, id mediaType)
 {
 	id was = orig_bag_storefront_fixed != NULL ? orig_bag_storefront_fixed(self, _cmd, mediaType) : nil;
-	return was != nil ? was : g_storefront;
+	return rw_resolve_storefront_value(was, false, "AMSBagFixed");
 }
 
 static id (*orig_bag_storefront_active)(id, SEL, id);
@@ -6099,7 +6278,14 @@ static id
 hook_bag_storefront_active(id self, SEL _cmd, id mediaType)
 {
 	id was = orig_bag_storefront_active != NULL ? orig_bag_storefront_active(self, _cmd, mediaType) : nil;
-	return was != nil ? was : g_storefront;
+	char cur_buf[64] = "";
+	bool synced = rw_storefront_snapshot(cur_buf, sizeof(cur_buf));
+	const char *ws = [was isKindOfClass:[NSString class]] ? [(NSString *)was UTF8String] : NULL;
+	if (!synced && rw_storefront_is_valid(ws) && rw_storefront_country_differs(ws, cur_buf)) {
+		rw_sync_storefront(was, "AMSBagActiveProvider");
+		return was;
+	}
+	return rw_resolve_storefront_value(was, false, "AMSBagActive");
 }
 
 /* Deadlock & compatibility guards */
@@ -6175,6 +6361,14 @@ hook_acct_for_media(id self, SEL _cmd, id mediaType, BOOL updateSf)
 	}
 	rw_teach_account_promise();
 	t_in_hook_acct_for_media++;
+	if (updateSf && [self respondsToSelector:sel_registerName("ams_activeiTunesAccount")]) {
+		id active = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("ams_activeiTunesAccount"));
+		if (active != nil && !rw_account_is_local(active) &&
+		    [active respondsToSelector:sel_registerName("ams_storefront")]) {
+			id asf = ((id (*)(id, SEL))objc_msgSend)(active, sel_registerName("ams_storefront"));
+			rw_sync_storefront(asf, "acctForMedia");
+		}
+	}
 	id local = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("ams_localiTunesAccount"));
 	t_in_hook_acct_for_media--;
 	Class promiseCls = objc_getClass("AMSPromise");
@@ -6194,6 +6388,19 @@ static id (*orig_update_sf)(id, SEL, id);
 static id
 hook_update_sf(id self, SEL _cmd, id account)
 {
+	if (account != nil && [account respondsToSelector:sel_registerName("ams_storefront")]) {
+		id sf = ((id (*)(id, SEL))objc_msgSend)(account, sel_registerName("ams_storefront"));
+		if ([sf isKindOfClass:[NSString class]] && rw_storefront_is_valid([(NSString *)sf UTF8String])) {
+			rw_sync_storefront(sf, "updateLocalSf");
+			if ([self respondsToSelector:sel_registerName("ams_localiTunesAccount")] &&
+			    orig_ams_set_storefront != NULL) {
+				id local = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("ams_localiTunesAccount"));
+				if (local != nil && local != account) {
+					orig_ams_set_storefront(local, sel_registerName("ams_setStorefront:"), sf);
+				}
+			}
+		}
+	}
 	Class bpCls = objc_getClass("AMSBinaryPromise");
 	if (bpCls != Nil) {
 		return ((id (*)(id, SEL))objc_msgSend)((id)bpCls, sel_registerName("promiseWithSuccess"));
@@ -6838,7 +7045,44 @@ rw_diag_format_resp_error(id result, NSError *errObj, char *buf, size_t cap)
 	snprintf(buf, cap, "ui=[%s] ar=%.64s dbg=%.96s", ukeys, ams_r, dbg_s);
 }
 
+static long
+rw_extract_ams_http_status(NSError *errObj)
+{
+	NSError *cur = errObj;
+	for (int depth = 0; cur != nil && depth < 5; depth++) {
+		NSDictionary *ui = cur.userInfo;
+		if ([ui isKindOfClass:[NSDictionary class]]) {
+			id amsCode = ui[@"AMSStatusCode"];
+			if ([amsCode respondsToSelector:@selector(longValue)]) {
+				long st = [amsCode longValue];
+				if (st > 0L) {
+					return st;
+				}
+			}
+		}
+		id under = [ui isKindOfClass:[NSDictionary class]] ? ui[NSUnderlyingErrorKey] : nil;
+		cur = [under isKindOfClass:[NSError class]] ? (NSError *)under : nil;
+	}
+	return 0L;
+}
+
+static bool
+rw_path_is_purchase_or_history(const char *path)
+{
+	if (path == NULL || path[0] == '\0') {
+		return false;
+	}
+	return rw_dd_is_buy_product_path(path) ||
+	       strstr(path, "purchaseHistory") != NULL ||
+	       strstr(path, "viewPurchased") != NULL ||
+	       strstr(path, "library") != NULL ||
+	       strstr(path, "entitlement") != NULL;
+}
+
 static int64_t g_ams_reg_cooldown_until_ms = 0;
+static uint32_t g_ams_reg_arm_log_cnt = 0u;
+static uint32_t g_ams_reg_skip_log_cnt = 0u;
+static uint32_t g_store_purchase_err_log_cnt = 0u;
 
 static void (*orig_sess_create)(id, SEL, id, unsigned long long, id, id, id);
 static void
@@ -6856,6 +7100,9 @@ hook_sess_create(id self, SEL _cmd, id req, unsigned long long sp, id activity, 
 		int64_t now_ms = rw_monotonic_ms();
 		int64_t cd_ms = __atomic_load_n(&g_ams_reg_cooldown_until_ms, __ATOMIC_RELAXED);
 		if (now_ms < cd_ms) {
+			if (__atomic_fetch_add(&g_ams_reg_skip_log_cnt, 1u, __ATOMIC_RELAXED) < 4u) {
+				rw_log("redwood_store[amsaccountsd]: registerSuccess skipped (backoff active)\n");
+			}
 			NSError *cerr = [NSError errorWithDomain:NSURLErrorDomain
 			                                    code:NSURLErrorCancelled
 			                                userInfo:@{ NSLocalizedDescriptionKey: @"device registerSuccess backoff" }];
@@ -6881,7 +7128,7 @@ hook_sess_create(id self, SEL _cmd, id req, unsigned long long sp, id activity, 
 	bool want_diag = (g_is_appstore || g_is_appstored || g_is_ams_ui_proc ||
 	    g_is_accountsd || strcmp(g_proc, "amsaccountsd") == 0 ||
 	    strcmp(g_proc, "amsengagementd") == 0);
-	if ((want_api_tok || want_dd_cap || want_diag) && h2 != nil) {
+	if ((want_api_tok || want_dd_cap || want_diag || g_is_store_proc) && h2 != nil) {
 		void (^origDone)(id, id) = [(void (^)(id, id))h2 copy];
 		NSString *hostCopy = [u.host copy];
 		NSString *pathCopy = [u.path copy];
@@ -6893,22 +7140,40 @@ hook_sess_create(id self, SEL _cmd, id req, unsigned long long sp, id activity, 
 			if (want_dd_cap && result != nil) {
 				rw_dd_capture_response_cookies(result);
 			}
+			id resp = (result != nil && [result respondsToSelector:sel_registerName("response")])
+			    ? ((id (*)(id, SEL))objc_msgSend)(result, sel_registerName("response")) : nil;
+			if (g_is_store_proc && [resp isKindOfClass:[NSHTTPURLResponse class]]) {
+				NSDictionary *rh = [(NSHTTPURLResponse *)resp allHeaderFields];
+				for (id rk in rh) {
+					if ([rk isKindOfClass:[NSString class]] &&
+					    [(NSString *)rk caseInsensitiveCompare:@"X-Set-Apple-Store-Front"] == NSOrderedSame) {
+						rw_sync_storefront(rh[rk], "X-Set-Apple-Store-Front");
+						break;
+					}
+				}
+			}
 			if (want_diag) {
 				long http_st = 0L;
-				id resp = (result != nil && [result respondsToSelector:sel_registerName("response")])
-				    ? ((id (*)(id, SEL))objc_msgSend)(result, sel_registerName("response")) : nil;
 				if ([resp isKindOfClass:[NSHTTPURLResponse class]]) {
 					http_st = (long)[(NSHTTPURLResponse *)resp statusCode];
 				}
 				NSError *errObj = [error isKindOfClass:[NSError class]] ? (NSError *)error : nil;
-				if (is_amsacct_reg && http_st >= 500L) {
-					__atomic_store_n(&g_ams_reg_cooldown_until_ms,
-					    rw_monotonic_ms() + 300000LL, __ATOMIC_RELAXED);
+				long ams_http_st = rw_extract_ams_http_status(errObj);
+				if (rw_ams_reg_should_arm_cooldown(is_amsacct_reg, http_st, ams_http_st)) {
+					int64_t until_ms = rw_monotonic_ms() + 300000LL;
+					__atomic_store_n(&g_ams_reg_cooldown_until_ms, until_ms, __ATOMIC_RELAXED);
+					if (__atomic_fetch_add(&g_ams_reg_arm_log_cnt, 1u, __ATOMIC_RELAXED) < 8u) {
+						rw_log("redwood_store[amsaccountsd]: registerSuccess backoff armed (http=%ld ams_http=%ld, 300s)\n",
+						    http_st, ams_http_st);
+					}
 				}
 				bool is_xp = (hostCopy != nil && [hostCopy isEqualToString:@"xp.apple.com"]);
 				if (errObj != nil || http_st != 200L) {
-					uint32_t max_n = is_xp ? 2u : 40u;
-					uint32_t *cnt_p = is_xp ? &g_store_xp_err_log_cnt : &g_store_ams_url_log_cnt;
+					bool is_ph = (pathCopy != nil && pathCopy.UTF8String != NULL &&
+					    rw_path_is_purchase_or_history(pathCopy.UTF8String));
+					uint32_t max_n = is_xp ? 2u : (is_ph ? 32u : 200u);
+					uint32_t *cnt_p = is_xp ? &g_store_xp_err_log_cnt
+					    : (is_ph ? &g_store_purchase_err_log_cnt : &g_store_ams_url_log_cnt);
 					if (__atomic_fetch_add(cnt_p, 1u, __ATOMIC_RELAXED) < max_n) {
 						const char *edom = errObj != nil && errObj.domain.UTF8String != NULL
 						    ? errObj.domain.UTF8String : "none";
@@ -6918,7 +7183,7 @@ hook_sess_create(id self, SEL _cmd, id req, unsigned long long sp, id activity, 
 						char detail[256];
 						rw_format_error_detail(errObj, detail, sizeof(detail));
 						char extra[320] = "";
-						if (!is_xp && (g_is_accountsd || http_st >= 400L)) {
+						if (!is_xp && (g_is_accountsd || http_st >= 400L || ams_http_st >= 400L)) {
 							rw_diag_format_resp_error(result, errObj, extra, sizeof(extra));
 						}
 						const char *loc_s = "";
@@ -7795,6 +8060,721 @@ hook_ams_device_serial(id self, SEL _cmd)
 	return @"F2LXJ0NN0D27";
 }
 
+static pthread_mutex_t g_acct_notif_mu = PTHREAD_MUTEX_INITIALIZER;
+static rw_acct_notif_dedup_state_t g_acct_notif_dedup;
+static uint32_t g_acct_notif_dedup_log_cnt = 0u;
+static _Thread_local int t_in_notif_dedup = 0;
+static void (*orig_nc_post_name)(id, SEL, id, id, id);
+static void (*orig_nc_post_notif)(id, SEL, id);
+
+static bool
+rw_should_drop_appstore_acct_notif(NSString *name, id userInfo)
+{
+	if (!g_is_appstore || t_in_notif_dedup > 0 || ![name isKindOfClass:[NSString class]]) {
+		return false;
+	}
+	const char *name_c = name.UTF8String;
+	if (!rw_is_account_change_notif_name(name_c)) {
+		return false;
+	}
+	t_in_notif_dedup++;
+	NSDictionary *ui = [userInfo isKindOfClass:[NSDictionary class]] ? (NSDictionary *)userInfo : nil;
+	NSString *typeId = (ui != nil && [ui[@"ACAccountTypeIdentifierKey"] isKindOfClass:[NSString class]])
+	    ? (NSString *)ui[@"ACAccountTypeIdentifierKey"] : nil;
+	NSString *acctId = (ui != nil && [ui[@"ACAccountIdentifierKey"] isKindOfClass:[NSString class]])
+	    ? (NSString *)ui[@"ACAccountIdentifierKey"] : nil;
+
+	uint64_t dsid = 0ULL;
+	NSString *activeSf = nil;
+	Class storeCls = objc_getClass("ACAccountStore");
+	SEL sharedSel = sel_registerName("ams_sharedAccountStore");
+	if (storeCls != Nil && [(id)storeCls respondsToSelector:sharedSel]) {
+		id store = ((id (*)(id, SEL))objc_msgSend)((id)storeCls, sharedSel);
+		SEL activeSel = sel_registerName("ams_activeiTunesAccount");
+		if (store != nil && [store respondsToSelector:activeSel]) {
+			id acct = ((id (*)(id, SEL))objc_msgSend)(store, activeSel);
+			if (acct != nil) {
+				if (acctId == nil && [acct respondsToSelector:sel_registerName("identifier")]) {
+					id aid = ((id (*)(id, SEL))objc_msgSend)(acct, sel_registerName("identifier"));
+					if ([aid isKindOfClass:[NSString class]]) {
+						acctId = (NSString *)aid;
+					}
+				}
+				if ([acct respondsToSelector:sel_registerName("ams_DSID")]) {
+					id dv = ((id (*)(id, SEL))objc_msgSend)(acct, sel_registerName("ams_DSID"));
+					dsid = rw_extract_dsid(dv);
+				}
+				if ([acct respondsToSelector:sel_registerName("ams_storefront")]) {
+					id sf = ((id (*)(id, SEL))objc_msgSend)(acct, sel_registerName("ams_storefront"));
+					if ([sf isKindOfClass:[NSString class]]) {
+						activeSf = (NSString *)sf;
+					}
+				}
+			}
+		}
+	}
+	if (activeSf == nil) {
+		activeSf = rw_get_storefront();
+	}
+	const char *type_c = typeId != nil ? typeId.UTF8String : NULL;
+	const char *acct_c = acctId != nil ? acctId.UTF8String : NULL;
+	const char *sf_c = activeSf != nil ? activeSf.UTF8String : NULL;
+	int64_t now_ms = rw_monotonic_ms();
+
+	pthread_mutex_lock(&g_acct_notif_mu);
+	bool drop = rw_acct_notif_should_drop(&g_acct_notif_dedup, g_is_appstore,
+	    name_c, type_c, acct_c, dsid, sf_c, now_ms, 5000LL);
+	pthread_mutex_unlock(&g_acct_notif_mu);
+	t_in_notif_dedup--;
+
+	if (drop && __atomic_fetch_add(&g_acct_notif_dedup_log_cnt, 1u, __ATOMIC_RELAXED) < 32u) {
+		rw_log("redwood_store[AppStore]: dedup duplicate notif=%s type=%.48s dsid=%llu sf=%.32s\n",
+		    name_c, type_c != NULL ? type_c : "*", (unsigned long long)dsid,
+		    sf_c != NULL ? sf_c : "*");
+	}
+	return drop;
+}
+
+static void
+hook_nc_post_name(id self, SEL _cmd, id name, id object, id userInfo)
+{
+	if (rw_should_drop_appstore_acct_notif(name, userInfo)) {
+		return;
+	}
+	if (orig_nc_post_name != NULL) {
+		t_in_notif_dedup++;
+		orig_nc_post_name(self, _cmd, name, object, userInfo);
+		t_in_notif_dedup--;
+	}
+}
+
+static void
+hook_nc_post_notif(id self, SEL _cmd, id notification)
+{
+	NSString *name = [notification respondsToSelector:@selector(name)]
+	    ? ((NSString *(*)(id, SEL))objc_msgSend)(notification, @selector(name)) : nil;
+	id ui = [notification respondsToSelector:@selector(userInfo)]
+	    ? ((id (*)(id, SEL))objc_msgSend)(notification, @selector(userInfo)) : nil;
+	if (rw_should_drop_appstore_acct_notif(name, ui)) {
+		return;
+	}
+	if (orig_nc_post_notif != NULL) {
+		t_in_notif_dedup++;
+		orig_nc_post_notif(self, _cmd, notification);
+		t_in_notif_dedup--;
+	}
+}
+
+/* CommerceDialogHandler / AMSUI ViewControllerNotInWindowHierarchyError:1 live fix */
+static bool
+rw_vc_is_in_window_hierarchy(id vc)
+{
+	if (vc == nil) {
+		return false;
+	}
+	if (![NSThread isMainThread]) {
+		return true;
+	}
+	SEL disSel = sel_registerName("isBeingDismissed");
+	if ([vc respondsToSelector:disSel] && ((BOOL (*)(id, SEL))objc_msgSend)(vc, disSel)) {
+		return false;
+	}
+	SEL vilSel = sel_registerName("viewIfLoaded");
+	if ([vc respondsToSelector:vilSel]) {
+		id view = ((id (*)(id, SEL))objc_msgSend)(vc, vilSel);
+		if (view == nil) {
+			return false;
+		}
+		SEL winSel = sel_registerName("window");
+		id win = [view respondsToSelector:winSel]
+		    ? ((id (*)(id, SEL))objc_msgSend)(view, winSel) : nil;
+		return win != nil;
+	}
+	return false;
+}
+
+static id
+rw_pick_window_from_list(NSArray *wins)
+{
+	if (![wins isKindOfClass:[NSArray class]] || wins.count == 0u) {
+		return nil;
+	}
+	id fallback = nil;
+	for (id w in wins) {
+		id rvc = [w respondsToSelector:sel_registerName("rootViewController")]
+		    ? ((id (*)(id, SEL))objc_msgSend)(w, sel_registerName("rootViewController")) : nil;
+		if (rvc == nil) {
+			continue;
+		}
+		BOOL hidden = [w respondsToSelector:sel_registerName("isHidden")]
+		    ? ((BOOL (*)(id, SEL))objc_msgSend)(w, sel_registerName("isHidden")) : NO;
+		if (hidden) {
+			continue;
+		}
+		BOOL isKey = [w respondsToSelector:sel_registerName("isKeyWindow")]
+		    ? ((BOOL (*)(id, SEL))objc_msgSend)(w, sel_registerName("isKeyWindow")) : NO;
+		if (isKey) {
+			return w;
+		}
+		if (fallback == nil) {
+			fallback = w;
+		}
+	}
+	return fallback;
+}
+
+static id
+rw_find_live_presenting_vc(void)
+{
+	if (![NSThread isMainThread]) {
+		return nil;
+	}
+	Class appCls = objc_getClass("UIApplication");
+	if (appCls == Nil || ![(id)appCls respondsToSelector:sel_registerName("sharedApplication")]) {
+		return nil;
+	}
+	id app = ((id (*)(id, SEL))objc_msgSend)((id)appCls, sel_registerName("sharedApplication"));
+	if (app == nil) {
+		return nil;
+	}
+	id targetWin = nil;
+	Class wsCls = objc_getClass("UIWindowScene");
+	if (wsCls != Nil && [app respondsToSelector:sel_registerName("connectedScenes")]) {
+		id scenes = ((id (*)(id, SEL))objc_msgSend)(app, sel_registerName("connectedScenes"));
+		id fallbackWin = nil;
+		for (id sc in scenes) {
+			if (![sc isKindOfClass:wsCls] || ![sc respondsToSelector:sel_registerName("windows")]) {
+				continue;
+			}
+			NSArray *wins = ((NSArray *(*)(id, SEL))objc_msgSend)(sc, sel_registerName("windows"));
+			id w = rw_pick_window_from_list(wins);
+			if (w == nil) {
+				continue;
+			}
+			NSInteger st = [sc respondsToSelector:sel_registerName("activationState")]
+			    ? ((NSInteger (*)(id, SEL))objc_msgSend)(sc, sel_registerName("activationState")) : -1;
+			if (st == 0) {
+				targetWin = w;
+				break;
+			}
+			if (fallbackWin == nil) {
+				fallbackWin = w;
+			}
+		}
+		if (targetWin == nil) {
+			targetWin = fallbackWin;
+		}
+	}
+	if (targetWin == nil && [app respondsToSelector:sel_registerName("keyWindow")]) {
+		targetWin = ((id (*)(id, SEL))objc_msgSend)(app, sel_registerName("keyWindow"));
+	}
+	if (targetWin == nil && [app respondsToSelector:sel_registerName("windows")]) {
+		NSArray *wins = ((NSArray *(*)(id, SEL))objc_msgSend)(app, sel_registerName("windows"));
+		targetWin = rw_pick_window_from_list(wins);
+	}
+	if (targetWin == nil || ![targetWin respondsToSelector:sel_registerName("rootViewController")]) {
+		return nil;
+	}
+	id rootVC = ((id (*)(id, SEL))objc_msgSend)(targetWin, sel_registerName("rootViewController"));
+	if (rootVC == nil) {
+		return nil;
+	}
+	id cur = rootVC;
+	SEL presSel = sel_registerName("presentedViewController");
+	SEL disSel = sel_registerName("isBeingDismissed");
+	for (int i = 0; i < 16; i++) {
+		id next = [cur respondsToSelector:presSel]
+		    ? ((id (*)(id, SEL))objc_msgSend)(cur, presSel) : nil;
+		if (next == nil || next == cur) {
+			break;
+		}
+		if ([next respondsToSelector:disSel] && ((BOOL (*)(id, SEL))objc_msgSend)(next, disSel)) {
+			break;
+		}
+		if (!rw_vc_is_in_window_hierarchy(next)) {
+			break;
+		}
+		cur = next;
+	}
+	return rw_vc_is_in_window_hierarchy(cur) ? cur : rootVC;
+}
+
+typedef struct {
+	Class cls;
+	SEL sel;
+	IMP orig;
+} rw_cdh_slot_t;
+
+static rw_cdh_slot_t g_cdh_handle_slots[24];
+static unsigned g_cdh_handle_count = 0u;
+static Class g_cdh_pvc_classes[8];
+static IMP g_cdh_pvc_origs[8];
+static unsigned g_cdh_pvc_count = 0u;
+static pthread_mutex_t g_cdh_mu = PTHREAD_MUTEX_INITIALIZER;
+static uint32_t g_cdh_diag_log_cnt = 0u;
+
+static IMP
+rw_cdh_find_orig_pvc(Class cls)
+{
+	pthread_mutex_lock(&g_cdh_mu);
+	for (unsigned i = 0u; i < g_cdh_pvc_count; i++) {
+		if (g_cdh_pvc_classes[i] == cls) {
+			IMP r = g_cdh_pvc_origs[i];
+			pthread_mutex_unlock(&g_cdh_mu);
+			return r;
+		}
+	}
+	pthread_mutex_unlock(&g_cdh_mu);
+	return NULL;
+}
+
+static IMP
+rw_cdh_find_orig_handle(Class cls, SEL sel)
+{
+	pthread_mutex_lock(&g_cdh_mu);
+	for (Class c = cls; c != Nil; c = class_getSuperclass(c)) {
+		for (unsigned i = 0u; i < g_cdh_handle_count; i++) {
+			if (g_cdh_handle_slots[i].cls == c && g_cdh_handle_slots[i].sel == sel) {
+				IMP r = g_cdh_handle_slots[i].orig;
+				pthread_mutex_unlock(&g_cdh_mu);
+				return r;
+			}
+		}
+	}
+	pthread_mutex_unlock(&g_cdh_mu);
+	return NULL;
+}
+
+static id
+hook_cdh_presenting_vc(id self, SEL _cmd)
+{
+	typedef id (*pvc_fn_t)(id, SEL);
+	pvc_fn_t orig_fn = (pvc_fn_t)rw_cdh_find_orig_pvc(object_getClass(self));
+	if (orig_fn == NULL) {
+		orig_fn = (pvc_fn_t)rw_cdh_find_orig_pvc([self class]);
+	}
+	id was = orig_fn != NULL ? orig_fn(self, _cmd) : nil;
+	if (![NSThread isMainThread]) {
+		return was;
+	}
+	if (was == nil || !rw_vc_is_in_window_hierarchy(was)) {
+		id live = rw_find_live_presenting_vc();
+		if (live != nil) {
+			if (__atomic_fetch_add(&g_cdh_diag_log_cnt, 1u, __ATOMIC_RELAXED) < 16u) {
+				rw_log("redwood_store[AppStore]: CommerceDialogHandler presentingVC repaired (%s -> %s)\n",
+				    was != nil ? object_getClassName(was) : "nil", object_getClassName(live));
+			}
+			return live;
+		}
+	}
+	return was;
+}
+
+static void
+rw_repair_dialog_handler_pvc(id handler, const char *ctx_tag)
+{
+	if (handler == nil || ![NSThread isMainThread]) {
+		return;
+	}
+	SEL getSel = sel_registerName("presentingViewController");
+	SEL setSel = sel_registerName("setPresentingViewController:");
+	id cur = nil;
+	if ([handler respondsToSelector:getSel]) {
+		IMP orig_pvc = rw_cdh_find_orig_pvc(object_getClass(handler));
+		if (orig_pvc != NULL) {
+			cur = ((id (*)(id, SEL))orig_pvc)(handler, getSel);
+		} else {
+			cur = ((id (*)(id, SEL))objc_msgSend)(handler, getSel);
+		}
+	}
+	if (cur == nil || !rw_vc_is_in_window_hierarchy(cur)) {
+		id live = rw_find_live_presenting_vc();
+		if (live != nil && live != cur && [handler respondsToSelector:setSel]) {
+			((void (*)(id, SEL, id))objc_msgSend)(handler, setSel, live);
+			if (__atomic_fetch_add(&g_cdh_diag_log_cnt, 1u, __ATOMIC_RELAXED) < 16u) {
+				rw_log("redwood_store[AppStore]: %s setPresentingVC (%s -> %s)\n",
+				    ctx_tag != NULL ? ctx_tag : "CDH",
+				    cur != nil ? object_getClassName(cur) : "nil", object_getClassName(live));
+			}
+		}
+	}
+}
+
+static void
+rw_cdh_invoke_handle(id self, SEL _cmd, id req, id completion, bool allow_retry)
+{
+	typedef void (*cdh_fn_t)(id, SEL, id, id);
+	cdh_fn_t orig_fn = (cdh_fn_t)rw_cdh_find_orig_handle(object_getClass(self), _cmd);
+	if (orig_fn == NULL) {
+		return;
+	}
+	if ([NSThread isMainThread]) {
+		rw_repair_dialog_handler_pvc(self, sel_getName(_cmd));
+	}
+	if (completion == nil) {
+		orig_fn(self, _cmd, req, completion);
+		return;
+	}
+	void (^origCb)(id, id) = [(void (^)(id, id))completion copy];
+	void (^wrapped)(id, id) = ^(id res, id err) {
+		NSError *errObj = [err isKindOfClass:[NSError class]] ? (NSError *)err : nil;
+		const char *edom = (errObj != nil && errObj.domain.UTF8String != NULL)
+		    ? errObj.domain.UTF8String : "none";
+		long ecode = errObj != nil ? (long)errObj.code : 0L;
+		if (allow_retry && errObj != nil && rw_is_vc_not_in_window_err(edom, ecode)) {
+			if (__atomic_fetch_add(&g_cdh_diag_log_cnt, 1u, __ATOMIC_RELAXED) < 24u) {
+				rw_log("redwood_store[AppStore]: CommerceDialogHandler %s caught %s:%ld -> retrying on main window VC\n",
+				    sel_getName(_cmd), edom, ecode);
+			}
+			dispatch_async(dispatch_get_main_queue(), ^{
+				rw_cdh_invoke_handle(self, _cmd, req, origCb, false);
+			});
+			return;
+		}
+		if (errObj != nil && __atomic_fetch_add(&g_cdh_diag_log_cnt, 1u, __ATOMIC_RELAXED) < 24u) {
+			rw_log("redwood_store[AppStore]: CommerceDialogHandler %s done res=%d err=%s:%ld %.120s\n",
+			    sel_getName(_cmd), res != nil ? 1 : 0, edom, ecode,
+			    errObj.localizedDescription.UTF8String != NULL
+			        ? errObj.localizedDescription.UTF8String : "");
+		}
+		origCb(res, err);
+	};
+	orig_fn(self, _cmd, req, wrapped);
+}
+
+static void
+hook_cdh_handle_req_comp(id self, SEL _cmd, id req, id completion)
+{
+	rw_cdh_invoke_handle(self, _cmd, req, completion, true);
+}
+
+static void
+rw_hook_commerce_dialog_class(Class cls)
+{
+	if (cls == Nil) {
+		return;
+	}
+	pthread_mutex_lock(&g_cdh_mu);
+	for (unsigned i = 0u; i < g_cdh_pvc_count; i++) {
+		if (g_cdh_pvc_classes[i] == cls) {
+			pthread_mutex_unlock(&g_cdh_mu);
+			return;
+		}
+	}
+	pthread_mutex_unlock(&g_cdh_mu);
+
+	const char *cname = class_getName(cls);
+	int hooked = 0;
+	SEL pvcSel = sel_registerName("presentingViewController");
+	Method pvcM = class_getInstanceMethod(cls, pvcSel);
+	if (pvcM != NULL) {
+		char *retType = method_copyReturnType(pvcM);
+		bool retOk = (retType != NULL && retType[0] == '@');
+		if (retType != NULL) free(retType);
+		if (retOk && method_getNumberOfArguments(pvcM) == 2u) {
+			IMP orig = NULL;
+			if (rw_hook_method(cname, "presentingViewController", false,
+			        (IMP)hook_cdh_presenting_vc, &orig)) {
+				pthread_mutex_lock(&g_cdh_mu);
+				if (g_cdh_pvc_count < 8u) {
+					g_cdh_pvc_classes[g_cdh_pvc_count] = cls;
+					g_cdh_pvc_origs[g_cdh_pvc_count] = orig;
+					g_cdh_pvc_count++;
+				}
+				pthread_mutex_unlock(&g_cdh_mu);
+				hooked++;
+			}
+		}
+	}
+
+	unsigned int mcnt = 0u;
+	Method *ml = class_copyMethodList(cls, &mcnt);
+	NSMutableString *foundSels = [NSMutableString string];
+	for (unsigned int i = 0u; i < mcnt; i++) {
+		SEL s = method_getName(ml[i]);
+		const char *sn = sel_getName(s);
+		if (sn == NULL || strncmp(sn, "handle", 6u) != 0) {
+			continue;
+		}
+		if (foundSels.length > 0) [foundSels appendString:@","];
+		[foundSels appendFormat:@"%s", sn];
+		char *retType = method_copyReturnType(ml[i]);
+		char *arg3Type = method_getNumberOfArguments(ml[i]) == 4u
+		    ? method_copyArgumentType(ml[i], 3u) : NULL;
+		bool sigOk = (retType != NULL && retType[0] == 'v' &&
+		    arg3Type != NULL && arg3Type[0] == '@');
+		if (retType != NULL) free(retType);
+		if (arg3Type != NULL) free(arg3Type);
+		if (!sigOk) {
+			continue;
+		}
+		IMP orig = NULL;
+		if (rw_hook_method(cname, sn, false, (IMP)hook_cdh_handle_req_comp, &orig)) {
+			pthread_mutex_lock(&g_cdh_mu);
+			if (g_cdh_handle_count < 24u) {
+				g_cdh_handle_slots[g_cdh_handle_count].cls = cls;
+				g_cdh_handle_slots[g_cdh_handle_count].sel = s;
+				g_cdh_handle_slots[g_cdh_handle_count].orig = orig;
+				g_cdh_handle_count++;
+			}
+			pthread_mutex_unlock(&g_cdh_mu);
+			hooked++;
+		}
+	}
+	if (ml != NULL) free(ml);
+	if (hooked > 0 || foundSels.length > 0) {
+		rw_log("redwood_store[AppStore]: CommerceDialogHandler cls=%s hooked=%d methods=[%.240s]\n",
+		    cname, hooked, foundSels.UTF8String != NULL ? foundSels.UTF8String : "");
+	}
+}
+
+static id (*orig_amsui_alert_pvc)(id, SEL);
+static id (*orig_amsui_dlg_pvc)(id, SEL);
+static id (*orig_amsui_auth_pvc)(id, SEL);
+
+static id
+rw_amsui_repair_pvc_if_detached(id was, const char *tag)
+{
+	if (was == nil || ![NSThread isMainThread] || rw_vc_is_in_window_hierarchy(was)) {
+		return was;
+	}
+	id live = rw_find_live_presenting_vc();
+	if (live != nil) {
+		if (__atomic_fetch_add(&g_cdh_diag_log_cnt, 1u, __ATOMIC_RELAXED) < 16u) {
+			rw_log("redwood_store[AppStore]: %s detached presentingVC (%s -> %s)\n",
+			    tag, object_getClassName(was), object_getClassName(live));
+		}
+		return live;
+	}
+	return was;
+}
+
+static id hook_amsui_alert_pvc(id self, SEL _cmd) {
+	id was = orig_amsui_alert_pvc != NULL ? orig_amsui_alert_pvc(self, _cmd) : nil;
+	return rw_amsui_repair_pvc_if_detached(was, "AMSUIAlertDialogTask");
+}
+static id hook_amsui_dlg_pvc(id self, SEL _cmd) {
+	id was = orig_amsui_dlg_pvc != NULL ? orig_amsui_dlg_pvc(self, _cmd) : nil;
+	return rw_amsui_repair_pvc_if_detached(was, "AMSUIDialogPresentationTask");
+}
+static id hook_amsui_auth_pvc(id self, SEL _cmd) {
+	id was = orig_amsui_auth_pvc != NULL ? orig_amsui_auth_pvc(self, _cmd) : nil;
+	return rw_amsui_repair_pvc_if_detached(was, "AMSUIAuthenticateTask");
+}
+
+/* Purchase History & FamilyCircle diagnostics for AppStore / appstored */
+static void (*orig_asd_ph_exec)(id, SEL, id, id);
+static void (*orig_asd_ph_upd)(id, SEL, NSUInteger, id);
+static void (*orig_asd_ph_upd_acct)(id, SEL, id, NSUInteger, id);
+static void (*orig_fa_fetch_start)(id, SEL, id);
+static uint32_t g_ph_diag_cnt = 0u;
+
+static void
+hook_asd_ph_exec(id self, SEL _cmd, id query, id handler)
+{
+	uint32_t seq = __atomic_fetch_add(&g_ph_diag_cnt, 1u, __ATOMIC_RELAXED);
+	if (seq < 24u) {
+		rw_log("redwood_store[%s]: ASDPurchaseHistory[%u] executeQuery start (%s)\n",
+		    g_proc, seq, query != nil ? object_getClassName(query) : "nil");
+	}
+	if (orig_asd_ph_exec == NULL) {
+		return;
+	}
+	if (handler == nil) {
+		orig_asd_ph_exec(self, _cmd, query, handler);
+		return;
+	}
+	void (^origCb)(id, id) = [(void (^)(id, id))handler copy];
+	void (^wrapped)(id, id) = ^(id results, id error) {
+		if (seq < 24u) {
+			unsigned long cnt = [results isKindOfClass:[NSArray class]]
+			    ? (unsigned long)[(NSArray *)results count] : 0UL;
+			NSError *errObj = [error isKindOfClass:[NSError class]] ? (NSError *)error : nil;
+			rw_log("redwood_store[%s]: ASDPurchaseHistory[%u] executeQuery done cnt=%lu err=%s:%ld %.120s\n",
+			    g_proc, seq, cnt,
+			    errObj != nil && errObj.domain.UTF8String != NULL ? errObj.domain.UTF8String : "none",
+			    errObj != nil ? (long)errObj.code : 0L,
+			    errObj != nil && errObj.localizedDescription.UTF8String != NULL
+			        ? errObj.localizedDescription.UTF8String : "");
+		}
+		origCb(results, error);
+	};
+	orig_asd_ph_exec(self, _cmd, query, wrapped);
+}
+
+static void
+hook_asd_ph_upd(id self, SEL _cmd, NSUInteger ctx, id handler)
+{
+	uint32_t seq = __atomic_fetch_add(&g_ph_diag_cnt, 1u, __ATOMIC_RELAXED);
+	if (seq < 24u) {
+		rw_log("redwood_store[%s]: ASDPurchaseHistory[%u] updateWithContext(%lu) start\n",
+		    g_proc, seq, (unsigned long)ctx);
+	}
+	if (orig_asd_ph_upd == NULL) {
+		return;
+	}
+	if (handler == nil) {
+		orig_asd_ph_upd(self, _cmd, ctx, handler);
+		return;
+	}
+	void (^origCb)(id) = [(void (^)(id))handler copy];
+	void (^wrapped)(id) = ^(id error) {
+		if (seq < 24u) {
+			NSError *errObj = [error isKindOfClass:[NSError class]] ? (NSError *)error : nil;
+			rw_log("redwood_store[%s]: ASDPurchaseHistory[%u] updateWithContext done err=%s:%ld %.120s\n",
+			    g_proc, seq,
+			    errObj != nil && errObj.domain.UTF8String != NULL ? errObj.domain.UTF8String : "none",
+			    errObj != nil ? (long)errObj.code : 0L,
+			    errObj != nil && errObj.localizedDescription.UTF8String != NULL
+			        ? errObj.localizedDescription.UTF8String : "");
+		}
+		origCb(error);
+	};
+	orig_asd_ph_upd(self, _cmd, ctx, wrapped);
+}
+
+static void
+hook_asd_ph_upd_acct(id self, SEL _cmd, id accountID, NSUInteger ctx, id handler)
+{
+	uint32_t seq = __atomic_fetch_add(&g_ph_diag_cnt, 1u, __ATOMIC_RELAXED);
+	if (seq < 24u) {
+		rw_log("redwood_store[%s]: ASDPurchaseHistory[%u] updateForAccountID(%llu, ctx=%lu) start\n",
+		    g_proc, seq, (unsigned long long)rw_extract_dsid(accountID), (unsigned long)ctx);
+	}
+	if (orig_asd_ph_upd_acct == NULL) {
+		return;
+	}
+	if (handler == nil) {
+		orig_asd_ph_upd_acct(self, _cmd, accountID, ctx, handler);
+		return;
+	}
+	void (^origCb)(id) = [(void (^)(id))handler copy];
+	void (^wrapped)(id) = ^(id error) {
+		if (seq < 24u) {
+			NSError *errObj = [error isKindOfClass:[NSError class]] ? (NSError *)error : nil;
+			rw_log("redwood_store[%s]: ASDPurchaseHistory[%u] updateForAccountID done err=%s:%ld %.120s\n",
+			    g_proc, seq,
+			    errObj != nil && errObj.domain.UTF8String != NULL ? errObj.domain.UTF8String : "none",
+			    errObj != nil ? (long)errObj.code : 0L,
+			    errObj != nil && errObj.localizedDescription.UTF8String != NULL
+			        ? errObj.localizedDescription.UTF8String : "");
+		}
+		origCb(error);
+	};
+	orig_asd_ph_upd_acct(self, _cmd, accountID, ctx, wrapped);
+}
+
+static void
+hook_fa_fetch_start(id self, SEL _cmd, id handler)
+{
+	uint32_t seq = __atomic_fetch_add(&g_ph_diag_cnt, 1u, __ATOMIC_RELAXED);
+	if (seq < 16u) {
+		rw_log("redwood_store[AppStore]: FAFetchFamilyCircleRequest[%u] start\n", seq);
+	}
+	if (orig_fa_fetch_start == NULL) {
+		return;
+	}
+	if (handler == nil) {
+		orig_fa_fetch_start(self, _cmd, handler);
+		return;
+	}
+	void (^origCb)(id, id) = [(void (^)(id, id))handler copy];
+	void (^wrapped)(id, id) = ^(id fc, id error) {
+		if (seq < 16u) {
+			NSError *errObj = [error isKindOfClass:[NSError class]] ? (NSError *)error : nil;
+			rw_log("redwood_store[AppStore]: FAFetchFamilyCircleRequest[%u] done fc=%d err=%s:%ld %.120s\n",
+			    seq, fc != nil ? 1 : 0,
+			    errObj != nil && errObj.domain.UTF8String != NULL ? errObj.domain.UTF8String : "none",
+			    errObj != nil ? (long)errObj.code : 0L,
+			    errObj != nil && errObj.localizedDescription.UTF8String != NULL
+			        ? errObj.localizedDescription.UTF8String : "");
+		}
+		origCb(fc, error);
+	};
+	orig_fa_fetch_start(self, _cmd, wrapped);
+}
+
+static void
+rw_install_appstore_ui_hooks(void)
+{
+	if (!g_is_appstore) {
+		return;
+	}
+	static bool done_nc = false;
+	static bool done_amsui_pvc = false;
+	static bool done_fa = false;
+	static uint32_t last_cdh_scan_epoch = UINT32_MAX;
+
+	if (!done_nc && objc_getClass("NSNotificationCenter") != Nil) {
+		int cnt = 0;
+		cnt += rw_hook_method("NSNotificationCenter", "postNotificationName:object:userInfo:",
+		    false, (IMP)hook_nc_post_name, (IMP *)&orig_nc_post_name) ? 1 : 0;
+		cnt += rw_hook_method("NSNotificationCenter", "postNotification:",
+		    false, (IMP)hook_nc_post_notif, (IMP *)&orig_nc_post_notif) ? 1 : 0;
+		if (cnt > 0) {
+			done_nc = true;
+			rw_log("redwood_store[AppStore]: account notification dedup armed (%d)\n", cnt);
+		}
+	}
+	if (!done_amsui_pvc && objc_getClass("AMSUIAlertDialogTask") != Nil) {
+		int cnt = 0;
+		cnt += rw_hook_method("AMSUIAlertDialogTask", "presentingViewController",
+		    false, (IMP)hook_amsui_alert_pvc, (IMP *)&orig_amsui_alert_pvc) ? 1 : 0;
+		cnt += rw_hook_method("AMSUIDialogPresentationTask", "presentingViewController",
+		    false, (IMP)hook_amsui_dlg_pvc, (IMP *)&orig_amsui_dlg_pvc) ? 1 : 0;
+		cnt += rw_hook_method("AMSUIAuthenticateTask", "presentingViewController",
+		    false, (IMP)hook_amsui_auth_pvc, (IMP *)&orig_amsui_auth_pvc) ? 1 : 0;
+		if (cnt > 0) {
+			done_amsui_pvc = true;
+			rw_log("redwood_store[AppStore]: AMSUI presentingVC guard armed (%d)\n", cnt);
+		}
+	}
+	if (!done_fa && objc_getClass("FAFetchFamilyCircleRequest") != Nil) {
+		Method m = class_getInstanceMethod(objc_getClass("FAFetchFamilyCircleRequest"),
+		    sel_registerName("startRequestWithCompletionHandler:"));
+		if (m != NULL && method_getNumberOfArguments(m) == 3u &&
+		    rw_hook_method("FAFetchFamilyCircleRequest", "startRequestWithCompletionHandler:",
+		        false, (IMP)hook_fa_fetch_start, (IMP *)&orig_fa_fetch_start)) {
+			done_fa = true;
+			rw_log("redwood_store[AppStore]: FAFetchFamilyCircleRequest trace armed\n");
+		}
+	}
+	pthread_mutex_lock(&g_cdh_mu);
+	bool have_cdh = (g_cdh_pvc_count > 0u || g_cdh_handle_count > 0u);
+	pthread_mutex_unlock(&g_cdh_mu);
+	uint32_t epoch = __atomic_load_n(&g_late_image_epoch, __ATOMIC_ACQUIRE);
+	if (!have_cdh && last_cdh_scan_epoch != epoch) {
+		last_cdh_scan_epoch = epoch;
+		const char *known[3] = {
+			"CommerceDialogHandler",
+			"AppStore.CommerceDialogHandler",
+			"AppStoreKit.CommerceDialogHandler",
+		};
+		for (int i = 0; i < 3; i++) {
+			Class c = objc_getClass(known[i]);
+			if (c != Nil) {
+				rw_hook_commerce_dialog_class(c);
+			}
+		}
+		pthread_mutex_lock(&g_cdh_mu);
+		have_cdh = (g_cdh_pvc_count > 0u || g_cdh_handle_count > 0u);
+		pthread_mutex_unlock(&g_cdh_mu);
+		if (!have_cdh) {
+			unsigned int ncls = 0u;
+			Class *cl = objc_copyClassList(&ncls);
+			if (cl != NULL) {
+				for (unsigned int i = 0u; i < ncls; i++) {
+					const char *nm = class_getName(cl[i]);
+					if (rw_class_name_is_commerce_dialog_handler(nm)) {
+						rw_hook_commerce_dialog_class(cl[i]);
+					}
+				}
+				free(cl);
+			}
+		}
+	}
+}
+
 static void
 install_store_hooks(void)
 {
@@ -7807,8 +8787,11 @@ install_store_hooks(void)
 	static bool done_rp = false;
 	static bool done_req = false;
 	static bool done_asd = false;
+	static bool done_asd_ph = false;
 	static bool done_shim = false;
 	static bool done_serial = false;
+
+	rw_install_appstore_ui_hooks();
 
 	if (!done_serial && objc_getClass("AMSDevice") != Nil) {
 		if (rw_hook_method("AMSDevice", "serialNumber", true,
@@ -7879,6 +8862,8 @@ install_store_hooks(void)
 		int cnt = 0;
 		cnt += rw_hook_method("ACAccount", "ams_storefront", false, (IMP)hook_ams_storefront, (IMP *)&orig_ams_storefront) ? 1 : 0;
 		cnt += rw_hook_method("ACAccount", "ams_storefrontForMediaType:", false, (IMP)hook_ams_storefront_media, (IMP *)&orig_ams_storefront_media) ? 1 : 0;
+		cnt += rw_hook_method("ACAccount", "ams_setStorefront:", false, (IMP)hook_ams_set_storefront, (IMP *)&orig_ams_set_storefront) ? 1 : 0;
+		cnt += rw_hook_method("ACAccount", "ams_setStorefront:forMediaType:", false, (IMP)hook_ams_set_storefront_media, (IMP *)&orig_ams_set_storefront_media) ? 1 : 0;
 		cnt += rw_hook_method("AMSBagNetworkDataSource", "cachedStorefront", false, (IMP)hook_cached_storefront, (IMP *)&orig_cached_storefront) ? 1 : 0;
 		cnt += rw_hook_method("AMSBagFixedAccountProvider", "bagStorefrontForAccountMediaType:", false, (IMP)hook_bag_storefront_fixed, (IMP *)&orig_bag_storefront_fixed) ? 1 : 0;
 		cnt += rw_hook_method("AMSBagActiveAccountProvider", "bagStorefrontForAccountMediaType:", false, (IMP)hook_bag_storefront_active, (IMP *)&orig_bag_storefront_active) ? 1 : 0;
@@ -7898,7 +8883,8 @@ install_store_hooks(void)
 			done_ams = true;
 			rw_record_boot_hooks(RW_GRP_AMS, cnt);
 			if (g_store_verbose) {
-				rw_log("redwood_store[%s]: store AMS hooks installed (%d, sf=%s)\n", g_proc, cnt, g_storefront.UTF8String);
+				NSString *sf = rw_get_storefront();
+				rw_log("redwood_store[%s]: store AMS hooks installed (%d, sf=%s)\n", g_proc, cnt, sf.UTF8String);
 			}
 		}
 	}
@@ -7910,6 +8896,33 @@ install_store_hooks(void)
 			if (g_store_verbose) {
 				rw_log("redwood_store[%s]: ASDPurchaseManager purchase trace armed\n", g_proc);
 			}
+		}
+	}
+	if (!g_is_accountsd && !done_asd_ph && objc_getClass("ASDPurchaseHistory") != Nil) {
+		Class phCls = objc_getClass("ASDPurchaseHistory");
+		int cnt = 0;
+		Method m1 = class_getInstanceMethod(phCls, sel_registerName("executeQuery:withResultHandler:"));
+		if (m1 != NULL && method_getNumberOfArguments(m1) == 4u &&
+		    rw_hook_method("ASDPurchaseHistory", "executeQuery:withResultHandler:", false,
+		        (IMP)hook_asd_ph_exec, (IMP *)&orig_asd_ph_exec)) {
+			cnt++;
+		}
+		Method m2 = class_getInstanceMethod(phCls, sel_registerName("updateWithContext:withCompletionHandler:"));
+		if (m2 != NULL && method_getNumberOfArguments(m2) == 4u &&
+		    rw_hook_method("ASDPurchaseHistory", "updateWithContext:withCompletionHandler:", false,
+		        (IMP)hook_asd_ph_upd, (IMP *)&orig_asd_ph_upd)) {
+			cnt++;
+		}
+		Method m3 = class_getInstanceMethod(phCls, sel_registerName("updateForAccountID:withContext:withCompletionHandler:"));
+		if (m3 != NULL && method_getNumberOfArguments(m3) == 5u &&
+		    rw_hook_method("ASDPurchaseHistory", "updateForAccountID:withContext:withCompletionHandler:", false,
+		        (IMP)hook_asd_ph_upd_acct, (IMP *)&orig_asd_ph_upd_acct)) {
+			cnt++;
+		}
+		if (cnt > 0) {
+			done_asd_ph = true;
+			rw_record_boot_hooks(RW_GRP_ASD, cnt);
+			rw_log("redwood_store[%s]: ASDPurchaseHistory trace armed (%d)\n", g_proc, cnt);
 		}
 	}
 	if (!done_shim && objc_getClass("ISAMSBagShim") != Nil) {
@@ -13748,7 +14761,7 @@ rw_dd_fetch_plaintext_asset(uint64_t itemId, uint64_t evid, uint64_t dsidHint,
 		}
 	}
 	if (storefront == nil) {
-		storefront = (cachedSf.length > 0) ? cachedSf : (g_storefront != nil ? g_storefront : @DEFAULT_STOREFRONT);
+		storefront = (cachedSf.length > 0) ? cachedSf : rw_get_storefront();
 	}
 
 	const char *xtokSrc = "none";
@@ -16838,27 +17851,47 @@ rw_register_add_image_cb(void)
 	}
 }
 
+static bool
+rw_read_storefront_file(const char *path, char *out, size_t cap)
+{
+	if (path == NULL || out == NULL || cap == 0u) {
+		return false;
+	}
+	out[0] = '\0';
+	int fd = rw_open_retry(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0);
+	if (fd < 0) {
+		return false;
+	}
+	struct stat st;
+	if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
+		ssize_t n;
+		do {
+			n = read(fd, out, cap - 1u);
+		} while (n < 0 && errno == EINTR);
+		if (n > 0) {
+			out[n] = '\0';
+			out[strcspn(out, "\r\n \t")] = '\0';
+		}
+	}
+	close(fd);
+	return rw_storefront_is_valid(out);
+}
+
 static void
 rw_load_storefront(void)
 {
 	char buf[64] = "";
-	int fd = rw_open_retry("/private/var/hakios_sapd/storefront.txt", O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0);
-	if (fd >= 0) {
-		struct stat st;
-		if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
-			ssize_t n;
-			do {
-				n = read(fd, buf, sizeof(buf) - 1u);
-			} while (n < 0 && errno == EINTR);
-			if (n > 0) {
-				buf[n] = '\0';
-				buf[strcspn(buf, "\r\n \t")] = '\0';
-			}
-		}
-		close(fd);
+	bool synced = false;
+	if (rw_read_storefront_file(RW_RUNTIME_STOREFRONT_PATH, buf, sizeof(buf))) {
+		synced = true;
+	} else {
+		(void)rw_read_storefront_file("/private/var/hakios_sapd/storefront.txt", buf, sizeof(buf));
 	}
 	NSString *parsed = buf[0] != '\0' ? [NSString stringWithUTF8String:buf] : nil;
+	pthread_mutex_lock(&g_storefront_mu);
 	g_storefront = (parsed != nil && parsed.length > 0) ? parsed : @DEFAULT_STOREFRONT;
+	g_storefront_synced = synced;
+	pthread_mutex_unlock(&g_storefront_mu);
 }
 
 typedef Boolean (*rw_sc_reach_flags_fn_t)(void *target, uint32_t *flags);
@@ -17430,7 +18463,7 @@ redwood_store26_init(void)
 
 	rw_install_store_crash_diag();
 	rw_install_all_objc_hooks();
-	if (g_is_authkit_ui) {
+	if (g_is_authkit_ui || strcmp(g_proc, "familycircled") == 0) {
 		install_http3_session_hooks();
 	}
 	if (g_wants_vfx) {
@@ -17442,9 +18475,10 @@ redwood_store26_init(void)
 	if (rw_store_should_log_boot_banner(g_is_appstored, g_is_appstore, g_store_verbose) ||
 	    rw_store_should_tee_appstore_diag()) {
 		rw_format_boot_hooks(hooks_buf, sizeof(hooks_buf));
+		NSString *bootSf = rw_get_storefront();
 		rw_log("redwood_store[%s]: loaded (store=%d appstore=%d akd=%d kc=%d sf=%s hooks=%s)\n",
 		    g_proc, g_is_store_proc ? 1 : 0, g_is_appstore ? 1 : 0, g_is_akd ? 1 : 0,
-		    g_needs_kc_compat ? 1 : 0, g_storefront != nil ? g_storefront.UTF8String : DEFAULT_STOREFRONT,
+		    g_needs_kc_compat ? 1 : 0, bootSf.UTF8String != NULL ? bootSf.UTF8String : DEFAULT_STOREFRONT,
 		    hooks_buf);
 	}
 	if (!rw_store_hooks_complete_for_proc() || g_wants_vfx) {
