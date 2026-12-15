@@ -1913,6 +1913,7 @@ Sys fsctl_call(int n, const uint64_t* a) {
     case 0x40084a73u:  // APFSIOC_GET_SYNC_ROOT
     case 0xc0284a20u:  // APFSIOC_GET_DIR_STATS
     case 0x80084a02u:  // APFSIOC_MAINTAIN_DIR_STATS
+    case 0xc00c4114u:  // FSIOC_CAS_BSDFLAGS
       break;
     case 0x80104102u:  // FSIOC_SET_PACKAGE_EXTS
       return Sys::ok();
@@ -2009,6 +2010,21 @@ Sys fsctl_call(int n, const uint64_t* a) {
     }
     case 0x80084a02u:  // APFSIOC_MAINTAIN_DIR_STATS
       return Sys::ok();
+    case 0xc00c4114u: {  // FSIOC_CAS_BSDFLAGS
+      if (int e = check_buf(12)) return Sys::fail(e);
+      struct CasBsdFlags {
+        uint32_t expected_flags;
+        uint32_t new_flags;
+        uint32_t actual_flags;
+      } cas{};
+      memcpy(&cas, gp<uint8_t>(data), sizeof cas);
+      if (int e = d::cas_guest_flags(hp, fd, cas.expected_flags, cas.new_flags,
+                                     &cas.actual_flags, follow)) {
+        return Sys::fail(e);
+      }
+      memcpy(gp<uint8_t>(data), &cas, sizeof cas);
+      return Sys::ok();
+    }
   }
   return Sys::ok();
 }

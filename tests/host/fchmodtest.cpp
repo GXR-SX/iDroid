@@ -196,6 +196,39 @@ int main() {
     unlink(sealed_host.c_str());
   }
 
+  // 8. cas_guest_flags (FSIOC_CAS_BSDFLAGS): swap on match, preserve on mismatch, EROFS on sealed.
+  int cfd = open(file_host.c_str(), O_RDWR | O_CLOEXEC);
+  check(cfd >= 0, "open doc.txt for cas_guest_flags");
+  if (cfd >= 0) {
+    uint32_t actual = 0xffffffffu;
+    r = d::cas_guest_flags(file_host.c_str(), cfd, 0u, 0x40u /* UF_TRACKED */, &actual, true);
+    check(r == 0 && actual == 0u && d::get_guest_flags(file_host.c_str(), cfd, true) == 0x40u,
+          "cas_guest_flags match 0 -> 0x40 updates flags and reports actual=0");
+
+    actual = 0u;
+    r = d::cas_guest_flags(file_host.c_str(), cfd, 0u, 0x8000u, &actual, true);
+    check(r == 0 && actual == 0x40u && d::get_guest_flags(file_host.c_str(), cfd, true) == 0x40u,
+          "cas_guest_flags mismatch preserves 0x40 and reports actual=0x40");
+
+    r = d::cas_guest_flags(file_host.c_str(), cfd, 0x40u, 0x8040u, &actual, true);
+    check(r == 0 && actual == 0x40u && d::get_guest_flags(file_host.c_str(), cfd, true) == 0x8040u,
+          "cas_guest_flags path match 0x40 -> 0x8040 updates flags");
+
+    r = d::cas_guest_flags(missing_host.c_str(), -1, 0u, 0x40u, &actual, true);
+    check(r == d::ENOENT_, "cas_guest_flags missing path returns ENOENT_");
+
+    int sfd2 = open(sealed_host.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0644);
+    if (sfd2 >= 0) {
+      d::g_macos_ssv = true;
+      r = d::cas_guest_flags(sealed_host.c_str(), sfd2, 0x00080000u, 0u, &actual, true);
+      check(r == d::EROFS_ && actual == 0x00080000u, "cas_guest_flags sealed returns EROFS_");
+      d::g_macos_ssv = false;
+      close(sfd2);
+      unlink(sealed_host.c_str());
+    }
+    close(cfd);
+  }
+
   unlink(file_host.c_str());
   rmdir(sys_lib.c_str());
   rmdir(sys_dir.c_str());

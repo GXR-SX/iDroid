@@ -836,6 +836,58 @@ rw_auth_configurator_is_shield_decoy(
 	       http_st == 403L || http_st == 404L || http_st == 503L;
 }
 
+static inline bool
+rw_auth_configurator_normalize_redirect_url(const char *url, char *out, size_t cap)
+{
+	if (!rw_auth_configurator_redirect_allowed(url) || out == NULL || cap == 0u) {
+		return false;
+	}
+	const char *scheme = strstr(url, "://");
+	if (scheme == NULL) {
+		return false;
+	}
+	const char *path_start = strchr(scheme + 3u, '/');
+	if (path_start == NULL) {
+		return false;
+	}
+	const char *path_end = path_start;
+	while (*path_end != '\0' && *path_end != '?' && *path_end != '#') {
+		path_end++;
+	}
+	static const char kAuthNoSlash[] = "/WebObjects/MZFinance.woa/wa/authenticate";
+	size_t target_len = sizeof(kAuthNoSlash) - 1u;
+	if ((size_t)(path_end - path_start) != target_len ||
+	    strncmp(path_start, kAuthNoSlash, target_len) != 0) {
+		return false;
+	}
+	size_t prefix_len = (size_t)(path_end - url);
+	size_t tail_len = strlen(path_end);
+	if (prefix_len + 1u + tail_len + 1u > cap) {
+		return false;
+	}
+	memcpy(out, url, prefix_len);
+	out[prefix_len] = '/';
+	memcpy(out + prefix_len + 1u, path_end, tail_len + 1u);
+	return true;
+}
+
+static inline bool
+rw_is_mzpurchase_daap_url(const char *host, const char *path)
+{
+	if (host == NULL || host[0] == '\0' || path == NULL) {
+		return false;
+	}
+	static const char kSuffix[] = ".itunes.apple.com";
+	size_t hlen = strlen(host);
+	size_t slen = sizeof(kSuffix) - 1u;
+	if (hlen <= slen || !rw_store_str_eq_ci(host + (hlen - slen), kSuffix)) {
+		return false;
+	}
+	static const char kDaap[] = "/WebObjects/MZPurchaseDaap.woa";
+	size_t dlen = sizeof(kDaap) - 1u;
+	return strncmp(path, kDaap, dlen) == 0 && (path[dlen] == '\0' || path[dlen] == '/');
+}
+
 #ifdef __cplusplus
 }
 #endif

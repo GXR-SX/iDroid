@@ -239,6 +239,22 @@ uint32_t get_guest_flags(const char* host_path, int fd, bool follow) {
   return n == 4 ? flags : 0;
 }
 
+int cas_guest_flags(const char* host_path, int fd, uint32_t expected_flags,
+                    uint32_t new_flags, uint32_t* actual_flags_out, bool follow) {
+  if (!host_path && fd < 0) return EBADF_;
+  if (host_path ? is_macos_sealed_host_path(host_path) : is_macos_sealed_fd(fd)) {
+    if (actual_flags_out) *actual_flags_out = 0x00080000u;  // SF_RESTRICTED
+    return EROFS_;
+  }
+  struct ::stat st;
+  int sr = fd >= 0 ? fstat(fd, &st) : (follow ? ::stat(host_path, &st) : lstat(host_path, &st));
+  if (sr != 0) return err(errno);
+  uint32_t cur = get_guest_flags(host_path, fd, follow);
+  if (actual_flags_out) *actual_flags_out = cur;
+  if (cur != expected_flags) return 0;
+  return set_guest_flags(host_path, fd, new_flags, follow);
+}
+
 // Without a recorded owner: the mobile user's home is mobile's (501), the rest root's.
 uint32_t default_owner(const char* host_path, int fd) {
   char buf[4096];

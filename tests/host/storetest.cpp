@@ -581,6 +581,39 @@ static void test_configurator_gate_and_redirect() {
   check(!rw_auth_configurator_is_shield_decoy(503L, true, false), "503 with responding-instance is not decoy");
   check(!rw_auth_configurator_is_shield_decoy(200L, false, false), "200 without responding-instance is not decoy");
   check(!rw_auth_configurator_is_shield_decoy(0L, false, false), "0 network error is not decoy");
+
+  char norm[256] = "";
+  check(rw_auth_configurator_normalize_redirect_url(
+            "https://p42-buy.itunes.apple.com/WebObjects/MZFinance.woa/wa/authenticate",
+            norm, sizeof(norm)) &&
+            strcmp(norm, "https://p42-buy.itunes.apple.com/WebObjects/MZFinance.woa/wa/authenticate/") == 0,
+        "normalize_redirect_url appends trailing slash on authenticate");
+  check(rw_auth_configurator_normalize_redirect_url(
+            "https://p42-buy.itunes.apple.com/WebObjects/MZFinance.woa/wa/authenticate?guid=abc",
+            norm, sizeof(norm)) &&
+            strcmp(norm, "https://p42-buy.itunes.apple.com/WebObjects/MZFinance.woa/wa/authenticate/?guid=abc") == 0,
+        "normalize_redirect_url preserves query after trailing slash");
+  check(!rw_auth_configurator_normalize_redirect_url(
+            "https://p42-buy.itunes.apple.com/WebObjects/MZFinance.woa/wa/authenticate/",
+            norm, sizeof(norm)),
+        "normalize_redirect_url leaves trailing slash unchanged");
+  check(!rw_auth_configurator_normalize_redirect_url(
+            "https://evil.example.com/WebObjects/MZFinance.woa/wa/authenticate",
+            norm, sizeof(norm)),
+        "normalize_redirect_url rejects disallowed host");
+
+  check(rw_is_mzpurchase_daap_url("pd.itunes.apple.com",
+                                  "/WebObjects/MZPurchaseDaap.woa/purchase/databases/101/items"),
+        "mzpurchase_daap matches pd.itunes.apple.com items");
+  check(rw_is_mzpurchase_daap_url("P42-PD.ITUNES.APPLE.COM",
+                                  "/WebObjects/MZPurchaseDaap.woa/purchase/databases/201/update"),
+        "mzpurchase_daap matches uppercase host");
+  check(!rw_is_mzpurchase_daap_url("p42-buy.itunes.apple.com",
+                                   "/WebObjects/MZBuy.woa/wa/buyProduct"),
+        "mzpurchase_daap rejects buyProduct");
+  check(!rw_is_mzpurchase_daap_url("evil.com",
+                                   "/WebObjects/MZPurchaseDaap.woa/purchase/databases/101/items"),
+        "mzpurchase_daap rejects non-apple host");
 }
 
 int main() {
