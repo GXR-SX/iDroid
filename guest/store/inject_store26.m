@@ -3723,7 +3723,8 @@ rw_log_tee_appstored(const char *line, size_t len)
 }
 
 #define RW_APPSTORE_DIAG_LOG_PATH "/private/var/tmp/appstore_diag.log"
-#define RW_APPSTORE_DIAG_MAX_BYTES 131072LL
+#define RW_PREF_DIAG_LOG_PATH "/private/var/tmp/pref_diag.log"
+#define RW_APPSTORE_DIAG_MAX_BYTES 524288LL
 
 static pthread_mutex_t g_appstore_diag_mu = PTHREAD_MUTEX_INITIALIZER;
 static NSUncaughtExceptionHandler *g_prev_uncaught_handler = NULL;
@@ -3757,6 +3758,17 @@ rw_appstore_diag_append(const char *line, size_t len)
 			rw_write_all_fd(fd, line, len);
 		}
 		close(fd);
+	}
+	if (g_is_preferences) {
+		int pfd = rw_open_retry(RW_PREF_DIAG_LOG_PATH,
+		    O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0644);
+		if (pfd >= 0) {
+			struct stat st;
+			if (fstat(pfd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size < 65536LL) {
+				rw_write_all_fd(pfd, line, len);
+			}
+			close(pfd);
+		}
 	}
 	pthread_mutex_unlock(&g_appstore_diag_mu);
 }
@@ -4270,6 +4282,28 @@ hook_fpd_ext_prov_with_id(id self, SEL _cmd, id ident, NSError *__autoreleasing 
 	if (res == nil || effErr != nil ||
 	    (s != NULL && (strstr(s, "LocalStorage") != NULL || strstr(s, "CloudDocs") != NULL))) {
 		rw_fp_log_err("FPDExtensionManager.providerWithID", s, res, effErr);
+		static int probed_icloud_ext = 0;
+		if (res == nil && s != NULL && strcmp(s, "com.apple.CloudDocs.iCloudDriveFileProvider") == 0 &&
+		    __atomic_exchange_n(&probed_icloud_ext, 1, __ATOMIC_RELAXED) == 0) {
+			Class lsCls = objc_getClass("LSApplicationExtensionRecord");
+			NSError *__autoreleasing lsErr = nil;
+			id lsRec = nil;
+			if (lsCls != Nil) {
+				id allocObj = ((id (*)(id, SEL))objc_msgSend)((id)lsCls, sel_registerName("alloc"));
+				if (allocObj != nil) {
+					lsRec = ((id (*)(id, SEL, id, NSError *__autoreleasing *))objc_msgSend)(
+					    allocObj, sel_registerName("initWithBundleIdentifier:error:"), ident, &lsErr);
+				}
+			}
+			id ap = [self respondsToSelector:sel_registerName("allProviders")]
+			    ? ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("allProviders")) : nil;
+			unsigned long ap_cnt = [ap respondsToSelector:sel_registerName("count")]
+			    ? (unsigned long)((NSUInteger (*)(id, SEL))objc_msgSend)(ap, sel_registerName("count")) : 0UL;
+			rw_log("redwood_store[%s]: FPD probe iCloudExt ls_ok=%d ls_err=%s:%ld allProviders=%lu\n",
+			    g_proc, lsRec != nil ? 1 : 0,
+			    (lsErr != nil && lsErr.domain.UTF8String != NULL) ? lsErr.domain.UTF8String : "none",
+			    lsErr != nil ? (long)lsErr.code : 0L, ap_cnt);
+		}
 	}
 	return res;
 }
@@ -16628,16 +16662,79 @@ hook_pref_nwpath_status(id self, SEL _cmd)
 }
 
 static BOOL
+rw_pref_probe_os_reachable(uint32_t *sc_flags_out, unsigned *sc_ok_out, int *nw_st_out)
+{
+	typedef void *(*sc_create_fn_t)(CFAllocatorRef, const struct sockaddr *);
+	typedef Boolean (*sc_flags_fn_t)(void *, uint32_t *);
+	typedef void *(*nw_eval_fn_t)(void *, void *);
+	typedef void *(*nw_copy_path_fn_t)(void *);
+	typedef int (*nw_status_fn_t)(void *);
+	typedef void (*nw_release_fn_t)(void *);
+
+	uint32_t flags = 0u;
+	Boolean sc_ok = 0;
+	sc_create_fn_t sc_create = (sc_create_fn_t)dlsym(RTLD_DEFAULT, "SCNetworkReachabilityCreateWithAddress");
+	sc_flags_fn_t sc_flags = __atomic_load_n(&orig_pref_sc_reach_flags, __ATOMIC_ACQUIRE);
+	if (sc_flags == NULL) {
+		sc_flags = (sc_flags_fn_t)dlsym(RTLD_DEFAULT, "SCNetworkReachabilityGetFlags");
+	}
+	if (sc_create != NULL && sc_flags != NULL) {
+		struct sockaddr_in sin;
+		memset(&sin, 0, sizeof(sin));
+		sin.sin_len = (uint8_t)sizeof(sin);
+		sin.sin_family = AF_INET;
+		void *ref = sc_create(NULL, (const struct sockaddr *)&sin);
+		if (ref != NULL) {
+			sc_ok = sc_flags(ref, &flags);
+			CFRelease((CFTypeRef)ref);
+		}
+	}
+
+	int nw_st = -1;
+	nw_eval_fn_t nw_eval = (nw_eval_fn_t)dlsym(RTLD_DEFAULT, "nw_path_evaluator_create_for_endpoint");
+	nw_copy_path_fn_t nw_copy = (nw_copy_path_fn_t)dlsym(RTLD_DEFAULT, "nw_path_evaluator_copy_path");
+	nw_status_fn_t nw_status = __atomic_load_n(&orig_pref_nw_path_status, __ATOMIC_ACQUIRE);
+	if (nw_status == NULL) {
+		nw_status = (nw_status_fn_t)dlsym(RTLD_DEFAULT, "nw_path_get_status");
+	}
+	nw_release_fn_t nw_rel = (nw_release_fn_t)dlsym(RTLD_DEFAULT, "nw_release");
+	if (nw_eval != NULL && nw_copy != NULL && nw_status != NULL && nw_rel != NULL) {
+		void *eval = nw_eval(NULL, NULL);
+		if (eval != NULL) {
+			void *path = nw_copy(eval);
+			if (path != NULL) {
+				nw_st = nw_status(path);
+				nw_rel(path);
+			}
+			nw_rel(eval);
+		}
+	}
+
+	if (sc_flags_out != NULL) *sc_flags_out = flags;
+	if (sc_ok_out != NULL) *sc_ok_out = (unsigned)sc_ok;
+	if (nw_st_out != NULL) *nw_st_out = nw_st;
+	BOOL sc_up = (sc_ok && (flags & 2u) != 0u && (flags & 4u) == 0u);
+	return sc_up || nw_st == 1;
+}
+
+static BOOL
 hook_pref_ak_net_reach(id self, SEL _cmd)
 {
 	BOOL r = orig_pref_ak_net_reach != NULL ? orig_pref_ak_net_reach(self, _cmd) : NO;
+	BOOL eff = r;
+	uint32_t sc_flags = 0u;
+	unsigned sc_ok = 0u;
+	int nw_st = -1;
+	if (!r) {
+		eff = rw_pref_probe_os_reachable(&sc_flags, &sc_ok, &nw_st);
+	}
 	if (__atomic_fetch_add(&g_pref_reach_log_cnt, 1u, __ATOMIC_RELAXED) < 32u) {
 		char caller[128] = "unknown";
 		rw_format_caller_frame(__builtin_return_address(0), caller, sizeof(caller));
-		rw_log("redwood_store[Preferences]: AKNetworkObserver.isNetworkReachable=%d caller=%s\n",
-		    r ? 1 : 0, caller);
+		rw_log("redwood_store[Preferences]: AKNetworkObserver.isNetworkReachable=%d->%d sc=%u/%#x nw=%d caller=%s\n",
+		    r ? 1 : 0, eff ? 1 : 0, sc_ok, (unsigned)sc_flags, nw_st, caller);
 	}
-	return r;
+	return eff;
 }
 
 static BOOL

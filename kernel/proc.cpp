@@ -320,10 +320,11 @@ int linux_signal_to_darwin(int sig) {
 }
 
 namespace {
-const char* const kSlotNames[8] = {"personas", "audit"};
+const char* const kSlotNames[8] = {"personas", "audit", "inodes"};
 }
 
 void* shared_slot(const char* name, size_t size) {
+  if (!g) return nullptr;
   for (int i = 0; i < 8; ++i)
     if (kSlotNames[i] && strcmp(kSlotNames[i], name) == 0) {
       // Made by the first process (before any fork), so every process has the same pointer.
@@ -339,6 +340,7 @@ void init_first(int32_t pid) {
   g->mem_level = 80;  // until the first pressure look, as this level always answered
   shared_slot("personas", 32 * 1024);
   shared_slot("audit", 16 * 1024);
+  shared_slot("inodes", 4096 * 272);
   Proc& p = g->procs[0];
   p.used = true;
   p.pid = pid;
