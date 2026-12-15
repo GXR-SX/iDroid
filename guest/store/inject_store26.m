@@ -8149,6 +8149,7 @@ rw_sess_create_exec_with_retry(
 }
 
 static id rw_enrich_mzpurchase_daap_request(id req);
+static void rw_auth_req_set_header_ci(NSMutableURLRequest *mreq, NSString *name, NSString *val);
 
 static void
 rw_diag_collect_buy_body_summary(NSData *body, char *out, size_t cap)
