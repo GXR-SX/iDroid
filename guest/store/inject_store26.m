@@ -4462,6 +4462,36 @@ hook_fpd_ext_dom_with_id(id self, SEL _cmd, id ident, uintptr_t reason)
 	return res;
 }
 
+static id (*orig_fp_json_reader)(id, SEL, id, NSUInteger, NSError *__autoreleasing *);
+
+static void
+rw_fp_log_json_fail(NSData *d, NSError *e, void *retaddr, const char *srcTag)
+{
+	if (!g_is_fp_diag_only || t_in_fp_json_diag != 0 ||
+	    __atomic_fetch_add(&g_fp_json_diag_cnt, 1u, __ATOMIC_RELAXED) >= 16u) {
+		return;
+	}
+	t_in_fp_json_diag++;
+	char head[96] = "nil";
+	unsigned long dlen = 0UL;
+	if ([d isKindOfClass:[NSData class]]) {
+		dlen = (unsigned long)d.length;
+		if (d.length > 0u && d.bytes != NULL) {
+			rw_diag_sanitize_ascii_head((const uint8_t *)d.bytes, (size_t)d.length,
+			    head, sizeof(head), 64u);
+		} else {
+			strlcpy(head, "empty", sizeof(head));
+		}
+	}
+	char caller_loc[256] = "";
+	rw_format_caller_frame(retaddr, caller_loc, sizeof(caller_loc));
+	rw_log("redwood_store[%s]: FP JSON fail (%s) len=%lu head=%s err=%s:%ld%s\n",
+	    g_proc, srcTag, dlen, head,
+	    (e != nil && e.domain.UTF8String != NULL) ? e.domain.UTF8String : "none",
+	    e != nil ? (long)e.code : 0L, caller_loc);
+	t_in_fp_json_diag--;
+}
+
 static id
 hook_fp_json_obj(id self, SEL _cmd, id data, NSUInteger opt, NSError *__autoreleasing *error)
 {
@@ -4472,31 +4502,34 @@ hook_fp_json_obj(id self, SEL _cmd, id data, NSUInteger opt, NSError *__autorele
 	NSError *__autoreleasing localErr = nil;
 	NSError *__autoreleasing *effErr = (error != NULL) ? error : &localErr;
 	id res = orig_fp_json_obj(self, _cmd, data, opt, effErr);
-	if (res == nil && g_is_fp_diag_only && t_in_fp_json_diag == 0 &&
-	    __atomic_fetch_add(&g_fp_json_diag_cnt, 1u, __ATOMIC_RELAXED) < 16u) {
-		t_in_fp_json_diag++;
-		char head[96] = "nil";
-		unsigned long dlen = 0UL;
-		if ([data isKindOfClass:[NSData class]]) {
-			NSData *d = (NSData *)data;
-			dlen = (unsigned long)d.length;
-			if (d.length > 0u && d.bytes != NULL) {
-				rw_diag_sanitize_ascii_head((const uint8_t *)d.bytes, (size_t)d.length,
-				    head, sizeof(head), 64u);
-			} else {
-				strlcpy(head, "empty", sizeof(head));
-			}
-		}
-		char caller_loc[256] = "";
-		rw_format_caller_frame(retaddr, caller_loc, sizeof(caller_loc));
-		NSError *e = *effErr;
-		rw_log("redwood_store[%s]: FP JSON fail len=%lu head=%s err=%s:%ld%s\n",
-		    g_proc, dlen, head,
-		    (e != nil && e.domain.UTF8String != NULL) ? e.domain.UTF8String : "none",
-		    e != nil ? (long)e.code : 0L, caller_loc);
-		t_in_fp_json_diag--;
+	if (res == nil) {
+		rw_fp_log_json_fail([data isKindOfClass:[NSData class]] ? (NSData *)data : nil,
+		    *effErr, retaddr, "NSJSONSerialization");
 	}
 	return res;
+}
+
+static id
+hook_fp_json_reader(id self, SEL _cmd, id data, NSUInteger opt, NSError *__autoreleasing *error)
+{
+	if (orig_fp_json_reader == NULL) {
+		return nil;
+	}
+	void *retaddr = __builtin_return_address(0);
+	NSError *__autoreleasing localErr = nil;
+	NSError *__autoreleasing *effErr = (error != NULL) ? error : &localErr;
+	id res = orig_fp_json_reader(self, _cmd, data, opt, effErr);
+	if (res == nil) {
+		rw_fp_log_json_fail([data isKindOfClass:[NSData class]] ? (NSData *)data : nil,
+		    *effErr, retaddr, "_NSJSONReader");
+	}
+	return res;
+}
+
+static void
+rw_fp_atexit_cb(void)
+{
+	rw_log("redwood_store[%s]: process atexit pid=%d\n", g_proc, (int)getpid());
 }
 
 static void
@@ -4551,8 +4584,14 @@ rw_install_fpd_hooks(void)
 	static bool done_fpd_ext = false;
 	static bool done_ls_ext = false;
 	static bool done_fp_json = false;
+	static bool done_fp_reader = false;
+	static bool done_fp_exit = false;
 	if (!g_is_fp_diag_only) {
 		return;
+	}
+	if (!done_fp_exit && strcmp(g_proc, "fileproviderd") == 0) {
+		done_fp_exit = true;
+		(void)atexit(rw_fp_atexit_cb);
 	}
 	rw_install_nserror_diag_hooks();
 	if (!done_fpd && objc_getClass("FPDVolume") != Nil) {
@@ -4591,6 +4630,12 @@ rw_install_fpd_hooks(void)
 		if (rw_hook_method("NSJSONSerialization", "JSONObjectWithData:options:error:", true,
 		        (IMP)hook_fp_json_obj, (IMP *)&orig_fp_json_obj)) {
 			done_fp_json = true;
+		}
+	}
+	if (!done_fp_reader && objc_getClass("_NSJSONReader") != Nil) {
+		if (rw_hook_method("_NSJSONReader", "parseData:options:error:", false,
+		        (IMP)hook_fp_json_reader, (IMP *)&orig_fp_json_reader)) {
+			done_fp_reader = true;
 		}
 	}
 	if (!done_fpm && objc_getClass("NSFileProviderManager") != Nil) {
@@ -8267,6 +8312,18 @@ rw_diag_collect_buy_body_summary(NSData *body, char *out, size_t cap)
 		} else if ([bt isKindOfClass:[NSString class]]) {
 			snprintf(btKeys, sizeof(btKeys), "str(%lu)", (unsigned long)[(NSString *)bt length]);
 		}
+		char bstStr[48] = "-";
+		if ([bst isKindOfClass:[NSArray class]]) {
+			NSMutableString *bs = [NSMutableString stringWithString:@"["];
+			for (id elem in (NSArray *)bst) {
+				if (bs.length > 1u) [bs appendString:@","];
+				[bs appendFormat:@"%@", elem];
+			}
+			[bs appendString:@"]"];
+			if (bs.UTF8String != NULL) strlcpy(bstStr, bs.UTF8String, sizeof(bstStr));
+		} else if ([bst respondsToSelector:@selector(description)] && [[bst description] UTF8String] != NULL) {
+			rw_dd_sanitize_customer_msg([[bst description] UTF8String], bstStr, sizeof(bstStr));
+		}
 		size_t cpulen = [cpu isKindOfClass:[NSString class]] ? (size_t)[(NSString *)cpu length] : 0u;
 		snprintf(out, cap, "plist=[%s] bwa=%s nd=%s hba=%s hcps=%s uuid=%zu bst=%s pic=[%s] bt=[%s] pp=%.16s guid=%zu(%06x) kb=%zu(%06x)",
 		    kbuf,
@@ -8275,7 +8332,7 @@ rw_diag_collect_buy_body_summary(NSData *body, char *out, size_t cap)
 		    [hba respondsToSelector:@selector(description)] ? [[hba description] UTF8String] : "-",
 		    [hcps respondsToSelector:@selector(description)] ? [[hcps description] UTF8String] : "-",
 		    cpulen,
-		    [bst respondsToSelector:@selector(description)] ? [[bst description] UTF8String] : "-",
+		    bstStr,
 		    picKeys, btKeys,
 		    ([pp isKindOfClass:[NSString class]] && ((NSString *)pp).UTF8String) ? ((NSString *)pp).UTF8String : "-",
 		    glen, gh, kblen, kbh);
@@ -16024,10 +16081,6 @@ rw_dd_resolve_secure_token(id acct, NSString *buyXtok, NSString *anyXtok, const 
 	if (srcOut != NULL) {
 		*srcOut = "none";
 	}
-	if (buyXtok.length > 0 && rw_dd_header_value_safe(buyXtok.UTF8String, 4096u)) {
-		if (srcOut != NULL) *srcOut = "buy_hdr";
-		return buyXtok;
-	}
 	if (acct != nil) {
 		SEL secSel = sel_registerName("ams_secureToken");
 		if ([acct respondsToSelector:secSel]) {
@@ -16052,6 +16105,10 @@ rw_dd_resolve_secure_token(id acct, NSString *buyXtok, NSString *anyXtok, const 
 				}
 			}
 		}
+	}
+	if (buyXtok.length > 0 && rw_dd_header_value_safe(buyXtok.UTF8String, 4096u)) {
+		if (srcOut != NULL) *srcOut = "buy_hdr";
+		return buyXtok;
 	}
 	if (anyXtok.length > 0 && rw_dd_header_value_safe(anyXtok.UTF8String, 4096u)) {
 		if (srcOut != NULL) *srcOut = "any_hdr";
@@ -16110,8 +16167,9 @@ rw_enrich_mzpurchase_daap_request(id req)
 	uint32_t sec_h = (secToken.length > 0u && secToken.UTF8String != NULL)
 	    ? rw_diag_fnv24(secToken.UTF8String, strlen(secToken.UTF8String)) : 0u;
 	bool same_tok = (has_xtok && secToken.length > 0u && [origXtok isEqualToString:secToken]);
-	bool replace_xtok = (secToken.length > 0u &&
-	    (!has_xtok || (!same_tok && (strcmp(secSrc, "buy_hdr") == 0 || strcmp(secSrc, "ps_pet") == 0))));
+	bool fresh_src = (strcmp(secSrc, "sec_tok") == 0 || strcmp(secSrc, "store_sec") == 0 ||
+	    strcmp(secSrc, "buy_hdr") == 0 || strcmp(secSrc, "ps_pet") == 0);
+	bool replace_xtok = (secToken.length > 0u && (!has_xtok || (!same_tok && fresh_src)));
 
 	char xtokSrc[32];
 	if (replace_xtok) {
