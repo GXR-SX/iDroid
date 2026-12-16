@@ -4231,13 +4231,16 @@ static void rw_format_caller_frame(void *retaddr, char *out, size_t cap);
 static id (*orig_fp_pd_begin_mon)(id, SEL, id);
 static void (*orig_fp_pd_domain_with_id)(id, SEL, id, id);
 static void (*orig_fp_pd_fetch_url)(id, SEL, id, id);
-static id (*orig_fpd_ext_prov_with_id)(id, SEL, id, id);
-static id (*orig_fpd_ext_dom_with_id)(id, SEL, id, id);
+static id (*orig_fpd_ext_prov_with_id)(id, SEL, id, uintptr_t);
+static id (*orig_fpd_ext_dom_with_id)(id, SEL, id, uintptr_t);
+static id (*orig_fp_json_obj)(id, SEL, id, NSUInteger, NSError *__autoreleasing *);
 static void (*orig_fp_add_domain)(id, SEL, id, id);
 typedef id (*rw_ls_ext_init_fn_t)(__attribute__((ns_consumed)) id, SEL, id, NSError *__autoreleasing *)
     __attribute__((ns_returns_retained));
 static rw_ls_ext_init_fn_t orig_ls_ext_init_bid = NULL;
 static uint32_t g_fp_ext_diag_cnt = 0u;
+static uint32_t g_fp_json_diag_cnt = 0u;
+static _Thread_local int t_in_fp_json_diag = 0;
 
 static void
 rw_fp_log_err(const char *tag, const char *subj, id obj, NSError *err)
@@ -4331,7 +4334,7 @@ hook_fp_pd_fetch_url(id self, SEL _cmd, id url, id completion)
 }
 
 static id
-hook_fpd_ext_prov_with_id(id self, SEL _cmd, id ident, id reason)
+hook_fpd_ext_prov_with_id(id self, SEL _cmd, id ident, uintptr_t reason)
 {
 	if (orig_fpd_ext_prov_with_id == NULL) {
 		return nil;
@@ -4339,10 +4342,12 @@ hook_fpd_ext_prov_with_id(id self, SEL _cmd, id ident, id reason)
 	id res = orig_fpd_ext_prov_with_id(self, _cmd, ident, reason);
 	const char *s = [ident isKindOfClass:[NSString class]] ? [(NSString *)ident UTF8String] : NULL;
 	if (res == nil ||
-	    (s != NULL && (strstr(s, "LocalStorage") != NULL || strstr(s, "CloudDocs") != NULL))) {
+	    (s != NULL && (strstr(s, "LocalStorage") != NULL || strstr(s, "CloudDocs") != NULL ||
+	     strstr(s, "bird") != NULL))) {
 		rw_fp_log_err("FPDExtensionManager.providerWithID", s, res, nil);
 		static int probed_icloud_ext = 0;
-		if (res == nil && s != NULL && strcmp(s, "com.apple.CloudDocs.iCloudDriveFileProvider") == 0 &&
+		if (res == nil && s != NULL &&
+		    (strstr(s, "CloudDocs") != NULL || strstr(s, "bird") != NULL) &&
 		    __atomic_exchange_n(&probed_icloud_ext, 1, __ATOMIC_RELAXED) == 0) {
 			Class lsCls = objc_getClass("LSApplicationExtensionRecord");
 			NSError *__autoreleasing lsErr = nil;
@@ -4351,7 +4356,8 @@ hook_fpd_ext_prov_with_id(id self, SEL _cmd, id ident, id reason)
 				id allocObj = ((id (*)(id, SEL))objc_msgSend)((id)lsCls, sel_registerName("alloc"));
 				if (allocObj != nil) {
 					lsRec = ((id (*)(id, SEL, id, NSError *__autoreleasing *))objc_msgSend)(
-					    allocObj, sel_registerName("initWithBundleIdentifier:error:"), ident, &lsErr);
+					    allocObj, sel_registerName("initWithBundleIdentifier:error:"),
+					    @"com.apple.CloudDocs.iCloudDriveFileProvider", &lsErr);
 				}
 			}
 			id ap = [self respondsToSelector:sel_registerName("allProviders")]
@@ -4389,8 +4395,8 @@ hook_fpd_ext_prov_with_id(id self, SEL _cmd, id ident, id reason)
 			    ? ((id (*)(id, SEL))objc_msgSend)(lsRec, sel_registerName("URL")) : nil;
 			NSString *lsPath = [lsUrl isKindOfClass:[NSURL class]] ? [(NSURL *)lsUrl path] : nil;
 			unsigned long ext_cnt = [exts isKindOfClass:[NSArray class]] ? (unsigned long)[(NSArray *)exts count] : 0UL;
-			rw_log("redwood_store[%s]: FPD probe iCloudExt ls_ok=%d ls_err=%s:%ld ls_url=%.120s allProviders=%lu [%.140s] nsExt=%lu [%.240s] err=%s:%ld\n",
-			    g_proc, lsRec != nil ? 1 : 0,
+			rw_log("redwood_store[%s]: FPD probe iCloudExt req=%.64s reason=%#llx ls_ok=%d ls_err=%s:%ld ls_url=%.120s allProviders=%lu [%.140s] nsExt=%lu [%.240s] err=%s:%ld\n",
+			    g_proc, s, (unsigned long long)reason, lsRec != nil ? 1 : 0,
 			    (lsErr != nil && lsErr.domain.UTF8String != NULL) ? lsErr.domain.UTF8String : "none",
 			    lsErr != nil ? (long)lsErr.code : 0L,
 			    lsPath.UTF8String != NULL ? lsPath.UTF8String : "",
@@ -4441,7 +4447,7 @@ hook_fpd_ext_prov_with_id(id self, SEL _cmd, id ident, id reason)
 }
 
 static id
-hook_fpd_ext_dom_with_id(id self, SEL _cmd, id ident, id reason)
+hook_fpd_ext_dom_with_id(id self, SEL _cmd, id ident, uintptr_t reason)
 {
 	if (orig_fpd_ext_dom_with_id == NULL) {
 		return nil;
@@ -4449,8 +4455,46 @@ hook_fpd_ext_dom_with_id(id self, SEL _cmd, id ident, id reason)
 	id res = orig_fpd_ext_dom_with_id(self, _cmd, ident, reason);
 	const char *s = [ident isKindOfClass:[NSString class]] ? [(NSString *)ident UTF8String] : NULL;
 	if (res == nil ||
-	    (s != NULL && (strstr(s, "LocalStorage") != NULL || strstr(s, "CloudDocs") != NULL))) {
+	    (s != NULL && (strstr(s, "LocalStorage") != NULL || strstr(s, "CloudDocs") != NULL ||
+	     strstr(s, "bird") != NULL))) {
 		rw_fp_log_err("FPDExtensionManager.domainForID", s, res, nil);
+	}
+	return res;
+}
+
+static id
+hook_fp_json_obj(id self, SEL _cmd, id data, NSUInteger opt, NSError *__autoreleasing *error)
+{
+	if (orig_fp_json_obj == NULL) {
+		return nil;
+	}
+	void *retaddr = __builtin_return_address(0);
+	NSError *__autoreleasing localErr = nil;
+	NSError *__autoreleasing *effErr = (error != NULL) ? error : &localErr;
+	id res = orig_fp_json_obj(self, _cmd, data, opt, effErr);
+	if (res == nil && g_is_fp_diag_only && t_in_fp_json_diag == 0 &&
+	    __atomic_fetch_add(&g_fp_json_diag_cnt, 1u, __ATOMIC_RELAXED) < 16u) {
+		t_in_fp_json_diag++;
+		char head[96] = "nil";
+		unsigned long dlen = 0UL;
+		if ([data isKindOfClass:[NSData class]]) {
+			NSData *d = (NSData *)data;
+			dlen = (unsigned long)d.length;
+			if (d.length > 0u && d.bytes != NULL) {
+				rw_diag_sanitize_ascii_head((const uint8_t *)d.bytes, (size_t)d.length,
+				    head, sizeof(head), 64u);
+			} else {
+				strlcpy(head, "empty", sizeof(head));
+			}
+		}
+		char caller_loc[256] = "";
+		rw_format_caller_frame(retaddr, caller_loc, sizeof(caller_loc));
+		NSError *e = *effErr;
+		rw_log("redwood_store[%s]: FP JSON fail len=%lu head=%s err=%s:%ld%s\n",
+		    g_proc, dlen, head,
+		    (e != nil && e.domain.UTF8String != NULL) ? e.domain.UTF8String : "none",
+		    e != nil ? (long)e.code : 0L, caller_loc);
+		t_in_fp_json_diag--;
 	}
 	return res;
 }
@@ -4506,6 +4550,7 @@ rw_install_fpd_hooks(void)
 	static bool done_fp_pd = false;
 	static bool done_fpd_ext = false;
 	static bool done_ls_ext = false;
+	static bool done_fp_json = false;
 	if (!g_is_fp_diag_only) {
 		return;
 	}
@@ -4523,13 +4568,29 @@ rw_install_fpd_hooks(void)
 	}
 	if (!done_fpd_ext && objc_getClass("FPDExtensionManager") != Nil) {
 		int cnt = 0;
+		char enc[32] = "?";
+		Method pm = class_getInstanceMethod(objc_getClass("FPDExtensionManager"),
+		    sel_registerName("providerWithIdentifier:reason:"));
+		if (pm != NULL && method_getNumberOfArguments(pm) >= 4u) {
+			char *at = method_copyArgumentType(pm, 3u);
+			if (at != NULL) {
+				strlcpy(enc, at, sizeof(enc));
+				free(at);
+			}
+		}
 		cnt += rw_hook_method("FPDExtensionManager", "providerWithIdentifier:reason:", false,
 		    (IMP)hook_fpd_ext_prov_with_id, (IMP *)&orig_fpd_ext_prov_with_id) ? 1 : 0;
 		cnt += rw_hook_method("FPDExtensionManager", "domainForIdentifier:reason:", false,
 		    (IMP)hook_fpd_ext_dom_with_id, (IMP *)&orig_fpd_ext_dom_with_id) ? 1 : 0;
 		if (cnt > 0) {
 			done_fpd_ext = true;
-			rw_log("redwood_store[%s]: FPDExtensionManager hooks armed (%d)\n", g_proc, cnt);
+			rw_log("redwood_store[%s]: FPDExtensionManager hooks armed (%d arg3=%s)\n", g_proc, cnt, enc);
+		}
+	}
+	if (!done_fp_json && objc_getClass("NSJSONSerialization") != Nil) {
+		if (rw_hook_method("NSJSONSerialization", "JSONObjectWithData:options:error:", true,
+		        (IMP)hook_fp_json_obj, (IMP *)&orig_fp_json_obj)) {
+			done_fp_json = true;
 		}
 	}
 	if (!done_fpm && objc_getClass("NSFileProviderManager") != Nil) {
@@ -8170,13 +8231,19 @@ rw_diag_collect_buy_body_summary(NSData *body, char *out, size_t cap)
 	                                                      error:nil];
 	if ([parsed isKindOfClass:[NSDictionary class]]) {
 		NSDictionary *d = (NSDictionary *)parsed;
-		char kbuf[512] = "none";
+		char kbuf[384] = "none";
 		rw_diag_collect_dict_keys(d, kbuf, sizeof(kbuf));
 		id bwa = d[@"buyWithoutAuthorization"];
 		id nd = d[@"needDiv"];
 		id pp = d[@"pricingParameters"];
 		id kb = d[@"kbsync"];
 		id gv = d[@"guid"];
+		id hba = d[@"hasBeenAuthedForBuy"];
+		id hcps = d[@"hasConfirmedPaymentSheet"];
+		id cpu = d[@"confirmedPaymentUUID"];
+		id bst = d[@"buySignatureTypes"];
+		id pic = d[@"publicInputComponents"];
+		id bt = d[@"buyTokens"];
 		size_t glen = ([gv isKindOfClass:[NSString class]]) ? (size_t)[(NSString *)gv length] : 0u;
 		uint32_t gh = (glen > 0u && ((NSString *)gv).UTF8String != NULL)
 		    ? rw_diag_fnv24(((NSString *)gv).UTF8String, strlen(((NSString *)gv).UTF8String)) : 0u;
@@ -8188,10 +8255,28 @@ rw_diag_collect_buy_body_summary(NSData *body, char *out, size_t cap)
 		} else if ([kb isKindOfClass:[NSString class]] && ((NSString *)kb).UTF8String != NULL && kblen > 0u) {
 			kbh = rw_diag_fnv24(((NSString *)kb).UTF8String, kblen);
 		}
-		snprintf(out, cap, "plist=[%s] bwa=%s nd=%s pp=%.16s guid=%zu(%06x) kb=%zu(%06x)",
+		char picKeys[96] = "-";
+		if ([pic isKindOfClass:[NSDictionary class]]) {
+			rw_diag_collect_dict_keys((NSDictionary *)pic, picKeys, sizeof(picKeys));
+		} else if ([pic isKindOfClass:[NSArray class]]) {
+			snprintf(picKeys, sizeof(picKeys), "arr(%lu)", (unsigned long)[(NSArray *)pic count]);
+		}
+		char btKeys[96] = "-";
+		if ([bt isKindOfClass:[NSDictionary class]]) {
+			rw_diag_collect_dict_keys((NSDictionary *)bt, btKeys, sizeof(btKeys));
+		} else if ([bt isKindOfClass:[NSString class]]) {
+			snprintf(btKeys, sizeof(btKeys), "str(%lu)", (unsigned long)[(NSString *)bt length]);
+		}
+		size_t cpulen = [cpu isKindOfClass:[NSString class]] ? (size_t)[(NSString *)cpu length] : 0u;
+		snprintf(out, cap, "plist=[%s] bwa=%s nd=%s hba=%s hcps=%s uuid=%zu bst=%s pic=[%s] bt=[%s] pp=%.16s guid=%zu(%06x) kb=%zu(%06x)",
 		    kbuf,
 		    [bwa respondsToSelector:@selector(description)] ? [[bwa description] UTF8String] : "-",
 		    [nd respondsToSelector:@selector(description)] ? [[nd description] UTF8String] : "-",
+		    [hba respondsToSelector:@selector(description)] ? [[hba description] UTF8String] : "-",
+		    [hcps respondsToSelector:@selector(description)] ? [[hcps description] UTF8String] : "-",
+		    cpulen,
+		    [bst respondsToSelector:@selector(description)] ? [[bst description] UTF8String] : "-",
+		    picKeys, btKeys,
 		    ([pp isKindOfClass:[NSString class]] && ((NSString *)pp).UTF8String) ? ((NSString *)pp).UTF8String : "-",
 		    glen, gh, kblen, kbh);
 		return;
@@ -8358,9 +8443,7 @@ hook_sess_create(id self, SEL _cmd, id req, unsigned long long sp, id activity, 
 					inj_pet = 1;
 				}
 				if (need_sig) {
-					uint8_t sha20[20];
-					rw_dd_sha1((const uint8_t *)buyBody.bytes, (size_t)buyBody.length, sha20);
-					NSData *sig = rw_sapd_sign([NSData dataWithBytes:sha20 length:sizeof(sha20)]);
+					NSData *sig = rw_sapd_sign(buyBody);
 					if (sig.length > 0u) {
 						NSString *sigB64 = [sig base64EncodedStringWithOptions:0];
 						if (sigB64.length > 0u) {
@@ -8405,7 +8488,7 @@ hook_sess_create(id self, SEL _cmd, id req, unsigned long long sp, id activity, 
 				qpos += (size_t)wn;
 			}
 		}
-		char bsum[768] = "";
+		char bsum[1024] = "";
 		if (is_appstored_buy) {
 			rw_diag_collect_buy_body_summary(buyBody, bsum, sizeof(bsum));
 		}
@@ -16634,14 +16717,22 @@ rw_dd_capture_buy_resp_diag(NSData *data, long httpStatus)
 				id kind = dlg[@"kind"];
 				id okStr = dlg[@"okButtonString"];
 				id cancelStr = dlg[@"cancelButtonString"];
+				id isFree = dlg[@"isFree"];
+				id mAllowed = dlg[@"m-allowed"] ?: ((NSDictionary *)parsed)[@"m-allowed"];
+				id ftObj = ((NSDictionary *)parsed)[@"failureType"];
+				id authObj = [ps isKindOfClass:[NSDictionary class]] ? ((NSDictionary *)ps)[@"authorizing"] : nil;
 				id expObj = dlg[@"explanation"] ?: dlg[@"message"];
 				char expBuf[96] = "-";
 				if ([expObj isKindOfClass:[NSString class]] && ((NSString *)expObj).UTF8String != NULL) {
 					rw_dd_sanitize_customer_msg(((NSString *)expObj).UTF8String, expBuf, sizeof(expBuf));
 				}
-				rw_log("redwood_store[%s]: NativeBuy dialog keys=[%s] kind=%.32s ok=%.32s cancel=%.32s ps=[%s] actKind=%.32s bp=[%s] exp=%s\n",
+				rw_log("redwood_store[%s]: NativeBuy dialog keys=[%s] kind=%.32s free=%s ma=%s ft=%.24s auth=%.24s ok=%.32s cancel=%.32s ps=[%s] actKind=%.32s bp=[%s] exp=%s\n",
 				    g_proc, dkeys,
 				    [kind isKindOfClass:[NSString class]] && ((NSString *)kind).UTF8String ? ((NSString *)kind).UTF8String : "-",
+				    [isFree respondsToSelector:@selector(description)] ? [[isFree description] UTF8String] : "-",
+				    [mAllowed respondsToSelector:@selector(description)] ? [[mAllowed description] UTF8String] : "-",
+				    [ftObj respondsToSelector:@selector(description)] ? [[ftObj description] UTF8String] : "-",
+				    [authObj respondsToSelector:@selector(description)] ? [[authObj description] UTF8String] : "-",
 				    [okStr isKindOfClass:[NSString class]] && ((NSString *)okStr).UTF8String ? ((NSString *)okStr).UTF8String : "-",
 				    [cancelStr isKindOfClass:[NSString class]] && ((NSString *)cancelStr).UTF8String ? ((NSString *)cancelStr).UTF8String : "-",
 				    pskeys, akind, bpkeys, expBuf);
