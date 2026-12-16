@@ -4499,6 +4499,7 @@ rw_fp_log_json_fail(NSData *d, NSError *e, void *retaddr, const char *srcTag)
 }
 
 static bool rw_fp_xattr_should_log(uint32_t tag, uintptr_t caller);
+static void rw_fp_install_c_rebinds(void);
 
 static id
 hook_fp_json_obj(id self, SEL _cmd, id data, NSUInteger opt, NSError *__autoreleasing *error)
@@ -4647,6 +4648,7 @@ rw_install_fpd_hooks(void)
 		}
 	}
 	if (g_is_fileproviderd) {
+		rw_fp_install_c_rebinds();
 		static bool done_fp_nsdata = false;
 		if (!done_fp_nsdata && objc_getClass("NSData") != Nil) {
 			static id (*orig_fp_nsdata_url)(id, SEL, id, NSUInteger, NSError *__autoreleasing *);
@@ -5937,11 +5939,121 @@ rw_fp_interpose_flistxattr(int fd, char *namebuf, size_t size, int options)
 	return r;
 }
 
+static void __attribute__((noreturn))
+rw_fp_interpose__exit(int status)
+{
+	if (g_is_fileproviderd && t_in_fp_xattr_diag == 0) {
+		t_in_fp_xattr_diag++;
+		void *bt[16];
+		int n = backtrace(bt, 16);
+		char frames[768] = "";
+		size_t pos = 0u;
+		for (int i = 1; i < n && pos + 16u < sizeof(frames); i++) {
+			char one[128] = "";
+			rw_format_caller_frame(bt[i], one, sizeof(one));
+			const char *s = one;
+			if (strncmp(s, " call=", 6u) == 0) {
+				s += 6u;
+			} else if (s[0] == ' ') {
+				s++;
+			}
+			if (s[0] == '\0') {
+				continue;
+			}
+			int w = snprintf(frames + pos, sizeof(frames) - pos, "%s%s",
+			    pos > 0u ? " <- " : "", s);
+			if (w <= 0 || pos + (size_t)w >= sizeof(frames)) {
+				break;
+			}
+			pos += (size_t)w;
+		}
+		rw_log("redwood_store[fileproviderd]: FP _exit(%d) bt=[%s]\n",
+		    status, frames[0] != '\0' ? frames : "none");
+		t_in_fp_xattr_diag--;
+	}
+	_exit(status);
+}
+
+static void
+rw_fp_log_bplist_fd_read(const char *fn, int fd, ssize_t nr, const void *buf, void *retaddr)
+{
+	if (!g_is_fileproviderd || nr < 8 || buf == NULL || t_in_fp_xattr_diag > 0) {
+		return;
+	}
+	if (!rw_fp_is_bplist_magic((const uint8_t *)buf, (size_t)nr)) {
+		return;
+	}
+	char fpath[1024] = "";
+#ifdef F_GETPATH
+	if (fd >= 0 && fcntl(fd, F_GETPATH, fpath) != 0) {
+		fpath[0] = '\0';
+	}
+#endif
+	char tail[96] = "fd";
+	if (fpath[0] != '\0') {
+		rw_fp_sanitize_path_tail(fpath, tail, sizeof(tail));
+	} else {
+		snprintf(tail, sizeof(tail), "fd=%d", fd);
+	}
+	uint32_t tag = 0x50000000u ^ rw_diag_fnv24(tail, strlen(tail));
+	if (!rw_fp_xattr_should_log(tag, (uintptr_t)retaddr)) {
+		return;
+	}
+	t_in_fp_xattr_diag++;
+	char cloc[160] = "";
+	rw_format_caller_frame(retaddr, cloc, sizeof(cloc));
+	rw_log("redwood_store[fileproviderd]: FP bplist %s tail=%.96s len=%zd%s\n",
+	    fn, tail, nr, cloc);
+	t_in_fp_xattr_diag--;
+}
+
+static ssize_t
+rw_fp_interpose_read(int fd, void *buf, size_t nbyte)
+{
+	ssize_t r = read(fd, buf, nbyte);
+	if (g_is_fileproviderd && r >= 8 && t_in_fp_xattr_diag == 0) {
+		int se = errno;
+		rw_fp_log_bplist_fd_read("read", fd, r, buf, __builtin_return_address(0));
+		errno = se;
+	}
+	return r;
+}
+
+static ssize_t
+rw_fp_interpose_pread(int fd, void *buf, size_t nbyte, off_t offset)
+{
+	ssize_t r = pread(fd, buf, nbyte, offset);
+	if (g_is_fileproviderd && r >= 8 && t_in_fp_xattr_diag == 0 && offset == 0) {
+		int se = errno;
+		rw_fp_log_bplist_fd_read("pread", fd, r, buf, __builtin_return_address(0));
+		errno = se;
+	}
+	return r;
+}
+
 RW_DYLD_INTERPOSE(rw_fp_interpose_exit, exit);
+RW_DYLD_INTERPOSE(rw_fp_interpose__exit, _exit);
 RW_DYLD_INTERPOSE(rw_fp_interpose_getxattr, getxattr);
 RW_DYLD_INTERPOSE(rw_fp_interpose_fgetxattr, fgetxattr);
 RW_DYLD_INTERPOSE(rw_fp_interpose_listxattr, listxattr);
 RW_DYLD_INTERPOSE(rw_fp_interpose_flistxattr, flistxattr);
+RW_DYLD_INTERPOSE(rw_fp_interpose_read, read);
+RW_DYLD_INTERPOSE(rw_fp_interpose_pread, pread);
+
+static void
+rw_fp_install_c_rebinds(void)
+{
+	static bool done = false;
+	if (!g_is_fileproviderd || done) {
+		return;
+	}
+	done = true;
+	struct rebinding rebs[] = {
+		{ "exit", (void *)rw_fp_interpose_exit, NULL },
+		{ "_exit", (void *)rw_fp_interpose__exit, NULL },
+	};
+	(void)rebind_symbols(rebs, sizeof(rebs) / sizeof(rebs[0]));
+}
 
 RW_DYLD_INTERPOSE(hook_fp_bootstrap_look_up, rw_orig_bootstrap_look_up);
 RW_DYLD_INTERPOSE(hook_fp_xpc_create_mach, rw_orig_xpc_create_mach);
@@ -9619,10 +9731,19 @@ rw_fix_icons_walk(id obj, int depth)
 	return changed;
 }
 
+static char kRwPatchedResultDataKey;
+static char kRwPatchedResultObjKey;
+
 static id (*orig_result_data)(id, SEL);
 static id
 hook_result_data(id self, SEL _cmd)
 {
+	if (g_is_appstored || g_is_appstore) {
+		id ov = objc_getAssociatedObject(self, &kRwPatchedResultDataKey);
+		if ([ov isKindOfClass:[NSData class]]) {
+			return ov;
+		}
+	}
 	if (orig_result_data == NULL) {
 		return nil;
 	}
@@ -9650,6 +9771,19 @@ hook_result_data(id self, SEL _cmd)
 	}
 	objc_setAssociatedObject(self, &kIconCacheKey, patched != nil ? (id)patched : (id)kCFBooleanFalse, OBJC_ASSOCIATION_RETAIN);
 	return patched != nil ? patched : data;
+}
+
+static id (*orig_result_object)(id, SEL);
+static id
+hook_result_object(id self, SEL _cmd)
+{
+	if (g_is_appstored) {
+		id ov = objc_getAssociatedObject(self, &kRwPatchedResultObjKey);
+		if (ov != nil) {
+			return ov;
+		}
+	}
+	return orig_result_object != NULL ? orig_result_object(self, _cmd) : nil;
 }
 
 /* ISAMSBagShim absinthe-requests fallback */
@@ -9976,14 +10110,14 @@ rw_backfill_auth_resp_dspersonid(id data, id task, bool want_mutable)
 	return want_mutable ? (id)[reencoded mutableCopy] : (id)reencoded;
 }
 
-static id rw_dd_maybe_rewrite_native_buy_dialog(id data, id task, bool want_mutable);
+static id rw_dd_maybe_rewrite_native_buy_dialog(id data, id task, NSURL *fallbackURL, bool want_mutable);
 
 static id (*orig_ph_decode_mut)(id, SEL, id, id, NSError *__autoreleasing *);
 static id
 hook_ph_decode_mut(id self, SEL _cmd, id data, id task, NSError *__autoreleasing *error)
 {
 	if (g_is_appstored) {
-		id effData = rw_dd_maybe_rewrite_native_buy_dialog(data, task, true);
+		id effData = rw_dd_maybe_rewrite_native_buy_dialog(data, task, nil, true);
 		return orig_ph_decode_mut != NULL ? orig_ph_decode_mut(self, _cmd, effData, task, error) : nil;
 	}
 	rw_log_auth_resp_payload("AuthRespMut", task, data);
@@ -9996,7 +10130,7 @@ static id
 hook_ph_decode_data(id self, SEL _cmd, id data, id task, NSError *__autoreleasing *error)
 {
 	if (g_is_appstored) {
-		id effData = rw_dd_maybe_rewrite_native_buy_dialog(data, task, false);
+		id effData = rw_dd_maybe_rewrite_native_buy_dialog(data, task, nil, false);
 		return orig_ph_decode_data != NULL ? orig_ph_decode_data(self, _cmd, effData, task, error) : nil;
 	}
 	rw_log_auth_resp_payload("AuthRespDec", task, data);
@@ -10009,7 +10143,7 @@ static id
 hook_ph_decode_mut4(id self, SEL _cmd, id data, id task, id props, NSError *__autoreleasing *error)
 {
 	if (g_is_appstored) {
-		id effData = rw_dd_maybe_rewrite_native_buy_dialog(data, task, true);
+		id effData = rw_dd_maybe_rewrite_native_buy_dialog(data, task, nil, true);
 		return orig_ph_decode_mut4 != NULL
 		    ? orig_ph_decode_mut4(self, _cmd, effData, task, props, error) : nil;
 	}
@@ -10024,7 +10158,7 @@ static id
 hook_ph_decode_data4(id self, SEL _cmd, id data, id task, id props, NSError *__autoreleasing *error)
 {
 	if (g_is_appstored) {
-		id effData = rw_dd_maybe_rewrite_native_buy_dialog(data, task, false);
+		id effData = rw_dd_maybe_rewrite_native_buy_dialog(data, task, nil, false);
 		return orig_ph_decode_data4 != NULL
 		    ? orig_ph_decode_data4(self, _cmd, effData, task, props, error) : nil;
 	}
@@ -10032,6 +10166,134 @@ hook_ph_decode_data4(id self, SEL _cmd, id data, id task, id props, NSError *__a
 	id effData = rw_backfill_auth_resp_dspersonid(data, task, false);
 	return orig_ph_decode_data4 != NULL
 	    ? orig_ph_decode_data4(self, _cmd, effData, task, props, error) : nil;
+}
+
+static void
+rw_ams_result_apply_patch(id resObj, NSData *patchedData, id parsedObj)
+{
+	if (resObj == nil || patchedData == nil) {
+		return;
+	}
+	Class rCls = object_getClass(resObj);
+	if (rCls != Nil) {
+		Ivar dIv = class_getInstanceVariable(rCls, "_data");
+		if (dIv != NULL) {
+			object_setIvar(resObj, dIv, patchedData);
+		}
+		Ivar oIv = class_getInstanceVariable(rCls, "_object");
+		if (oIv != NULL) {
+			object_setIvar(resObj, oIv, parsedObj);
+		}
+	}
+	objc_setAssociatedObject(resObj, &kRwPatchedResultDataKey, patchedData, OBJC_ASSOCIATION_RETAIN);
+	if (parsedObj != nil) {
+		objc_setAssociatedObject(resObj, &kRwPatchedResultObjKey, parsedObj, OBJC_ASSOCIATION_RETAIN);
+	}
+}
+
+static id (*orig_ams_decoder_result)(id, SEL, id, NSError *__autoreleasing *);
+static id
+hook_ams_decoder_result(id self, SEL _cmd, id result, NSError *__autoreleasing *error)
+{
+	NSData *patchedData = nil;
+	id patchedObj = nil;
+	if (g_is_appstored && t_in_dd_fetch == 0 && result != nil) {
+		id taskObj = [result respondsToSelector:@selector(task)]
+		    ? ((id (*)(id, SEL))objc_msgSend)(result, @selector(task)) : nil;
+		id respObj = [result respondsToSelector:@selector(response)]
+		    ? ((id (*)(id, SEL))objc_msgSend)(result, @selector(response)) : nil;
+		NSURL *respURL = [respObj respondsToSelector:@selector(URL)]
+		    ? ((NSURL *(*)(id, SEL))objc_msgSend)(respObj, @selector(URL)) : nil;
+		id origDataObj = [result respondsToSelector:@selector(data)]
+		    ? ((id (*)(id, SEL))objc_msgSend)(result, @selector(data)) : nil;
+		if ((![origDataObj isKindOfClass:[NSData class]] || [(NSData *)origDataObj length] == 0u) &&
+		    taskObj != nil) {
+			pthread_mutex_lock(&g_task_recv_mu);
+			id bufObj = objc_getAssociatedObject(taskObj, &kRwTaskRecvBufKey);
+			origDataObj = [bufObj isKindOfClass:[NSData class]] ? [bufObj copy] : origDataObj;
+			pthread_mutex_unlock(&g_task_recv_mu);
+		}
+		const char *rp = (respURL.path != nil) ? respURL.path.UTF8String : NULL;
+		const char *rh = (respURL.host != nil) ? respURL.host.UTF8String : NULL;
+		if (rh != NULL && rp != NULL && rw_dd_is_buy_host(rh) && rw_dd_is_buy_product_path(rp)) {
+			rw_log("redwood_store[appstored]: DecoderPre path=%.64s len=%lu task=%d\n",
+			    rp, [origDataObj isKindOfClass:[NSData class]] ? (unsigned long)[(NSData *)origDataObj length] : 0UL,
+			    taskObj != nil ? 1 : 0);
+		}
+		if ([origDataObj isKindOfClass:[NSData class]] && [(NSData *)origDataObj length] > 0u) {
+			id rew = rw_dd_maybe_rewrite_native_buy_dialog(origDataObj, taskObj, respURL, false);
+			if (rew != origDataObj && [rew isKindOfClass:[NSData class]]) {
+				patchedData = (NSData *)rew;
+				patchedObj = [NSPropertyListSerialization propertyListWithData:patchedData
+				                                                       options:NSPropertyListImmutable
+				                                                        format:NULL
+				                                                         error:nil];
+				rw_ams_result_apply_patch(result, patchedData, nil);
+			}
+		}
+	}
+	id outRes = orig_ams_decoder_result != NULL
+	    ? orig_ams_decoder_result(self, _cmd, result, error) : result;
+	if (patchedData != nil && outRes != nil) {
+		rw_ams_result_apply_patch(outRes, patchedData, patchedObj);
+	}
+	return outRes;
+}
+
+static void (*orig_ph_handle_completion)(id, SEL, id, id, id, id);
+static void
+hook_ph_handle_completion(id self, SEL _cmd, id task, id metrics, id decodedObj, id completion)
+{
+	id effDecoded = decodedObj;
+	if (g_is_appstored && t_in_dd_fetch == 0 && task != nil && [decodedObj isKindOfClass:[NSDictionary class]]) {
+		NSDictionary *d = (NSDictionary *)decodedObj;
+		id songsObj = d[@"songList"];
+		bool hasSongs = ([songsObj isKindOfClass:[NSArray class]] && [(NSArray *)songsObj count] > 0u);
+		id dlgObj = d[@"dialog"];
+		bool hasAuthDlg = ([dlgObj isKindOfClass:[NSDictionary class]] &&
+		    [((NSDictionary *)dlgObj)[@"kind"] isKindOfClass:[NSString class]] &&
+		    [(NSString *)((NSDictionary *)dlgObj)[@"kind"] isEqualToString:@"authorization"]);
+		if (!hasSongs && hasAuthDlg) {
+			NSURLRequest *cur = [task respondsToSelector:@selector(currentRequest)]
+			    ? ((NSURLRequest *(*)(id, SEL))objc_msgSend)(task, @selector(currentRequest)) : nil;
+			NSURLRequest *origR = [task respondsToSelector:@selector(originalRequest)]
+			    ? ((NSURLRequest *(*)(id, SEL))objc_msgSend)(task, @selector(originalRequest)) : nil;
+			NSURL *u = cur.URL ?: origR.URL;
+			const char *hc = (u.host != nil) ? u.host.UTF8String : NULL;
+			const char *pc = (u.path != nil) ? u.path.UTF8String : NULL;
+			if (hc != NULL && pc != NULL && rw_dd_is_buy_host(hc) && rw_dd_is_buy_product_path(pc)) {
+				NSData *rawData = nil;
+				pthread_mutex_lock(&g_task_recv_mu);
+				id bufObj = objc_getAssociatedObject(task, &kRwTaskRecvBufKey);
+				if ([bufObj isKindOfClass:[NSData class]] && [(NSData *)bufObj length] > 0u) {
+					rawData = [bufObj copy];
+				}
+				pthread_mutex_unlock(&g_task_recv_mu);
+				if (rawData == nil) {
+					rawData = [NSPropertyListSerialization dataWithPropertyList:d
+					                                                     format:NSPropertyListXMLFormat_v1_0
+					                                                    options:0
+					                                                      error:nil];
+				}
+				if (rawData.length > 0u) {
+					id rew = rw_dd_maybe_rewrite_native_buy_dialog(rawData, task, u, false);
+					if (rew != rawData && [rew isKindOfClass:[NSData class]]) {
+						id winObj = [NSPropertyListSerialization propertyListWithData:(NSData *)rew
+						                                                      options:NSPropertyListImmutable
+						                                                       format:NULL
+						                                                        error:nil];
+						if ([winObj isKindOfClass:[NSDictionary class]]) {
+							effDecoded = winObj;
+							rw_log("redwood_store[appstored]: ProtocolHandler buy fallback HIT -> swapped decodedObject\n");
+						}
+					}
+				}
+			}
+		}
+	}
+	if (orig_ph_handle_completion != NULL) {
+		orig_ph_handle_completion(self, _cmd, task, metrics, effDecoded, completion);
+	}
 }
 
 static void
@@ -11131,8 +11393,15 @@ install_store_hooks(void)
 	}
 	if (g_is_appstored) {
 		static bool done_appstored_ph = false;
-		if (!done_appstored_ph && objc_getClass("AMSURLProtocolHandler") != Nil) {
+		if (!done_appstored_ph &&
+		    (objc_getClass("AMSURLProtocolHandler") != Nil ||
+		     objc_getClass("AMSURLResponseDecoder") != Nil)) {
 			int phcnt = 0;
+			phcnt += rw_hook_method("AMSURLResponseDecoder", "resultFromResult:error:", false,
+			    (IMP)hook_ams_decoder_result, (IMP *)&orig_ams_decoder_result) ? 1 : 0;
+			phcnt += rw_hook_method("AMSURLProtocolHandler",
+			    "handleCompletionWithTask:metrics:decodedObject:completionHandler:", false,
+			    (IMP)hook_ph_handle_completion, (IMP *)&orig_ph_handle_completion) ? 1 : 0;
 			phcnt += rw_hook_method("AMSURLProtocolHandler", "decodeMutableData:task:error:", false,
 			    (IMP)hook_ph_decode_mut, (IMP *)&orig_ph_decode_mut) ? 1 : 0;
 			phcnt += rw_hook_method("AMSURLProtocolHandler", "decodeData:task:error:", false,
@@ -11141,8 +11410,33 @@ install_store_hooks(void)
 			    (IMP)hook_ph_decode_mut4, (IMP *)&orig_ph_decode_mut4) ? 1 : 0;
 			phcnt += rw_hook_method("AMSURLProtocolHandler", "decodeData:task:properties:error:", false,
 			    (IMP)hook_ph_decode_data4, (IMP *)&orig_ph_decode_data4) ? 1 : 0;
+			phcnt += rw_hook_method("AMSURLResult", "object", false,
+			    (IMP)hook_result_object, (IMP *)&orig_result_object) ? 1 : 0;
 			if (phcnt > 0) {
 				done_appstored_ph = true;
+				const char *k_dbg_classes[2] = { "AMSURLResponseDecoder", "AMSURLProtocolHandler" };
+				for (size_t ci = 0u; ci < 2u; ci++) {
+					Class dc = objc_getClass(k_dbg_classes[ci]);
+					if (dc == Nil) continue;
+					unsigned int mc = 0u;
+					Method *ml = class_copyMethodList(dc, &mc);
+					NSMutableString *ms = [NSMutableString string];
+					for (unsigned int mi = 0u; mi < mc && ml != NULL; mi++) {
+						const char *sn = sel_getName(method_getName(ml[mi]));
+						if (sn == NULL) continue;
+						if (strstr(sn, "decode") != NULL || strstr(sn, "result") != NULL ||
+						    strstr(sn, "Result") != NULL || strstr(sn, "Completion") != NULL ||
+						    strstr(sn, "complete") != NULL || strstr(sn, "Dialog") != NULL ||
+						    strstr(sn, "Response") != NULL) {
+							if (ms.length > 0u) [ms appendString:@","];
+							[ms appendFormat:@"%s", sn];
+							if (ms.length >= 220u) break;
+						}
+					}
+					if (ml != NULL) free(ml);
+					rw_log("redwood_store[appstored]: %s methods=[%s]\n",
+					    k_dbg_classes[ci], ms.UTF8String != NULL ? ms.UTF8String : "");
+				}
 				rw_log("redwood_store[appstored]: AMSURLProtocolHandler buy decode hooks armed (%d)\n", phcnt);
 			}
 		}
@@ -17759,17 +18053,17 @@ rw_dd_plist_val_truthy(id val)
 }
 
 static id
-rw_dd_maybe_rewrite_native_buy_dialog(id data, id task, bool want_mutable)
+rw_dd_maybe_rewrite_native_buy_dialog(id data, id task, NSURL *fallbackURL, bool want_mutable)
 {
-	if (!g_is_appstored || t_in_dd_fetch > 0 || task == nil ||
+	if (!g_is_appstored || t_in_dd_fetch > 0 || (task == nil && fallbackURL == nil) ||
 	    ![data isKindOfClass:[NSData class]] || [(NSData *)data length] == 0u) {
 		return data;
 	}
-	NSURLRequest *cur = [task respondsToSelector:@selector(currentRequest)]
+	NSURLRequest *cur = (task != nil && [task respondsToSelector:@selector(currentRequest)])
 	    ? ((NSURLRequest *(*)(id, SEL))objc_msgSend)(task, @selector(currentRequest)) : nil;
-	NSURLRequest *origReq = [task respondsToSelector:@selector(originalRequest)]
+	NSURLRequest *origReq = (task != nil && [task respondsToSelector:@selector(originalRequest)])
 	    ? ((NSURLRequest *(*)(id, SEL))objc_msgSend)(task, @selector(originalRequest)) : nil;
-	NSURL *u = cur.URL ?: origReq.URL;
+	NSURL *u = cur.URL ?: origReq.URL ?: fallbackURL;
 	const char *hostC = (u.host != nil) ? u.host.UTF8String : NULL;
 	const char *pathC = (u.path != nil) ? u.path.UTF8String : NULL;
 	if (hostC == NULL || pathC == NULL ||
@@ -17777,12 +18071,14 @@ rw_dd_maybe_rewrite_native_buy_dialog(id data, id task, bool want_mutable)
 		return data;
 	}
 
-	id cached = objc_getAssociatedObject(task, &kRwTaskNativeBuyFallbackKey);
-	if ([cached isKindOfClass:[NSData class]]) {
-		return want_mutable ? (id)[(NSData *)cached mutableCopy] : cached;
-	}
-	if (cached == (id)[NSNull null]) {
-		return data;
+	if (task != nil) {
+		id cached = objc_getAssociatedObject(task, &kRwTaskNativeBuyFallbackKey);
+		if ([cached isKindOfClass:[NSData class]]) {
+			return want_mutable ? (id)[(NSData *)cached mutableCopy] : cached;
+		}
+		if (cached == (id)[NSNull null]) {
+			return data;
+		}
 	}
 
 	NSData *nd = (NSData *)data;
@@ -17861,7 +18157,7 @@ rw_dd_maybe_rewrite_native_buy_dialog(id data, id task, bool want_mutable)
 	bool req_has_authed = (bd != nil && rw_dd_plist_val_truthy(bd[@"hasBeenAuthedForBuy"]));
 	if (!rw_dd_should_fallback_native_buy_dialog(
 	        g_is_appstored, t_in_dd_fetch > 0, has_songs, has_auth_dialog, req_has_authed, false)) {
-		objc_setAssociatedObject(task, &kRwTaskNativeBuyFallbackKey, [NSNull null], OBJC_ASSOCIATION_RETAIN);
+		if (task != nil) objc_setAssociatedObject(task, &kRwTaskNativeBuyFallbackKey, [NSNull null], OBJC_ASSOCIATION_RETAIN);
 		return data;
 	}
 
@@ -17870,7 +18166,7 @@ rw_dd_maybe_rewrite_native_buy_dialog(id data, id task, bool want_mutable)
 		itemId = rw_obj_to_u64(bd[@"appAdamId"]);
 	}
 	if (itemId == 0ULL) {
-		objc_setAssociatedObject(task, &kRwTaskNativeBuyFallbackKey, [NSNull null], OBJC_ASSOCIATION_RETAIN);
+		if (task != nil) objc_setAssociatedObject(task, &kRwTaskNativeBuyFallbackKey, [NSNull null], OBJC_ASSOCIATION_RETAIN);
 		return data;
 	}
 
@@ -17903,7 +18199,7 @@ rw_dd_maybe_rewrite_native_buy_dialog(id data, id task, bool want_mutable)
 		dsid = rw_account_extract_dsid(acct);
 	}
 	if (dsid == 0ULL) {
-		objc_setAssociatedObject(task, &kRwTaskNativeBuyFallbackKey, [NSNull null], OBJC_ASSOCIATION_RETAIN);
+		if (task != nil) objc_setAssociatedObject(task, &kRwTaskNativeBuyFallbackKey, [NSNull null], OBJC_ASSOCIATION_RETAIN);
 		return data;
 	}
 
@@ -17937,7 +18233,7 @@ rw_dd_maybe_rewrite_native_buy_dialog(id data, id task, bool want_mutable)
 	if (kbsyncData.length < 64u || !rw_dd_parse_hw_tail4_hex(rawGuid, tail4, cleanGuid, &guidHexLen)) {
 		rw_log("redwood_store[appstored]: NativeBuyFallback skip item=%llu (kbsync/guid unavailable)\n",
 		    (unsigned long long)itemId);
-		objc_setAssociatedObject(task, &kRwTaskNativeBuyFallbackKey, [NSNull null], OBJC_ASSOCIATION_RETAIN);
+		if (task != nil) objc_setAssociatedObject(task, &kRwTaskNativeBuyFallbackKey, [NSNull null], OBJC_ASSOCIATION_RETAIN);
 		return data;
 	}
 	uint8_t serial9[9];
@@ -18087,13 +18383,13 @@ rw_dd_maybe_rewrite_native_buy_dialog(id data, id task, bool want_mutable)
 	}
 
 	if (winResp != nil) {
-		objc_setAssociatedObject(task, &kRwTaskNativeBuyFallbackKey, winResp, OBJC_ASSOCIATION_RETAIN);
+		if (task != nil) objc_setAssociatedObject(task, &kRwTaskNativeBuyFallbackKey, winResp, OBJC_ASSOCIATION_RETAIN);
 		rw_log("redwood_store[appstored]: NativeBuyFallback HIT item=%llu len=%lu -> replacing authorization dialog\n",
 		    (unsigned long long)itemId, (unsigned long)winResp.length);
 		return want_mutable ? (id)[winResp mutableCopy] : (id)winResp;
 	}
 
-	objc_setAssociatedObject(task, &kRwTaskNativeBuyFallbackKey, [NSNull null], OBJC_ASSOCIATION_RETAIN);
+	if (task != nil) objc_setAssociatedObject(task, &kRwTaskNativeBuyFallbackKey, [NSNull null], OBJC_ASSOCIATION_RETAIN);
 	return data;
 }
 

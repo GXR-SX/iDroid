@@ -1838,7 +1838,75 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       *out = host(r);
       return true;
     }
-    case B_listxattr: case B_flistxattr: *out = Sys::ok(0); return true;
+    case B_listxattr: case B_flistxattr: {
+      // (path|fd, namebuf, size, options)
+      bool nofollow = (a[3] & 1) != 0;
+      if (n == B_listxattr) {
+        if ((e = path::resolve(gstr(a[0]), !nofollow, hp))) { *out = Sys::fail(e); return true; }
+      }
+      auto fetch_host_list = [&](char* dst, size_t cap) -> ssize_t {
+        if (n == B_flistxattr) return flistxattr(static_cast<int>(a[0]), dst, cap);
+        return nofollow ? llistxattr(hp, dst, cap) : listxattr(hp, dst, cap);
+      };
+      ssize_t raw_len = fetch_host_list(nullptr, 0);
+      if (raw_len < 0) {
+        if (errno == ENOTSUP || errno == EOPNOTSUPP) { *out = Sys::ok(0); return true; }
+        *out = host(-1);
+        return true;
+      }
+      std::vector<char> filtered;
+      if (raw_len > 0) {
+        std::vector<char> raw(static_cast<size_t>(raw_len) + 256u);
+        ssize_t got = fetch_host_list(raw.data(), raw.size());
+        if (got < 0 && errno == ERANGE) {
+          ssize_t retry_len = fetch_host_list(nullptr, 0);
+          if (retry_len > 0) {
+            raw.resize(static_cast<size_t>(retry_len) + 512u);
+            got = fetch_host_list(raw.data(), raw.size());
+          }
+        }
+        if (got < 0) {
+          if (errno == ENOTSUP || errno == EOPNOTSUPP) { *out = Sys::ok(0); return true; }
+          *out = host(-1);
+          return true;
+        }
+        filtered.reserve(static_cast<size_t>(got));
+        size_t pos = 0;
+        size_t limit = static_cast<size_t>(got);
+        while (pos < limit) {
+          const char* nm = raw.data() + pos;
+          size_t slen = strnlen(nm, limit - pos);
+          if (pos + slen >= limit) break;
+          pos += slen + 1;
+          if (strncmp(nm, "user.", 5) != 0) continue;
+          const char* darwin_nm = nm + 5;
+          if (darwin_nm[0] == '\0' || strncmp(darwin_nm, "idroid.", 7) == 0) continue;
+          size_t dlen = strlen(darwin_nm);
+          filtered.insert(filtered.end(), darwin_nm, darwin_nm + dlen + 1);
+        }
+      }
+      uint64_t gbuf = a[1];
+      uint64_t gsize = a[2];
+      uint64_t need = filtered.size();
+      if (!gbuf) {
+        *out = (gsize == 0) ? Sys::ok(need) : Sys::fail(d::EFAULT_);
+        return true;
+      }
+      if (gsize == 0) {
+        *out = Sys::ok(need);
+        return true;
+      }
+      if (gsize < need) {
+        *out = Sys::fail(d::ERANGE_);
+        return true;
+      }
+      if (need > 0) {
+        if (!vm::range_in_guest(gbuf, need)) { *out = Sys::fail(d::EFAULT_); return true; }
+        memcpy(gp<void>(gbuf), filtered.data(), need);
+      }
+      *out = Sys::ok(need);
+      return true;
+    }
     case B_setsid: *out = proc::setsid(); return true;
     case B_getsid: *out = proc::getsid(static_cast<int32_t>(a[0])); return true;
     case B_setpgid: *out = proc::setpgid(static_cast<int32_t>(a[0]), static_cast<int32_t>(a[1])); return true;
