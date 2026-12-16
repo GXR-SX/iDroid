@@ -885,6 +885,77 @@ rw_is_mzpurchase_daap_url(const char *host, const char *path)
 	return strncmp(path, kDaap, dlen) == 0 && (path[dlen] == '\0' || path[dlen] == '/');
 }
 
+static inline bool
+rw_fp_sanitize_path_tail(const char *path, char *out, size_t cap)
+{
+	if (out == NULL || cap == 0u) {
+		return false;
+	}
+	out[0] = '\0';
+	if (path == NULL || path[0] == '\0') {
+		snprintf(out, cap, "nil");
+		return false;
+	}
+	size_t len = strlen(path);
+	while (len > 0u && path[len - 1u] == '/') {
+		len--;
+	}
+	if (len == 0u) {
+		snprintf(out, cap, "/");
+		return true;
+	}
+	size_t slash_count = 0u;
+	size_t start = len;
+	while (start > 0u) {
+		if (path[start - 1u] == '/') {
+			slash_count++;
+			if (slash_count >= 2u) {
+				break;
+			}
+		}
+		start--;
+	}
+	size_t pos = 0u;
+	for (size_t i = start; i < len && pos + 1u < cap; i++) {
+		unsigned char c = (unsigned char)path[i];
+		out[pos++] = (c >= 0x20u && c < 0x7fu && c != '"' && c != '\\') ? (char)c : '_';
+	}
+	out[pos] = '\0';
+	return pos > 0u;
+}
+
+static inline bool
+rw_fp_is_interesting_xattr_err(int err_no)
+{
+	return err_no == 93 || err_no == 61 || err_no == 45 || err_no == 95;
+}
+
+static inline bool
+rw_fp_is_bplist_magic(const uint8_t *buf, size_t len)
+{
+	return buf != NULL && len >= 8u && memcmp(buf, "bplist00", 8u) == 0;
+}
+
+static inline bool
+rw_dd_should_fallback_native_buy_dialog(
+    bool is_appstored,
+    bool in_dd_fetch,
+    bool has_songs,
+    bool has_auth_dialog,
+    bool req_has_authed,
+    bool already_tried)
+{
+	return is_appstored && !in_dd_fetch && !has_songs &&
+	       has_auth_dialog && req_has_authed && !already_tried;
+}
+
+static inline bool
+rw_dd_fallback_buy_succeeded(long http_status, size_t songs_count, long plist_status)
+{
+	return http_status == 200L && songs_count > 0u &&
+	       (plist_status == 0L || plist_status == -1L);
+}
+
 #ifdef __cplusplus
 }
 #endif

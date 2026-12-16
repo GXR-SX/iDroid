@@ -638,6 +638,50 @@ static void test_configurator_gate_and_redirect() {
         "mzpurchase_daap rejects non-apple host");
 }
 
+static void test_fp_xattr_and_native_buy_fallback() {
+  char tail[64] = "";
+  check(rw_fp_sanitize_path_tail(
+            "/private/var/mobile/Library/Mobile Documents/com~apple~CloudDocs/domain.json",
+            tail, sizeof(tail)) &&
+            strcmp(tail, "com~apple~CloudDocs/domain.json") == 0,
+        "sanitize_path_tail keeps last 2 components only");
+  check(!rw_fp_sanitize_path_tail(NULL, tail, sizeof(tail)) && strcmp(tail, "nil") == 0,
+        "sanitize_path_tail formats NULL safely");
+  check(rw_fp_sanitize_path_tail("/foo/bar/", tail, sizeof(tail)) &&
+            strcmp(tail, "foo/bar") == 0,
+        "sanitize_path_tail strips trailing slashes");
+
+  check(rw_fp_is_interesting_xattr_err(93), "ENOATTR 93 is interesting");
+  check(rw_fp_is_interesting_xattr_err(61), "ENODATA 61 is interesting");
+  check(rw_fp_is_interesting_xattr_err(45), "ENOTSUP 45 is interesting");
+  check(!rw_fp_is_interesting_xattr_err(2), "ENOENT 2 is ignored");
+
+  const uint8_t bpl[8] = {'b', 'p', 'l', 'i', 's', 't', '0', '0'};
+  const uint8_t js[8] = {'{', '"', 'a', '"', ':', '1', '}', '\n'};
+  check(rw_fp_is_bplist_magic(bpl, sizeof(bpl)), "detects bplist00 magic");
+  check(!rw_fp_is_bplist_magic(js, sizeof(js)), "rejects json magic");
+  check(!rw_fp_is_bplist_magic(bpl, 4u), "rejects short buffer");
+
+  check(rw_dd_should_fallback_native_buy_dialog(true, false, false, true, true, false),
+        "fallback arms on Round-2 authed buy authorization dialog");
+  check(!rw_dd_should_fallback_native_buy_dialog(true, false, false, true, false, false),
+        "fallback skips Round-1 unauthenticated buy dialog");
+  check(!rw_dd_should_fallback_native_buy_dialog(true, false, true, true, true, false),
+        "fallback skips when songs already present");
+  check(!rw_dd_should_fallback_native_buy_dialog(true, true, false, true, true, false),
+        "fallback skips recursive dd fetch");
+  check(!rw_dd_should_fallback_native_buy_dialog(true, false, false, true, true, true),
+        "fallback skips duplicate retry on same task");
+  check(!rw_dd_should_fallback_native_buy_dialog(false, false, false, true, true, false),
+        "fallback runs only in appstored");
+
+  check(rw_dd_fallback_buy_succeeded(200L, 1u, 0L), "fallback accepts status=0 with songs");
+  check(rw_dd_fallback_buy_succeeded(200L, 1u, -1L), "fallback accepts omitted status with songs");
+  check(!rw_dd_fallback_buy_succeeded(200L, 0u, 0L), "fallback rejects empty songList");
+  check(!rw_dd_fallback_buy_succeeded(200L, 1u, 2002L), "fallback rejects non-zero plist status");
+  check(!rw_dd_fallback_buy_succeeded(401L, 1u, 0L), "fallback rejects non-200 HTTP");
+}
+
 int main() {
   test_register_success_cooldown();
   test_storefront_sync();
@@ -651,6 +695,7 @@ int main() {
   test_fp_diag_proc_match();
   test_dsid_validation_and_backfill();
   test_configurator_gate_and_redirect();
+  test_fp_xattr_and_native_buy_fallback();
   if (failures) {
     fprintf(stderr, "storetest: %d failed\n", failures);
     return 1;
