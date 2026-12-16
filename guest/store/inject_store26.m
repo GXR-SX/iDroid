@@ -4231,8 +4231,8 @@ static void rw_format_caller_frame(void *retaddr, char *out, size_t cap);
 static id (*orig_fp_pd_begin_mon)(id, SEL, id);
 static void (*orig_fp_pd_domain_with_id)(id, SEL, id, id);
 static void (*orig_fp_pd_fetch_url)(id, SEL, id, id);
-static id (*orig_fpd_ext_prov_with_id)(id, SEL, id, NSError *__autoreleasing *);
-static id (*orig_fpd_ext_dom_with_id)(id, SEL, id, NSError *__autoreleasing *);
+static id (*orig_fpd_ext_prov_with_id)(id, SEL, id, id);
+static id (*orig_fpd_ext_dom_with_id)(id, SEL, id, id);
 static void (*orig_fp_add_domain)(id, SEL, id, id);
 typedef id (*rw_ls_ext_init_fn_t)(__attribute__((ns_consumed)) id, SEL, id, NSError *__autoreleasing *)
     __attribute__((ns_returns_retained));
@@ -4331,18 +4331,16 @@ hook_fp_pd_fetch_url(id self, SEL _cmd, id url, id completion)
 }
 
 static id
-hook_fpd_ext_prov_with_id(id self, SEL _cmd, id ident, NSError *__autoreleasing *out_err)
+hook_fpd_ext_prov_with_id(id self, SEL _cmd, id ident, id reason)
 {
 	if (orig_fpd_ext_prov_with_id == NULL) {
 		return nil;
 	}
-	NSError *__autoreleasing localErr = nil;
-	id res = orig_fpd_ext_prov_with_id(self, _cmd, ident, out_err != NULL ? out_err : &localErr);
-	NSError *effErr = (out_err != NULL) ? *out_err : localErr;
+	id res = orig_fpd_ext_prov_with_id(self, _cmd, ident, reason);
 	const char *s = [ident isKindOfClass:[NSString class]] ? [(NSString *)ident UTF8String] : NULL;
-	if (res == nil || effErr != nil ||
+	if (res == nil ||
 	    (s != NULL && (strstr(s, "LocalStorage") != NULL || strstr(s, "CloudDocs") != NULL))) {
-		rw_fp_log_err("FPDExtensionManager.providerWithID", s, res, effErr);
+		rw_fp_log_err("FPDExtensionManager.providerWithID", s, res, nil);
 		static int probed_icloud_ext = 0;
 		if (res == nil && s != NULL && strcmp(s, "com.apple.CloudDocs.iCloudDriveFileProvider") == 0 &&
 		    __atomic_exchange_n(&probed_icloud_ext, 1, __ATOMIC_RELAXED) == 0) {
@@ -4443,18 +4441,16 @@ hook_fpd_ext_prov_with_id(id self, SEL _cmd, id ident, NSError *__autoreleasing 
 }
 
 static id
-hook_fpd_ext_dom_with_id(id self, SEL _cmd, id ident, NSError *__autoreleasing *out_err)
+hook_fpd_ext_dom_with_id(id self, SEL _cmd, id ident, id reason)
 {
 	if (orig_fpd_ext_dom_with_id == NULL) {
 		return nil;
 	}
-	NSError *__autoreleasing localErr = nil;
-	id res = orig_fpd_ext_dom_with_id(self, _cmd, ident, out_err != NULL ? out_err : &localErr);
-	NSError *effErr = (out_err != NULL) ? *out_err : localErr;
+	id res = orig_fpd_ext_dom_with_id(self, _cmd, ident, reason);
 	const char *s = [ident isKindOfClass:[NSString class]] ? [(NSString *)ident UTF8String] : NULL;
-	if (res == nil || effErr != nil ||
+	if (res == nil ||
 	    (s != NULL && (strstr(s, "LocalStorage") != NULL || strstr(s, "CloudDocs") != NULL))) {
-		rw_fp_log_err("FPDExtensionManager.domainForID", s, res, effErr);
+		rw_fp_log_err("FPDExtensionManager.domainForID", s, res, nil);
 	}
 	return res;
 }
@@ -8234,29 +8230,79 @@ hook_sess_create(id self, SEL _cmd, id req, unsigned long long sp, id activity, 
 	bool is_diag_target = is_acd_auth || is_appstored_buy;
 	bool is_auth_native = (is_acd_auth && u.path != nil && u.path.UTF8String != NULL &&
 	    rw_auth_is_native_auth_path(u.path.UTF8String));
-	if (is_appstored_ph &&
-	    __atomic_fetch_add(&g_appstored_ph_req_log_cnt, 1u, __ATOMIC_RELAXED) < 128u) {
-		NSDictionary *phHdrs = [effReq respondsToSelector:@selector(allHTTPHeaderFields)]
-		    ? ((NSDictionary *(*)(id, SEL))objc_msgSend)(effReq, @selector(allHTTPHeaderFields)) : nil;
-		NSData *buyBody = (is_appstored_buy && [effReq respondsToSelector:@selector(HTTPBody)])
-		    ? ((NSData *(*)(id, SEL))objc_msgSend)(effReq, @selector(HTTPBody)) : nil;
-		NSString *origXtokStr = rw_auth_req_header_ci(phHdrs, @"X-Token");
-		uint32_t orig_xtok_h = (origXtokStr.length > 0u && origXtokStr.UTF8String != NULL)
+	static pthread_mutex_t s_sg_mu = PTHREAD_MUTEX_INITIALIZER;
+	static NSString *s_store_guid = nil;
+	int guid_url_inj = 0;
+	int guid_body_inj = 0;
+	int has_authed = 0;
+	int inj_pet = 0;
+	int sig_inj = 0;
+	uint32_t orig_xtok_h = 0u;
+	uint32_t pet_h = 0u;
+	uint32_t bptok_h = 0u;
+	NSData *buyBody = nil;
+	if (is_appstored_ph && [effReq isKindOfClass:[NSURLRequest class]]) {
+		NSDictionary *phHdrs0 = [(NSURLRequest *)effReq allHTTPHeaderFields];
+		NSString *origXtokStr = rw_auth_req_header_ci(phHdrs0, @"X-Token");
+		orig_xtok_h = (origXtokStr.length > 0u && origXtokStr.UTF8String != NULL)
 		    ? rw_diag_fnv24(origXtokStr.UTF8String, strlen(origXtokStr.UTF8String)) : 0u;
-		int has_authed = 0;
-		int inj_pet = 0;
-		int sig_inj = 0;
-		uint32_t bptok_h = 0u;
+		buyBody = is_appstored_buy ? [(NSURLRequest *)effReq HTTPBody] : nil;
+
+		NSString *storeGuid = nil;
+		NSString *baseStr = rw_anisette_configured_url();
+		if (baseStr != nil && rw_anisette_is_loopback_url(baseStr.UTF8String)) {
+			pthread_mutex_lock(&s_sg_mu);
+			storeGuid = s_store_guid;
+			pthread_mutex_unlock(&s_sg_mu);
+			if (storeGuid == nil) {
+				NSString *sg = nil;
+				(void)rw_fetch_store_amd_ex(&sg);
+				if (sg.length > 0u) {
+					pthread_mutex_lock(&s_sg_mu);
+					if (s_store_guid == nil) {
+						s_store_guid = [sg copy];
+					}
+					storeGuid = s_store_guid;
+					pthread_mutex_unlock(&s_sg_mu);
+				}
+			}
+		}
+
+		NSURL *rewrittenURL = nil;
+		if (storeGuid.length > 0u && u.query != nil && u.query.length > 0u) {
+			NSURLComponents *qc = [NSURLComponents componentsWithURL:u resolvingAgainstBaseURL:NO];
+			NSArray<NSURLQueryItem *> *qitems = qc.queryItems;
+			if (qitems.count > 0u) {
+				NSMutableArray<NSURLQueryItem *> *nq = [NSMutableArray arrayWithCapacity:qitems.count];
+				bool changedQ = false;
+				for (NSURLQueryItem *qi in qitems) {
+					if ([qi.name isKindOfClass:[NSString class]] &&
+					    [qi.name caseInsensitiveCompare:@"guid"] == NSOrderedSame &&
+					    ![qi.value isEqualToString:storeGuid]) {
+						[nq addObject:[NSURLQueryItem queryItemWithName:qi.name value:storeGuid]];
+						changedQ = true;
+					} else {
+						[nq addObject:qi];
+					}
+				}
+				if (changedQ) {
+					qc.queryItems = nq;
+					rewrittenURL = qc.URL;
+				}
+			}
+		}
+
 		NSString *recentPet = is_appstored_buy ? rw_ps_copy_recent_pet(45000LL) : nil;
-		uint32_t pet_h = (recentPet.length > 0u && recentPet.UTF8String != NULL)
+		pet_h = (recentPet.length > 0u && recentPet.UTF8String != NULL)
 		    ? rw_diag_fnv24(recentPet.UTF8String, strlen(recentPet.UTF8String)) : 0u;
+		NSData *rewrittenBody = nil;
 		if (is_appstored_buy && buyBody != nil && buyBody.length > 0u && buyBody.length <= 65536u) {
 			id pl = [NSPropertyListSerialization propertyListWithData:buyBody
-			                                                  options:NSPropertyListImmutable
+			                                                  options:NSPropertyListMutableContainersAndLeaves
 			                                                   format:NULL
 			                                                    error:nil];
-			if ([pl isKindOfClass:[NSDictionary class]]) {
-				NSDictionary *bd = (NSDictionary *)pl;
+			if ([pl isKindOfClass:[NSMutableDictionary class]]) {
+				NSMutableDictionary *bd = (NSMutableDictionary *)pl;
 				id hb = bd[@"hasBeenAuthedForBuy"];
 				if ([hb respondsToSelector:@selector(boolValue)] &&
 				    ((BOOL (*)(id, SEL))objc_msgSend)(hb, @selector(boolValue))) {
@@ -8272,35 +8318,65 @@ hook_sess_create(id self, SEL _cmd, id req, unsigned long long sp, id activity, 
 					bptok_h = rw_diag_fnv24(((NSString *)pt).UTF8String,
 					    strlen(((NSString *)pt).UTF8String));
 				}
-			}
-			bool need_pet = (has_authed && recentPet.length > 0u &&
-			    (origXtokStr.length == 0u || ![origXtokStr isEqualToString:recentPet]));
-			bool need_sig = (rw_auth_req_header_ci(phHdrs, @"X-Apple-ActionSignature").length == 0u &&
-			    buyBody.bytes != NULL);
-			if ((need_pet || need_sig) && [effReq isKindOfClass:[NSURLRequest class]]) {
-				NSMutableURLRequest *mreq = [(NSURLRequest *)effReq mutableCopy];
-				if (mreq != nil) {
-					if (need_pet) {
-						rw_auth_req_set_header_ci(mreq, @"X-Token", recentPet);
-						inj_pet = 1;
+				if (storeGuid.length > 0u && [bd[@"guid"] isKindOfClass:[NSString class]] &&
+				    ![(NSString *)bd[@"guid"] isEqualToString:storeGuid]) {
+					bd[@"guid"] = storeGuid;
+					NSData *nb = [NSPropertyListSerialization dataWithPropertyList:bd
+					                                                        format:NSPropertyListXMLFormat_v1_0
+					                                                       options:0
+					                                                         error:nil];
+					if (nb != nil && nb.length > 0u) {
+						rewrittenBody = nb;
+						buyBody = nb;
 					}
-					if (need_sig) {
-						uint8_t sha20[20];
-						rw_dd_sha1((const uint8_t *)buyBody.bytes, (size_t)buyBody.length, sha20);
-						NSData *sig = rw_sapd_sign([NSData dataWithBytes:sha20 length:sizeof(sha20)]);
-						if (sig.length > 0u) {
-							NSString *sigB64 = [sig base64EncodedStringWithOptions:0];
-							if (sigB64.length > 0u) {
-								rw_auth_req_set_header_ci(mreq, @"X-Apple-ActionSignature", sigB64);
-								sig_inj = 1;
-							}
-						}
-					}
-					effReq = mreq;
-					phHdrs = mreq.allHTTPHeaderFields;
 				}
 			}
 		}
+
+		bool need_pet = (is_appstored_buy && has_authed && recentPet.length > 0u &&
+		    origXtokStr.length == 0u);
+		bool need_sig = (is_appstored_buy && buyBody != nil && buyBody.length > 0u &&
+		    buyBody.bytes != NULL &&
+		    (rewrittenBody != nil ||
+		     rw_auth_req_header_ci(phHdrs0, @"X-Apple-ActionSignature").length == 0u));
+
+		if (rewrittenURL != nil || rewrittenBody != nil || need_pet || need_sig) {
+			NSMutableURLRequest *mreq = [(NSURLRequest *)effReq mutableCopy];
+			if (mreq != nil) {
+				if (rewrittenURL != nil) {
+					mreq.URL = rewrittenURL;
+					u = rewrittenURL;
+					guid_url_inj = 1;
+				}
+				if (rewrittenBody != nil) {
+					mreq.HTTPBody = rewrittenBody;
+					[mreq setValue:nil forHTTPHeaderField:@"Content-Length"];
+					guid_body_inj = 1;
+				}
+				if (need_pet) {
+					rw_auth_req_set_header_ci(mreq, @"X-Token", recentPet);
+					inj_pet = 1;
+				}
+				if (need_sig) {
+					uint8_t sha20[20];
+					rw_dd_sha1((const uint8_t *)buyBody.bytes, (size_t)buyBody.length, sha20);
+					NSData *sig = rw_sapd_sign([NSData dataWithBytes:sha20 length:sizeof(sha20)]);
+					if (sig.length > 0u) {
+						NSString *sigB64 = [sig base64EncodedStringWithOptions:0];
+						if (sigB64.length > 0u) {
+							rw_auth_req_set_header_ci(mreq, @"X-Apple-ActionSignature", sigB64);
+							sig_inj = 1;
+						}
+					}
+				}
+				effReq = mreq;
+			}
+		}
+	}
+	if (is_appstored_ph &&
+	    __atomic_fetch_add(&g_appstored_ph_req_log_cnt, 1u, __ATOMIC_RELAXED) < 128u) {
+		NSDictionary *phHdrs = [effReq respondsToSelector:@selector(allHTTPHeaderFields)]
+		    ? ((NSDictionary *(*)(id, SEL))objc_msgSend)(effReq, @selector(allHTTPHeaderFields)) : nil;
 		NSString *xtokStr = rw_auth_req_header_ci(phHdrs, @"X-Token");
 		NSString *ckStr = rw_auth_req_header_ci(phHdrs, @"Cookie");
 		NSString *uaStr = rw_auth_req_header_ci(phHdrs, @"User-Agent");
@@ -8333,11 +8409,11 @@ hook_sess_create(id self, SEL _cmd, id req, unsigned long long sp, id activity, 
 		if (is_appstored_buy) {
 			rw_diag_collect_buy_body_summary(buyBody, bsum, sizeof(bsum));
 		}
-		rw_log("redwood_store[appstored]: PurchaseReq %s%s xtok=%d(%06x orig=%06x) xdsid=%d ck=%d(%06x) amd=%d md=%d sig=%d(inj=%d) pet=%06x authed=%d inj_pet=%d bptok=%06x ua=%.32s%s%s%s%s\n",
+		rw_log("redwood_store[appstored]: PurchaseReq %s%s xtok=%d(%06x orig=%06x) xdsid=%d ck=%d(%06x) amd=%d md=%d sig=%d(inj=%d) guid_inj=%d/%d pet=%06x authed=%d inj_pet=%d bptok=%06x ua=%.32s%s%s%s%s\n",
 		    u.host.UTF8String != NULL ? u.host.UTF8String : "(nil)",
 		    u.path.UTF8String,
 		    has_xtok, xtok_h, orig_xtok_h, has_xdsid, has_ck, ck_h, has_amd, has_md,
-		    has_sig, sig_inj, pet_h, has_authed, inj_pet, bptok_h,
+		    has_sig, sig_inj, guid_url_inj, guid_body_inj, pet_h, has_authed, inj_pet, bptok_h,
 		    uaStr.UTF8String != NULL ? uaStr.UTF8String : "-",
 		    qkeys[0] != '\0' ? " qk=[" : "", qkeys, qkeys[0] != '\0' ? "]" : "",
 		    bsum[0] != '\0' ? " " : "");

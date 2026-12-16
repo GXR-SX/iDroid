@@ -701,15 +701,6 @@ rw_auth_native_select_mode(
 	if (promoted_out != NULL) {
 		*promoted_out = false;
 	}
-	if (downgraded_out != NULL) {
-		*downgraded_out = false;
-	}
-	if (raw_mode == 3 && rw_auth_native_configurator_allowed(has_password, is_silent, cred_source)) {
-		if (promoted_out != NULL) {
-			*promoted_out = true;
-		}
-		return 4;
-	}
 	return rw_auth_native_resolve_effective_mode(
 	    raw_mode, has_password, is_silent, cred_source, downgraded_out);
 }

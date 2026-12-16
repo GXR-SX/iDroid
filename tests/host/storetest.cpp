@@ -574,8 +574,8 @@ static void test_configurator_gate_and_redirect() {
   bool promoted = false;
   downgraded = false;
   check(rw_auth_native_select_mode(RW_AUTH_NATIVE_MAC_PET, true, false, 0L, &promoted, &downgraded) ==
-        RW_AUTH_NATIVE_CONFIGURATOR && promoted && !downgraded,
-        "select_mode promotes mac-pet to configurator for interactive cs=0 password login");
+        RW_AUTH_NATIVE_MAC_PET && !promoted && !downgraded,
+        "select_mode keeps mac-pet for interactive cs=0 password login");
   check(rw_auth_native_select_mode(RW_AUTH_NATIVE_MAC_PET, false, false, 5L, &promoted, &downgraded) ==
         RW_AUTH_NATIVE_MAC_PET && !promoted && !downgraded,
         "select_mode keeps mac-pet for PET login");
