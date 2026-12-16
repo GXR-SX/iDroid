@@ -10191,6 +10191,8 @@ rw_ams_result_apply_patch(id resObj, NSData *patchedData, id parsedObj)
 	}
 }
 
+static _Thread_local int t_in_dd_fetch = 0;
+
 static id (*orig_ams_decoder_result)(id, SEL, id, NSError *__autoreleasing *);
 static id
 hook_ams_decoder_result(id self, SEL _cmd, id result, NSError *__autoreleasing *error)
@@ -16054,7 +16056,6 @@ static NSString *g_dd_win_buy_hdr_names = nil;
 static NSString *g_dd_win_buy_body_keys = nil;
 static NSString *g_dd_win_buy_thin_hdrs = nil;
 static NSString *g_dd_win_buy_resp_summary = nil;
-static _Thread_local int t_in_dd_fetch = 0;
 
 static void
 rw_dd_capture_purchase_bag(id bag)
