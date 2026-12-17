@@ -1953,6 +1953,7 @@ uint32_t persona_of_pid(int32_t pid) {
     return identity::watch() ? kSystemPersona : kDefaultPersona;
   return p->persona;
 }
+uint32_t raw_persona() { return g ? __atomic_load_n(&self().persona, __ATOMIC_RELAXED) : kNoPersona; }
 
 int32_t asid() {
   int32_t v = __atomic_load_n(&self().asid, __ATOMIC_RELAXED);

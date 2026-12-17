@@ -78,6 +78,10 @@ int32_t asid() { return 100000; }
 }  // namespace proc
 namespace trap {
 int32_t audit_auid_of(int32_t) { return -1; }
+uint32_t g_test_recv_persona_override = 0;
+uint32_t voucher_receive_persona(uint32_t sender_persona) {
+  return g_test_recv_persona_override ? g_test_recv_persona_override : sender_persona;
+}
 }  // namespace trap
 namespace gpu {
 void event_port_gone(uint64_t) {}
@@ -1801,6 +1805,37 @@ int main() {
     a.voucher = UINT32_MAX;  // MACH_PORT_DEAD
     check(ipc::mach_msg(ctx, a) == ipc::MACH_SEND_INVALID_VOUCHER, "dead voucher port rejected");
     ipc::port_destruct(reply, 0, 0);
+
+    // 4. MACH_RCV_VOUCHER auto-redeems persona when receiver cannot adopt sender persona.
+    uint32_t kv3 = ipc::kobject_port(mig::Kobj::kVoucher, 200);
+    bits = (19u << 16) /*COPY_SEND voucher*/ | 20u /*MAKE_SEND remote*/;
+    memset(msg, 0, sizeof msg);
+    memcpy(msg, &bits, 4);
+    memcpy(msg + 4, &sz, 4);
+    memcpy(msg + 8, &port, 4);
+    memcpy(msg + 16, &kv3, 4);
+    memcpy(msg + 20, &id, 4);
+    a.bits = bits;
+    a.remote = port;
+    a.voucher = kv3;
+    check(ipc::mach_msg(ctx, a) == ipc::MACH_MSG_SUCCESS, "send message with 200 voucher");
+    check(ipc::port_deallocate(kv3) == 0, "sender drops 200 voucher right");
+
+    trap::g_test_recv_persona_override = 1000;
+    memset(rcv, 0, sizeof rcv);
+    b.options = 2u | 0x800u;  // MACH_RCV_MSG | MACH_RCV_VOUCHER
+    b.rcv_name = port;
+    check(ipc::mach_msg(ctx, b) == ipc::MACH_MSG_SUCCESS, "receive with voucher auto-redeem");
+    trap::g_test_recv_persona_override = 0;
+    memcpy(&rbits, rcv, 4);
+    memcpy(&rvoucher, rcv + 16, 4);
+    uint64_t redeemed = 0;
+    check(((rbits >> 16) & 0x1fu) == 17u && rvoucher != 0,
+          "auto-redeemed voucher header carries MOVE_SEND");
+    check(ipc::kobject_of(rvoucher, &redeemed) == mig::Kobj::kVoucher && redeemed == 1000,
+          "auto-redeemed voucher carries receiver persona");
+    check(ipc::port_deallocate(rvoucher) == 0 && ipc::kobject_of(rvoucher) == mig::Kobj::kNone,
+          "receiver deallocates auto-redeemed voucher cleanly");
 
     check(ipc::port_space_basic_info(orig, tsz, inuse_after) && inuse_after == inuse_before,
           "voucher tests leave zero leaked namespace entries");

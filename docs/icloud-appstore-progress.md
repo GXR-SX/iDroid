@@ -10,9 +10,11 @@
 | 提交 | 说明 | 状态 |
 | --- | --- | --- |
 | `030b71c` | 合并上游 `upstream/main`（`17a04c8`）到 `feat/icloud-appstore-port` | 已合并 |
-| `defcd72` | 修复 `O_PATH` fd 属性/锁、FileProvider 相关兼容及 `sapd` / 商店诊断基线 | 已推送（上次测试 APK 所用版本） |
-| `38bd5a6` | [`tools/sapd/src/httpc.rs`](../tools/sapd/src/httpc.rs)：支持 HTTP/1.1 `Transfer-Encoding: chunked` 解码 | 已验证并提交（待随本次推送触发新 APK 构建） |
-| `fb6be8a` | [`kernel/bsd_misc.cpp`](../kernel/bsd_misc.cpp)、[`guest/store/`](../guest/store/)：默认关闭 `IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES` 自动物化，补全 `com.apple.CloudDocs.iCloudDriveFileProvider` 注入匹配 | 已验证并提交（待随本次推送触发新 APK 构建） |
+| `defcd72` | 修复 `O_PATH` fd 属性/锁、FileProvider 相关兼容及 `sapd` / 商店诊断基线 | 已推送 |
+| `38bd5a6` | [`tools/sapd/src/httpc.rs`](../tools/sapd/src/httpc.rs)：支持 HTTP/1.1 `Transfer-Encoding: chunked` 解码 | 已验证（商店页加载恢复） |
+| `fb6be8a` | [`kernel/bsd_misc.cpp`](../kernel/bsd_misc.cpp)、[`guest/store/`](../guest/store/)：默认关闭自动物化与补全 CloudDocs FileProvider 匹配 | 已验证（扩展已接入） |
+| `6ebc595` | [`guest/store/`](../guest/store/)：在 `authed buyProduct` 与 fallback 优先注入最新 payment-sheet PET | 已构建 `50025789230`（实机仍复弹确认框，待导日志定位） |
+| 本次提交 | [`kernel/ipc.cpp`](../kernel/ipc.cpp)、[`kernel/bsd_misc.cpp`](../kernel/bsd_misc.cpp)、[`kernel/mig.cpp`](../kernel/mig.cpp)：按 XNU `AUTO_REDEEM` 语义在收包时重置跨 persona voucher | 已通过 `build.sh` 与 `test-host.sh build` |
 
 ### 本地已通过的验证
 
@@ -72,37 +74,44 @@
    - `fileproviderd[237]` 调用 `beginRequestWithDomain:alternateContentsDictionary:...` 请求 `com.apple.CloudDocs.iCloudDriveFileProvider[238]` 时，该 `BSNSXPCMessage` 的 Mach 消息头携带了 `msgh_voucher_port = 0x3d03`。
    - 扩展进程 `[238:7003]` 通过 `persona(0x6)`（`PIDINFO`）拿到自身进程的 `1000`（`...0000000001F5`），又通过 `MIG_mach_voucher_attr_command`（`5403`，`BANK_PERSONA_ID = 3`）查询收到的 `0x3d03` 得到 **`200`**（`c8 00 00 00`，映射为 `...5555000001F5`），两者不一致导致直接退出。
 
-### 3. 下一步需要确认的关键点
+### 3. 基于 `um_persona_summary.txt` 的根因确认与 XNU 语义修复（待推新 APK 实测）
 
-`ikernel` 中唯一创建 `Kobj::kVoucher` 且写入 `persona` 的位置在 [`kernel/mach.cpp`](../kernel/mach.cpp) 的 `M_host_create_mach_voucher_trap`（`kBankCreate` 取 `persona_of_pid`，`kModifyPersona` 由用户态直接传入）。要按真实 XNU/固件语义做出干净修复（而非无依据地强行改写 voucher 值），需补抓一次含 **`usermanagerd` 启动期** 的 `ikernel` 日志，确认：
+`um_persona_summary.txt` 与 `rb_persona_trace.txt` 联合确认了“为什么会出现 `persona 200` 传入 `fileproviderd`”：
 
-1. `usermanagerd` 启动初始化时究竟对 `persona(ALLOC/PALLOC/FIND/FIND_BY_TYPE)` 传了什么参数，导致 `200`（`FEEDEEEE-DDDD-CCCC-BBBB-5555000001F5`）被创建/关联；
-2. 为什么客户端（包括 `fileproviderd`、`bird` 等）在调用 `replacePersonaMachPortVoucher` 之前会持有或向 `usermanagerd` 传递 `voucher persona 200`。
+1. 启动早期 `usermanagerd[12]` 在查询 `99`/`199`/`100`/`200` 返回 `ESRCH` 后，分配了系统代理解算 persona `200`（`PERSONA_SYSTEM_PROXY = 6`，UUID `FEEDEEEE-DDDD-CCCC-BBBB-5555000001F5`）；随后 `launchd` 将部分系统/用户代理进程生成到 `200` 中，使其通过 `kBankCreate` 带出 `persona = 200` 的 Mach voucher（在任何 `kModifyPersona(200)` 之前即大量出现）。
+2. 而 `fileproviderd[237]` 与扩展 `com.apple.CloudDocs.iCloudDriveFileProvider[238]` 运行在 personal default persona `1000`（`PERSONA_DEFAULT = 5`，UUID `FEEDEEEE-DDDD-CCCC-BBBB-0000000001F5`）。
+3. 核对苹果开源 XNU [`osfmk/ipc/ipc_voucher.c`](https://github.com/apple-oss-distributions/xnu/blob/main/osfmk/ipc/ipc_voucher.c)（`ipc_voucher_receive_postprocessing`）与 [`osfmk/bank/bank.c`](https://github.com/apple-oss-distributions/xnu/blob/main/osfmk/bank/bank.c)（`MACH_VOUCHER_ATTR_AUTO_REDEEM`、`bank_task_can_adopt_persona`、`bank_task_is_persona_adoption_allowed`）：
+   - 进程在 `MACH_RCV_VOUCHER` 收包时，XNU 会以接收方身份执行 `AUTO_REDEEM`；只有 `PERSONA_SYSTEM (4)` 或 `PERSONA_SYSTEM_PROXY (6)` 允许跨 persona 采纳，`PERSONA_DEFAULT (5)` 不允许采纳其他 persona，**XNU 会自动把收到消息携带的 `200` voucher 重置为接收方自身的 `1000` voucher**。
+   - 同时 `BANK_PERSONA_ADOPT_ANY (4)` 对 `PERSONA_DEFAULT (5)` 应返回 `0`（仅系统/系统代理及未分配 persona 的 root 守护进程返回 `1`）。
+4. 此前 `ikernel` 在 [`kernel/ipc.cpp`](../kernel/ipc.cpp) 的 `prepare_copyout_msg` 中直接透传了发送方 `200` voucher，且 [`kernel/mig.cpp`](../kernel/mig.cpp) 对 `BANK_PERSONA_ADOPT_ANY` 恒返回 `1`，导致 `[237]` / `[238]` 收到未经 `AUTO_REDEEM` 转换的 `200` voucher 并触发 `Non matching personas` / `Code=18`。
+
+现已在 [`kernel/bsd_misc.cpp`](../kernel/bsd_misc.cpp)、[`kernel/ipc.cpp`](../kernel/ipc.cpp)、[`kernel/mig.cpp`](../kernel/mig.cpp)、[`kernel/proc.cpp`](../kernel/proc.cpp)、[`kernel/proc.h`](../kernel/proc.h)、[`kernel/trap.h`](../kernel/trap.h) 中按 XNU `AUTO_REDEEM` 与 `BANK_PERSONA_ADOPT_ANY` 语义完成干净修复，并在 [`tests/host/msgtest.cpp`](../tests/host/msgtest.cpp) 补充了跨 persona 自动兑换测试；`scripts/build.sh` 与 `scripts/test-host.sh build` 已通过。
 
 ---
 
-## 四、下一次实机测试与抓包操作指南
+## 四、实机验证与日志导出（商店持续复弹购买确认框 + iCloud 验证）
 
 > [!NOTE]
 > 配置 `files/ikernel.args` 时请注意：[Kernel.java](../app/src/dev/idroid/panel/Kernel.java) 按行读取 `files/ikernel.args`，每一非空行就是一个独立的 `argv` 参数（标志与值必须拆成两行）；在 PowerShell 中传给 `adb shell` 建议用 here-string 配合 `tee`，避免引号/转义错乱；同时不要在 `--only` 中包含 `launchd` 配合 `--guest-env OS_ACTIVITY_DT_MODE=1`。
 
-### 1. 先清理追踪参数、用新 APK 正常复测 App Store 与文件
+### 1. 导出商店（`buyProduct` 转圈后复弹购买确认框）最新日志
+
+无需启用 `ikernel.args`，保持默认即可：
 
 ```powershell
 adb shell "run-as dev.idroid.panel rm -f files/ikernel.args"
-```
-
-重启 iDroid，分别测试：
-
-1. 打开 **App Store**，观察页面是否恢复加载、尝试登录或下载；
-2. 打开 **文件 -> iCloud 云盘**，观察是否仍报 `Code=18` 或有新变化；
-3. 导出新日志检查 `sapd.log`、`store_console.log`、`appstore_diag.log`：
-
-```powershell
 New-Item -ItemType Directory -Force idroid_logs | Out-Null
 adb shell "run-as dev.idroid.panel cat files/sapd.log" | Set-Content idroid_logs\sapd.log -Encoding utf8
 adb shell "run-as dev.idroid.panel cat files/root/private/var/tmp/store_console.log" | Set-Content idroid_logs\store_console.log -Encoding utf8
 adb shell "run-as dev.idroid.panel cat files/root/private/var/tmp/appstore_diag.log" | Set-Content idroid_logs\appstore_diag.log -Encoding utf8
+@(
+  "=== sapd.log ==="
+  (Get-Content idroid_logs\sapd.log -Tail 80 -ErrorAction SilentlyContinue)
+  "=== store_console.log ==="
+  (Get-Content idroid_logs\store_console.log -Tail 120 -ErrorAction SilentlyContinue)
+  "=== appstore_diag.log ==="
+  (Get-Content idroid_logs\appstore_diag.log -Tail 160 -ErrorAction SilentlyContinue)
+) | Set-Content idroid_logs\store_summary_pet.txt -Encoding utf8
 ```
 
 ### 2. 抓包定位 `usermanagerd` 创建/使用 persona `200`（若 iCloud 仍报 `Non matching personas`）

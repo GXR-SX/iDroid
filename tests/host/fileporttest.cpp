@@ -33,6 +33,7 @@ void port_gone(uint32_t) {}
 namespace trap {
 void necp_duplicated(int, int, bool, bool) {}
 void net_fd_closed(int) {}
+uint32_t voucher_receive_persona(uint32_t p) { return p; }
 }
 }  // namespace idroid
 

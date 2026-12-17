@@ -1446,7 +1446,24 @@ CopyoutMeta prepare_copyout_msg(Msg* m, uint32_t dest_id, bool want_voucher) {
   meta.reply_name = insert(m->reply_port, m->reply_right);
   m->reply_port = 0;
   if (want_voucher && m->voucher_port) {
-    meta.voucher_name = insert(m->voucher_port, m->voucher_right);
+    uint32_t vp = m->voucher_port;
+    uint8_t vr = m->voucher_right;
+    if (vp != kDead && g->ports[vp].used && g->ports[vp].alive &&
+        g->ports[vp].kind == Kind::kKobj && g->ports[vp].kobj == mig::Kobj::kVoucher) {
+      const uint32_t sender_persona = static_cast<uint32_t>(g->ports[vp].kobj_data);
+      const uint32_t recv_persona = trap::voucher_receive_persona(sender_persona);
+      if (recv_persona != sender_persona) {
+        const uint32_t nv = alloc_port(Kind::kKobj);
+        g->ports[nv].kobj = mig::Kobj::kVoucher;
+        g->ports[nv].kobj_data = recv_persona;
+        g->ports[nv].srights = 1;
+        release_right(vp, vr);
+        vp = nv;
+        vr = R_SEND;
+        m->voucher_right = R_SEND;
+      }
+    }
+    meta.voucher_name = insert(vp, vr);
   } else {
     release_right(m->voucher_port, m->voucher_right);
   }

@@ -312,7 +312,48 @@ Sys persona_call(const uint64_t* a) {
 
 
 
+bool persona_meta_locked(const PersonaTable* t, uint32_t id, int32_t* type_out, uint32_t* uid_out) {
+  for (int i = 0; i < t->n; ++i) {
+    uint32_t tid = 0;
+    memcpy(&tid, t->info[i] + 4, 4);
+    if (tid != id) continue;
+    if (type_out) memcpy(type_out, t->info[i] + 8, 4);
+    if (uid_out) memcpy(uid_out, t->info[i] + 344, 4);
+    return true;
+  }
+  return false;
+}
+
 }  // namespace
+
+bool persona_adopt_any() {
+  if (proc::raw_persona() == proc::kNoPersona && proc::cred().euid == 0) return true;
+  const uint32_t own_id = proc::persona_of_pid(proc::self_pid());
+  PersonaTable* t = personas();
+  if (!t) return false;
+  shm::Hold h(t->lock);
+  int32_t own_type = 0;
+  if (!persona_meta_locked(t, own_id, &own_type, nullptr)) return false;
+  return own_type == 4 /*PERSONA_SYSTEM*/ || own_type == 6 /*PERSONA_SYSTEM_PROXY*/;
+}
+
+uint32_t voucher_receive_persona(uint32_t sender_persona) {
+  const uint32_t own_id = proc::persona_of_pid(proc::self_pid());
+  if (own_id == proc::kNoPersona || sender_persona == own_id) return sender_persona;
+  if (proc::raw_persona() == proc::kNoPersona && proc::cred().euid == 0) return sender_persona;
+  PersonaTable* t = personas();
+  if (!t) return own_id;
+  shm::Hold h(t->lock);
+  int32_t own_type = 0;
+  uint32_t own_uid = UINT32_MAX, sender_uid = UINT32_MAX;
+  if (!persona_meta_locked(t, own_id, &own_type, &own_uid)) return own_id;
+  if (own_type != 4 /*PERSONA_SYSTEM*/ && own_type != 6 /*PERSONA_SYSTEM_PROXY*/) return own_id;
+  if (persona_meta_locked(t, sender_persona, nullptr, &sender_uid) &&
+      own_uid != UINT32_MAX && own_uid != (~0u - 100u) && own_uid != 0 && own_uid != sender_uid) {
+    return own_id;
+  }
+  return sender_persona;
+}
 
 int32_t audit_auid_of(int32_t asid) {
   auto* t = audit_table();
