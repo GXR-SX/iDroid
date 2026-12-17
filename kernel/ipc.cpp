@@ -1448,7 +1448,7 @@ CopyoutMeta prepare_copyout_msg(Msg* m, uint32_t dest_id, bool want_voucher) {
   if (want_voucher && m->voucher_port) {
     uint32_t vp = m->voucher_port;
     uint8_t vr = m->voucher_right;
-    if (vp != kDead && g->ports[vp].used && g->ports[vp].alive &&
+    if (vp != kDead && vr == R_SEND && g->ports[vp].used && g->ports[vp].alive &&
         g->ports[vp].kind == Kind::kKobj && g->ports[vp].kobj == mig::Kobj::kVoucher) {
       const uint32_t sender_persona = static_cast<uint32_t>(g->ports[vp].kobj_data);
       const uint32_t recv_persona = trap::voucher_receive_persona(sender_persona);

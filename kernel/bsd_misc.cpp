@@ -328,7 +328,7 @@ bool persona_meta_locked(const PersonaTable* t, uint32_t id, int32_t* type_out, 
 
 bool persona_adopt_any() {
   if (proc::raw_persona() == proc::kNoPersona && proc::cred().euid == 0) return true;
-  const uint32_t own_id = proc::persona_of_pid(proc::self_pid());
+  const uint32_t own_id = proc::self_persona();
   PersonaTable* t = personas();
   if (!t) return false;
   shm::Hold h(t->lock);
@@ -338,7 +338,7 @@ bool persona_adopt_any() {
 }
 
 uint32_t voucher_receive_persona(uint32_t sender_persona) {
-  const uint32_t own_id = proc::persona_of_pid(proc::self_pid());
+  const uint32_t own_id = proc::self_persona();
   if (own_id == proc::kNoPersona || sender_persona == own_id) return sender_persona;
   if (proc::raw_persona() == proc::kNoPersona && proc::cred().euid == 0) return sender_persona;
   PersonaTable* t = personas();

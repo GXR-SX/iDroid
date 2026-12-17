@@ -243,7 +243,7 @@ Proc* by_pid(int32_t pid) {
 // posix_spawn's persona attributes (_posix_spawn_persona_info: id, flags, uid, gid): the
 // process enters the persona, with the ids the flags name (POSIX_SPAWN_PERSONA_UID/GID).
 void adopt_persona(Proc& p, const uint32_t* info) {
-  if (info[0] && info[0] != kNoPersona) p.persona = info[0];
+  if (info[0] && info[0] != kNoPersona) __atomic_store_n(&p.persona, info[0], __ATOMIC_RELAXED);
   if (info[1] & 0x10000) p.cred.ruid = p.cred.euid = p.cred.svuid = info[2];
   if (info[1] & 0x20000) p.cred.rgid = p.cred.egid = p.cred.svgid = info[3];
 }
@@ -1527,9 +1527,10 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
       if (type == 0) ipc::special_port_set(slot, which, port);          // PSPA_SPECIAL
       else if (type == 2) {                                             // PSPA_AU_SESSION
         uint64_t asid = 0;
-        shm::Hold h(g->lock);
-        if (ipc::kobject_of(port, &asid) == mig::Kobj::kAuditSession && asid)
+        if (ipc::kobject_of(port, &asid) == mig::Kobj::kAuditSession && asid) {
+          shm::Hold h(g->lock);
           g->procs[pslot].asid = static_cast<int32_t>(asid);
+        }
       } else if (type == 4) ipc::registered_set(slot, which, port);     // PSPA_REGISTERED_PORTS
       else ILOG(kMissing, "posix_spawn port action type %d", type);
     }
@@ -1954,6 +1955,10 @@ uint32_t persona_of_pid(int32_t pid) {
   return p->persona;
 }
 uint32_t raw_persona() { return g ? __atomic_load_n(&self().persona, __ATOMIC_RELAXED) : kNoPersona; }
+uint32_t self_persona() {
+  uint32_t v = raw_persona();
+  return v == kNoPersona ? (identity::watch() ? kSystemPersona : kDefaultPersona) : v;
+}
 
 int32_t asid() {
   int32_t v = __atomic_load_n(&self().asid, __ATOMIC_RELAXED);

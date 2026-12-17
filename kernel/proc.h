@@ -430,6 +430,7 @@ inline constexpr uint32_t kSystemPersona = 99;     // PERSONA_SYSTEM_UID
 inline constexpr uint32_t kDefaultPersona = 1000;  // PERSONA_DEFAULT
 uint32_t persona_of_pid(int32_t pid);
 uint32_t raw_persona();
+uint32_t self_persona();
 // The audit session id (au_asid_t) of this process or another (default 100000).
 int32_t asid();
 void set_asid(int32_t id);
