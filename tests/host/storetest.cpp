@@ -729,6 +729,94 @@ static void test_fp_xattr_and_native_buy_fallback() {
         "orders sec_tok last");
 }
 
+static void test_utf8_sanitizer_clean_headers_and_cfg_cs0() {
+  char out[128];
+
+  rw_dd_sanitize_utf8_msg(nullptr, out, sizeof(out), 120u);
+  check(strcmp(out, "none") == 0, "null msg -> none");
+
+  rw_dd_sanitize_utf8_msg("", out, sizeof(out), 120u);
+  check(strcmp(out, "none") == 0, "empty msg -> none");
+
+  const char *zh = "请输入您的 Apple 账户密码";
+  rw_dd_sanitize_utf8_msg(zh, out, sizeof(out), 120u);
+  check(strcmp(out, zh) == 0, "Chinese UTF-8 message preserved without non_ascii");
+  check(strcmp(out, "non_ascii") != 0, "must not redact UTF-8 into non_ascii");
+
+  rw_dd_sanitize_utf8_msg("请登录 user@icloud.com 或访问 https://buy.itunes.apple.com/foo 编号 12345678",
+                          out, sizeof(out), 120u);
+  check(strstr(out, "user@icloud.com") == nullptr &&
+        strstr(out, "https://") == nullptr &&
+        strstr(out, "12345678") == nullptr &&
+        strstr(out, "<R>") != nullptr &&
+        strstr(out, "请登录") != nullptr,
+        "UTF-8 text preserved while email, URL, and 8+ digit number redacted");
+
+  /* Truncation must stop on whole 3-byte UTF-8 boundary without partial bytes */
+  char small[12];
+  rw_dd_sanitize_utf8_msg("一二三四五", small, sizeof(small), 10u);
+  check(strcmp(small, "一二三") == 0, "UTF-8 truncation stops cleanly at 9 bytes");
+
+  /* Invalid UTF-8 bytes do not emit garbage or crash */
+  const char bad_utf8[] = { '\xe4', '\x20', 'A', 'p', 'p', '\0' };
+  rw_dd_sanitize_utf8_msg(bad_utf8, out, sizeof(out), 120u);
+  check(strcmp(out, "App") == 0, "invalid UTF-8 lead byte skipped safely");
+
+  check(rw_dd_is_forbidden_clean_header("X-Apple-AMD"), "X-Apple-AMD forbidden in clean MZFinance");
+  check(rw_dd_is_forbidden_clean_header("X-Apple-AMD-M"), "X-Apple-AMD-M forbidden in clean MZFinance");
+  check(rw_dd_is_forbidden_clean_header("X-Apple-I-MD"), "X-Apple-I-MD forbidden in clean MZFinance");
+  check(rw_dd_is_forbidden_clean_header("X-Apple-MD-M"), "X-Apple-MD-M forbidden in clean MZFinance");
+  check(rw_dd_is_forbidden_clean_header("x-guid"), "X-Guid forbidden in clean MZFinance");
+  check(rw_dd_is_forbidden_clean_header("X-Apple-ActionSignature"), "ActionSignature forbidden in clean MZFinance");
+  check(rw_dd_is_forbidden_clean_header("X-Apple-ADSID"), "ADSID forbidden in clean MZFinance");
+  check(rw_dd_is_forbidden_clean_header("X-Apple-GS-Token"), "GS-Token forbidden in clean MZFinance");
+  check(!rw_dd_is_forbidden_clean_header("X-Token"), "X-Token allowed in clean MZFinance");
+  check(!rw_dd_is_forbidden_clean_header("Cookie"), "Cookie allowed in clean MZFinance");
+  check(!rw_dd_is_forbidden_clean_header("X-Dsid"), "X-Dsid allowed in clean MZFinance");
+  check(!rw_dd_is_forbidden_clean_header("iCloud-DSID"), "iCloud-DSID allowed in clean MZFinance");
+  check(!rw_dd_is_forbidden_clean_header("X-Apple-Client-Application"), "Client-Application allowed");
+
+  check(rw_dd_fallback_license_acquired(200L, 0L, "purchaseSuccess"),
+        "purchaseSuccess with HTTP 200 and status 0 marks license acquired");
+  check(!rw_dd_fallback_license_acquired(200L, 2002L, "purchaseSuccess"),
+        "non-zero status rejects license acquired");
+  check(!rw_dd_fallback_license_acquired(200L, 0L, "otherDoc"),
+        "non-purchaseSuccess doc rejects license acquired");
+
+  const char *toks5[5] = { nullptr, nullptr, nullptr, nullptr, nullptr };
+  const char *srcs5[5] = { nullptr, nullptr, nullptr, nullptr, nullptr };
+  size_t c5 = rw_dd_collect_fallback_tokens_ex(
+      "cfg-cs0-tok", "rot-orig", "rot-orig", "ps-pet", "sec-tok", toks5, srcs5);
+  check(c5 == 4u, "collect_fallback_tokens_ex deduplicates 5->4");
+  check(strcmp(toks5[0], "cfg-cs0-tok") == 0 && strcmp(srcs5[0], "cfg_cs0") == 0,
+        "cfg_cs0 prioritized first");
+  check(strcmp(toks5[1], "rot-orig") == 0 && strcmp(srcs5[1], "pre_orig") == 0,
+        "pre_orig second");
+
+  check(rw_cfg_auth_should_submit_cred("user@example.com", "mySecretPw", 0L, false),
+        "cs=0 interactive password accepted");
+  check(rw_cfg_auth_should_submit_cred("user@example.com", "mySecretPw", -1L, false),
+        "cs=-1 interactive AuthKit password accepted");
+  check(!rw_cfg_auth_should_submit_cred("user@example.com", "mySecretPw", 2L, false),
+        "cs=2 PET flow rejected for cs=0 submit");
+  check(!rw_cfg_auth_should_submit_cred("user@example.com", "mySecretPw", 5L, false),
+        "cs=5 PET flow rejected for cs=0 submit");
+  check(!rw_cfg_auth_should_submit_cred("user@example.com", "mySecretPw", 0L, true),
+        "silent auth rejected");
+  check(!rw_cfg_auth_should_submit_cred("user@example.com", "PET-abc123", 0L, false),
+        "PET-prefixed token rejected");
+  check(!rw_cfg_auth_should_submit_cred("user@example.com", "bad\npw", 0L, false),
+        "control character rejected");
+
+  check(rw_cfg_auth_is_success(0L, true, true), "cfg auth success requires status=0 + dsid + token");
+  check(!rw_cfg_auth_is_success(0L, true, false), "cfg auth missing token is failure");
+  check(rw_cfg_auth_is_2fa_required(-22947L, "", ""), "-22947 indicates 2FA required");
+  check(rw_cfg_auth_is_2fa_required(0L, nullptr, "MZFinance.BadLogin.Configurator_message"),
+        "BadLogin.Configurator_message without failureType indicates 2FA required");
+  check(!rw_cfg_auth_is_2fa_required(-5000L, "-5000", "Bad password"),
+        "-5000 is not Configurator 2FA");
+}
+
 int main() {
   test_register_success_cooldown();
   test_storefront_sync();
@@ -743,6 +831,7 @@ int main() {
   test_dsid_validation_and_backfill();
   test_configurator_gate_and_redirect();
   test_fp_xattr_and_native_buy_fallback();
+  test_utf8_sanitizer_clean_headers_and_cfg_cs0();
   if (failures) {
     fprintf(stderr, "storetest: %d failed\n", failures);
     return 1;

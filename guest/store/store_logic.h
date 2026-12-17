@@ -1029,6 +1029,264 @@ rw_dd_collect_fallback_tokens(
 	return n;
 }
 
+static inline size_t
+rw_dd_collect_fallback_tokens_ex(
+    const char *cfg_cs0,
+    const char *pre_orig,
+    const char *req_xtok,
+    const char *recent_pet,
+    const char *sec_tok,
+    const char *out_tok[5],
+    const char *out_src[5])
+{
+	const char *cands[5] = { cfg_cs0, pre_orig, req_xtok, recent_pet, sec_tok };
+	const char *srcs[5]  = { "cfg_cs0", "pre_orig", "req_xtok", "ps_pet", "sec_tok" };
+	size_t n = 0u;
+	for (size_t i = 0u; i < 5u; i++) {
+		if (cands[i] == NULL || cands[i][0] == '\0') {
+			continue;
+		}
+		bool dup = false;
+		for (size_t j = 0u; j < n; j++) {
+			if (strcmp(out_tok[j], cands[i]) == 0) {
+				dup = true;
+				break;
+			}
+		}
+		if (!dup) {
+			out_tok[n] = cands[i];
+			out_src[n] = srcs[i];
+			n++;
+		}
+	}
+	return n;
+}
+
+static inline size_t
+rw_dd_utf8_char_len(const uint8_t *p)
+{
+	if (p == NULL) {
+		return 0u;
+	}
+	uint8_t b0 = p[0];
+	if (b0 >= 0xC2u && b0 <= 0xDFu) {
+		return ((p[1] & 0xC0u) == 0x80u) ? 2u : 0u;
+	}
+	if (b0 == 0xE0u) {
+		return (p[1] >= 0xA0u && p[1] <= 0xBFu && (p[2] & 0xC0u) == 0x80u) ? 3u : 0u;
+	}
+	if ((b0 >= 0xE1u && b0 <= 0xECu) || (b0 >= 0xEEu && b0 <= 0xEFu)) {
+		return ((p[1] & 0xC0u) == 0x80u && (p[2] & 0xC0u) == 0x80u) ? 3u : 0u;
+	}
+	if (b0 == 0xEDu) {
+		return (p[1] >= 0x80u && p[1] <= 0x9Fu && (p[2] & 0xC0u) == 0x80u) ? 3u : 0u;
+	}
+	if (b0 == 0xF0u) {
+		return (p[1] >= 0x90u && p[1] <= 0xBFu && (p[2] & 0xC0u) == 0x80u &&
+		        (p[3] & 0xC0u) == 0x80u) ? 4u : 0u;
+	}
+	if (b0 >= 0xF1u && b0 <= 0xF3u) {
+		return ((p[1] & 0xC0u) == 0x80u && (p[2] & 0xC0u) == 0x80u &&
+		        (p[3] & 0xC0u) == 0x80u) ? 4u : 0u;
+	}
+	if (b0 == 0xF4u) {
+		return (p[1] >= 0x80u && p[1] <= 0x8Fu && (p[2] & 0xC0u) == 0x80u &&
+		        (p[3] & 0xC0u) == 0x80u) ? 4u : 0u;
+	}
+	return 0u;
+}
+
+/*
+ * Sanitize customerMessage / dialog text while preserving valid UTF-8 characters
+ * (e.g. zh-Hans / ja / ko), collapsing control/whitespace bytes to single spaces,
+ * redacting emails, URLs, >=8-digit numbers, and long tokens with "<R>", and
+ * never splitting a multi-byte UTF-8 sequence at max_bytes / cap.
+ */
+static inline void
+rw_dd_sanitize_utf8_msg(const char *raw, char *out, size_t cap, size_t max_bytes)
+{
+	if (out == NULL || cap == 0u) {
+		return;
+	}
+	out[0] = '\0';
+	if (raw == NULL || raw[0] == '\0') {
+		if (cap >= 5u) {
+			memcpy(out, "none", 5u);
+		}
+		return;
+	}
+	size_t limit = cap - 1u;
+	if (max_bytes > 0u && max_bytes < limit) {
+		limit = max_bytes;
+	}
+	size_t opos = 0u;
+	bool pending_space = false;
+	const uint8_t *p = (const uint8_t *)raw;
+
+	while (*p != 0u && opos < limit) {
+		if (*p <= 0x20u || *p == 0x7fu) {
+			if (opos > 0u) {
+				pending_space = true;
+			}
+			p++;
+			continue;
+		}
+		if (*p >= 0x80u) {
+			size_t clen = rw_dd_utf8_char_len(p);
+			if (clen == 0u) {
+				if (opos > 0u) {
+					pending_space = true;
+				}
+				p++;
+				continue;
+			}
+			size_t need = (pending_space && opos > 0u) ? (1u + clen) : clen;
+			if (opos + need > limit) {
+				break;
+			}
+			if (pending_space && opos > 0u) {
+				out[opos++] = ' ';
+			}
+			pending_space = false;
+			memcpy(out + opos, p, clen);
+			opos += clen;
+			p += clen;
+			continue;
+		}
+		const uint8_t *t0 = p;
+		size_t digits = 0u;
+		size_t letters = 0u;
+		size_t tok_chars = 0u;
+		bool redact = false;
+		while (*p >= 0x21u && *p <= 0x7eu) {
+			uint8_t c = *p;
+			if (c == '@' || c == '=' || c == ';' || c == '"' || c == '\'' || c == '\\') {
+				redact = true;
+			}
+			if (c >= '0' && c <= '9') {
+				digits++;
+			} else if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) {
+				letters++;
+			}
+			tok_chars++;
+			p++;
+		}
+		size_t tlen = (size_t)(p - t0);
+		if (tlen >= 3u) {
+			for (size_t j = 0u; j + 2u < tlen; j++) {
+				if (t0[j] == ':' && t0[j + 1u] == '/' && t0[j + 2u] == '/') {
+					redact = true;
+					break;
+				}
+			}
+		}
+		if (digits >= 8u || (tok_chars >= 20u && ((digits > 0u && letters > 0u) || tok_chars >= 24u))) {
+			redact = true;
+		}
+		if (pending_space && opos > 0u) {
+			if (opos + 1u >= limit) {
+				break;
+			}
+			out[opos++] = ' ';
+		}
+		pending_space = false;
+		if (redact) {
+			if (opos + 3u > limit) {
+				break;
+			}
+			out[opos++] = '<';
+			out[opos++] = 'R';
+			out[opos++] = '>';
+		} else {
+			for (size_t j = 0u; j < tlen && opos < limit; j++) {
+				out[opos++] = (char)t0[j];
+			}
+		}
+	}
+	if (opos == 0u) {
+		if (cap >= 5u) {
+			memcpy(out, "none", 5u);
+		}
+		return;
+	}
+	out[opos] = '\0';
+}
+
+static inline bool
+rw_dd_is_forbidden_clean_header(const char *name)
+{
+	if (name == NULL || name[0] == '\0') {
+		return false;
+	}
+	return rw_auth_native_is_adi_header(name) ||
+	       rw_store_str_eq_ci(name, "X-Guid") ||
+	       rw_store_str_eq_ci(name, "X-Apple-ActionSignature") ||
+	       rw_store_str_eq_ci(name, "X-Apple-ADSID") ||
+	       rw_store_str_eq_ci(name, "X-Apple-GS-Token") ||
+	       rw_store_str_eq_ci(name, "X-Apple-GS-Token-Identifier");
+}
+
+static inline bool
+rw_dd_fallback_license_acquired(long http_status, long plist_status, const char *jingle_doc_type)
+{
+	return http_status == 200L && plist_status == 0L &&
+	       jingle_doc_type != NULL && strcmp(jingle_doc_type, "purchaseSuccess") == 0;
+}
+
+static inline bool
+rw_cfg_auth_should_submit_cred(
+    const char *apple_id,
+    const char *password,
+    long cred_source,
+    bool is_silent)
+{
+	if (is_silent || apple_id == NULL || apple_id[0] == '\0' ||
+	    password == NULL || password[0] == '\0') {
+		return false;
+	}
+	if (cred_source != 0L && cred_source != -1L) {
+		return false;
+	}
+	size_t alen = strlen(apple_id);
+	size_t plen = strlen(password);
+	if (alen > 256u || plen > 512u) {
+		return false;
+	}
+	if (strncmp(password, "PET-", 4u) == 0) {
+		return false;
+	}
+	for (size_t i = 0u; i < alen; i++) {
+		unsigned char c = (unsigned char)apple_id[i];
+		if (c < 0x20u || c == 0x7fu) {
+			return false;
+		}
+	}
+	for (size_t i = 0u; i < plen; i++) {
+		unsigned char c = (unsigned char)password[i];
+		if (c < 0x20u || c == 0x7fu) {
+			return false;
+		}
+	}
+	return true;
+}
+
+static inline bool
+rw_cfg_auth_is_success(long plist_status, bool has_dsid, bool has_password_token)
+{
+	return plist_status == 0L && has_dsid && has_password_token;
+}
+
+static inline bool
+rw_cfg_auth_is_2fa_required(long error_code, const char *failure_type, const char *customer_msg)
+{
+	if (error_code == -22947L) {
+		return true;
+	}
+	return (failure_type == NULL || failure_type[0] == '\0') &&
+	       customer_msg != NULL &&
+	       strcmp(customer_msg, "MZFinance.BadLogin.Configurator_message") == 0;
+}
+
 #ifdef __cplusplus
 }
 #endif

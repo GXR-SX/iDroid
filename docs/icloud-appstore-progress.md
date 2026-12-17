@@ -17,13 +17,15 @@
 | `f091220` | [`kernel/ipc.cpp`](../kernel/ipc.cpp)、[`kernel/bsd_misc.cpp`](../kernel/bsd_misc.cpp)、[`kernel/mig.cpp`](../kernel/mig.cpp)：按 XNU `AUTO_REDEEM` 语义在收包时重置跨 persona voucher | 已合并（`50032195146` 暴露锁序死锁，见 `213dbee`） |
 | `19fb0c1` / `670b7eb` | [`guest/store/inject_store26.m`](../guest/store/inject_store26.m)、[`guest/store/store_logic.h`](../guest/store/store_logic.h)：保留 Round-2 新轮换 `X-Token`、同步 `storeGuid` 的 `kbsync`，并为 `NativeBuyFallback` 补齐 Anisette 头、候选 token 轮询与无签名 `MZFinance` | 已合并（待新包实测） |
 | `213dbee` | [`kernel/proc.cpp`](../kernel/proc.cpp)、[`kernel/bsd_misc.cpp`](../kernel/bsd_misc.cpp)、[`kernel/ipc.cpp`](../kernel/ipc.cpp)：引入无锁 `proc::self_persona()` 并把 `posix_spawn` 的 `ipc::kobject_of` 移出 `proc::g->lock`，消除 `proc/ipc` 锁序死锁（解决 `50032195146` 卡开机） | 已通过 `build.sh` 与宿主测试 |
-| 本次合并 | 合并上游 [`tiann/iDroid`](https://github.com/tiann/iDroid) `main`（`e8f8d3c`，+37 commits），修复 [`tools/fwprep/launchd.go`](../tools/fwprep/launchd.go) `ownJobsStamp` 漏计 `redwood_anisetted` 与 `corespotlightservice` 冲突 | 已通过全部编译与单测 |
+| `b7252f4` / `5fa00b9` | 合并上游 [`tiann/iDroid`](https://github.com/tiann/iDroid) `main`（`e8f8d3c`，+37 commits），修复 [`tools/fwprep/launchd.go`](../tools/fwprep/launchd.go) `ownJobsStamp` 漏计 `redwood_anisetted`、[`SettingsActivity.java`](../app/src/dev/idroid/panel/SettingsActivity.java) `Dialogs.Modal` 迁移与 `corespotlightservice` 冲突 | 已实机验证（`50075558298` 可进系统且 iCloud 云盘正常新建/列出文件夹） |
+| 待推送提交 | **1. App Store `cs=0` 与 UTF-8 诊断修复**（[`guest/store/inject_store26.m`](../guest/store/inject_store26.m)、[`guest/store/redwood_anisetted.mm`](../guest/store/redwood_anisetted.mm)、[`guest/store/store_logic.h`](../guest/store/store_logic.h)、[`tests/host/storetest.cpp`](../tests/host/storetest.cpp)）：保留 UTF-8 `customerMessage` 日志，对齐 `Configurator/2.18`（`me.majd.ipatool`、无 Anisette/签名头、`MZFinance_cfgClean`/`MZFinance_mac`）及内存级 `POST /store/cfg_auth` + `GET /store/cfg_session`（`SapPlatform::macos`、`cs=0` `MZFinance` 认证与 `fetchSongsAfterLicense`）；**2. Adreno GPU 黑按钮修复**（[`gpu/patches/metal2vulkan/Runtime-keep-Adreno-sampled-target-layout-full-pass-.patch`](../gpu/patches/metal2vulkan/Runtime-keep-Adreno-sampled-target-layout-full-pass-.patch)）：在 `adreno_two_subpasses` 设备上保持被采样色彩目标与 `RGB10A8_2P_XR10` alpha 平面在 `SHADER_READ_ONLY_OPTIMAL`（确保 UBWC 正常切换与刷新）、保持 pass 起始屏障全阶段同步（`Reach::Commands`）、恢复 `pass.discard.colors == 0` 才延迟 `own_inputs`，并修复计算调度 `writes_unbound`/`declared` 未失效 `shadow_clean` 的问题 | 本地全量编译与单测通过 |
 
 ### 本地已通过的验证
 
 - `tools/fwprep`：`tools/fwprep/with-apfs.sh test ./...` -> `idroid/tools/fwprep` 与 `idroid/tools/fwprep/aea` 全部通过。
 - `tools/sapd`：`(cd tools/sapd && cargo test)` -> 26 passed, 0 failed, 3 ignored。
 - `ikernel` 与宿主单元测试：`scripts/build.sh`、`tests/host/storetest.cpp`（ASan + UBSan）、`scripts/test-host.sh build` -> 全部通过（`storetest: all ok`、`triagelogtest: all ok`）。
+- GPU 运行时补丁：`scripts/gpu-sources.sh save metal2vulkan` 与 `scripts/gpu-sources.sh reims-vgpu metal2vulkan` 一致、`cargo check -p metal2vulkan-runtime --tests` 通过、`cargo test -p metal2vulkan-runtime --lib` 326 passed（仅存上游既有 `tests::one_path` 对 `device.rs`/`render.rs` 的预设失败）。
 
 ---
 
