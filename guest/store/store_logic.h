@@ -1517,6 +1517,43 @@ rw_cfg_session_restore_created_ms(
 	return true;
 }
 
+static inline bool
+rw_cfg_auth_apply_itspod_host(
+    const char *url,
+    const char *itspod_val,
+    char *out,
+    size_t cap)
+{
+	static const char k_prefix[] = "https://buy.itunes.apple.com";
+	const size_t plen = sizeof(k_prefix) - 1u;
+	if (out != NULL && cap > 0u) {
+		out[0] = '\0';
+	}
+	if (url == NULL || itspod_val == NULL || out == NULL || cap < 64u) {
+		return false;
+	}
+	size_t pod_len = 0u;
+	while (itspod_val[pod_len] != '\0') {
+		unsigned char c = (unsigned char)itspod_val[pod_len];
+		if (c < '0' || c > '9' || pod_len >= 4u) {
+			return false;
+		}
+		pod_len++;
+	}
+	if (pod_len == 0u) {
+		return false;
+	}
+	if (strncmp(url, k_prefix, plen) != 0) {
+		return false;
+	}
+	const char *rest = url + plen;
+	if (*rest != '\0' && *rest != '/' && *rest != '?') {
+		return false;
+	}
+	int n = snprintf(out, cap, "https://p%s-buy.itunes.apple.com%s", itspod_val, rest);
+	return n > 0 && (size_t)n < cap;
+}
+
 #ifdef __cplusplus
 }
 #endif

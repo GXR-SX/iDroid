@@ -896,6 +896,21 @@ static void test_cfg_session_restore_ttl() {
         "cfg session tolerates small backward clock adjustment");
   check(!rw_cfg_session_restore_created_ms(1700010000LL, 1700000000LL, 500000LL, kTtlMs, &created_ms),
         "cfg session rejects large future clock skew");
+
+  char pod_url[256] = "";
+  check(rw_cfg_auth_apply_itspod_host(
+            "https://buy.itunes.apple.com/WebObjects/MZFinance.woa/wa/authenticate/",
+            "42", pod_url, sizeof(pod_url)) &&
+        strcmp(pod_url, "https://p42-buy.itunes.apple.com/WebObjects/MZFinance.woa/wa/authenticate/") == 0,
+        "itspod rewrites generic buy.itunes.apple.com to pod host");
+  check(!rw_cfg_auth_apply_itspod_host(
+            "https://p42-buy.itunes.apple.com/WebObjects/MZFinance.woa/wa/authenticate/",
+            "42", pod_url, sizeof(pod_url)),
+        "itspod does not double-prefix already podded host");
+  check(!rw_cfg_auth_apply_itspod_host(
+            "https://buy.itunes.apple.com/WebObjects/MZFinance.woa/wa/authenticate/",
+            "42abc", pod_url, sizeof(pod_url)),
+        "itspod rejects non-numeric pod value");
 }
 
 int main() {

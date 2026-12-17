@@ -7370,6 +7370,8 @@ rw_cfg_resolve_apple_id(id objOrNil, uint64_t *dsidInOut)
 	return aid;
 }
 
+static void rw_load_storefront(void);
+
 static void
 rw_cfg_auth_submit_ram_cred(
     NSString *appleId,
@@ -7393,7 +7395,7 @@ rw_cfg_auth_submit_ram_cred(
 	uint64_t fp = rw_cfg_fnv64_pair(aidC, pwC);
 	int64_t nowMs = rw_monotonic_ms();
 	pthread_mutex_lock(&g_cfg_sub_mu);
-	if (g_cfg_sub_last_fp == fp && (nowMs - g_cfg_sub_last_ms) < 15000LL) {
+	if (g_cfg_sub_last_fp == fp && (nowMs - g_cfg_sub_last_ms) < 3000LL) {
 		pthread_mutex_unlock(&g_cfg_sub_mu);
 		return;
 	}
@@ -7401,9 +7403,12 @@ rw_cfg_auth_submit_ram_cred(
 	g_cfg_sub_last_ms = nowMs;
 	pthread_mutex_unlock(&g_cfg_sub_mu);
 
-	NSString *effSf = (storefrontHint.length > 0u &&
-	    rw_storefront_is_valid(storefrontHint.UTF8String))
-	    ? storefrontHint : rw_get_storefront();
+	bool hasValidHint = (storefrontHint.length > 0u &&
+	    rw_storefront_is_valid(storefrontHint.UTF8String));
+	if (!hasValidHint) {
+		rw_load_storefront();
+	}
+	NSString *effSf = hasValidHint ? storefrontHint : rw_get_storefront();
 	NSMutableData *jsonMut = nil;
 	@autoreleasepool {
 		NSMutableDictionary *payload = [NSMutableDictionary dictionaryWithDictionary:@{
@@ -8682,14 +8687,14 @@ rw_sess_create_exec_with_retry(
 			http_st = (long)hr.statusCode;
 			rh = hr.allHeaderFields;
 		}
-		if (is_cfg_post && cfgCleanReq != nil && attempt < 3u && orig_sess_create != NULL) {
+		if (is_cfg_post && cfgCleanReq != nil && attempt < 6u && orig_sess_create != NULL) {
 			NSString *respInst = rw_auth_req_header_ci(rh, @"x-responding-instance");
 			NSString *locHdr = rw_auth_req_header_ci(rh, @"Location");
 			bool hasRespInst = (respInst != nil && respInst.length > 0u);
 			bool hasValidLoc = (locHdr != nil && locHdr.length > 0u &&
 			    locHdr.UTF8String != NULL && rw_auth_configurator_redirect_allowed(locHdr.UTF8String));
 			if (rw_auth_configurator_is_shield_decoy(http_st, hasRespInst, hasValidLoc)) {
-				rw_log("redwood_store[accountsd]: auth_native configurator shield retry attempt=%u/3 http=%ld resp_inst=%d loc=%d\n",
+				rw_log("redwood_store[accountsd]: auth_native configurator shield retry attempt=%u/6 http=%ld resp_inst=%d loc=%d\n",
 				    attempt + 1u, http_st, hasRespInst ? 1 : 0, hasValidLoc ? 1 : 0);
 				NSMutableURLRequest *retryReq = [cfgCleanReq mutableCopy];
 				rw_sess_create_exec_with_retry(
@@ -23087,7 +23092,7 @@ redwood_store26_init(void)
 	    strcmp(g_proc, "storekitd") == 0 ||
 	    strcmp(g_proc, "jetpackassetd") == 0 ||
 	    strcmp(g_proc, "itunesstored") == 0;
-	if (rw_store_proc_needs_storefront(g_is_store_proc)) {
+	if (rw_store_proc_needs_storefront(g_is_store_proc) || g_is_akd || g_is_appleaccountd) {
 		rw_load_storefront();
 	}
 	g_needs_kc_compat = g_is_akd || g_is_accountsd || g_is_appleaccountd ||

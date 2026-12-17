@@ -2797,12 +2797,25 @@ struct AnisetteState {
 			    rw_auth_configurator_redirect_allowed(job->resume_auth_url.c_str()))
 			    ? rw_safe_nsstr(job->resume_auth_url.c_str(), @"")
 			    : rw_safe_nsstr(auth_url.c_str(), @"");
+			if (!is_attempt1 && curURL.UTF8String != NULL) {
+				for (const auto &ck : jar) {
+					if (ck.name == "itspod" && !ck.value.empty()) {
+						char podBuf[1024];
+						if (rw_cfg_auth_apply_itspod_host(curURL.UTF8String, ck.value.c_str(),
+						        podBuf, sizeof(podBuf)) &&
+						    rw_auth_configurator_redirect_allowed(podBuf)) {
+							curURL = [NSString stringWithUTF8String:podBuf];
+						}
+						break;
+					}
+				}
+			}
 			NSData *finalBody = nil;
 			NSDictionary *finalRespHdrs = nil;
 			long finalStatus = 0L;
 			NSString *finalURL = curURL;
 
-			for (unsigned redir = 0u, decoy = 0u, hop = 0u; redir <= 3u; hop++) {
+			for (unsigned redir = 0u, decoy = 0u, hop = 0u; redir <= 4u && hop < 16u; hop++) {
 				NSURL *curNSURL = [NSURL URLWithString:curURL];
 				NSMutableDictionary<NSString *, NSString *> *hdrs = [NSMutableDictionary dictionaryWithDictionary:@{
 					@"User-Agent": @RW_AUTH_NATIVE_CONFIGURATOR_UA_STR,
@@ -2841,12 +2854,12 @@ struct AnisetteState {
 				    locU.host.UTF8String ?: "none",
 				    sentCkNames.empty() ? "none" : sentCkNames.c_str(),
 				    jar.size(), (unsigned long)resp.length);
-				if (decoy < 3u && rw_auth_configurator_is_shield_decoy(st, respInst.length > 0u, hasLoc)) {
+				if (decoy < 8u && rw_auth_configurator_is_shield_decoy(st, respInst.length > 0u, hasLoc)) {
 					decoy++;
-					usleep(250000);
+					usleep((useconds_t)((decoy <= 3u) ? 250000 : 400000));
 					continue;
 				}
-				if ((st == 302L || st == 307L) && hasLoc && redir < 3u) {
+				if ((st == 302L || st == 307L) && hasLoc && redir < 4u) {
 					if (locU.absoluteString.UTF8String != NULL &&
 					    rw_auth_configurator_redirect_allowed(locU.absoluteString.UTF8String)) {
 						char norm[1024];
