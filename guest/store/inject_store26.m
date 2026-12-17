@@ -18774,18 +18774,27 @@ rw_dd_maybe_rewrite_native_buy_dialog(id data, id task, NSURL *fallbackURL, bool
 	NSString *cfgCs0Guid = nil;
 	NSString *cfgCs0BuyURL = nil;
 	NSString *cfgCs0Sf = nil;
+	long cfgSessionHttp = 0L;
+	NSString *cfgSessionReason = @"none";
 	{
 		NSString *aniBase = rw_anisette_configured_url();
 		if (aniBase != nil && rw_anisette_is_loopback_url(aniBase.UTF8String)) {
 			NSString *cfgPath = [NSString stringWithFormat:@"/store/cfg_session?dsid=%llu",
 			    (unsigned long long)dsid];
-			for (int poll = 0; poll < 20; poll++) {
+			for (int poll = 0; poll < 40; poll++) {
 				long cst = 0L;
 				NSData *cresp = rw_anisette_loopback_req(@"GET", cfgPath, nil, nil, &cst);
-				if (cst == 200L && cresp.length > 0u) {
-					id cobj = [NSJSONSerialization JSONObjectWithData:cresp options:0 error:nil];
-					if ([cobj isKindOfClass:[NSDictionary class]]) {
-						NSDictionary *cd = (NSDictionary *)cobj;
+				cfgSessionHttp = cst;
+				id cobj = (cresp.length > 0u)
+				    ? [NSJSONSerialization JSONObjectWithData:cresp options:0 error:nil] : nil;
+				if ([cobj isKindOfClass:[NSDictionary class]]) {
+					NSDictionary *cd = (NSDictionary *)cobj;
+					id rsnV = cd[@"reason"];
+					if ([rsnV isKindOfClass:[NSString class]] && [(NSString *)rsnV length] > 0u &&
+					    rw_dd_header_value_safe([(NSString *)rsnV UTF8String], 64u)) {
+						cfgSessionReason = (NSString *)rsnV;
+					}
+					if (cst == 200L) {
 						id tokV = cd[@"passwordToken"];
 						id ckV = cd[@"cookie"];
 						id gV = cd[@"guid"];
@@ -18814,14 +18823,16 @@ rw_dd_maybe_rewrite_native_buy_dialog(id data, id task, NSURL *fallbackURL, bool
 							cfgCs0Sf = (NSString *)sfV;
 						}
 					}
-					break;
 				}
-				if (cst != 202L) {
+				if (cst == 200L || cst != 202L) {
 					break;
 				}
 				usleep(150000);
 			}
 		}
+		rw_log("redwood_store[appstored]: NativeBuyFallback cfg_session dsid=%llu http=%ld reason=%.48s has_tok=%d ck=%d\n",
+		    (unsigned long long)dsid, cfgSessionHttp, cfgSessionReason.UTF8String ?: "none",
+		    cfgCs0Tok.length > 0u ? 1 : 0, cfgCs0Cookie.length > 0u ? 1 : 0);
 	}
 
 	NSString *preOrig = rw_ps_copy_recent_authed_orig_xtok(120000LL);

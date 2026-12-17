@@ -813,8 +813,12 @@ static void test_utf8_sanitizer_clean_headers_and_cfg_cs0() {
   check(rw_cfg_auth_is_2fa_required(-22947L, "", ""), "-22947 indicates 2FA required");
   check(rw_cfg_auth_is_2fa_required(0L, nullptr, "MZFinance.BadLogin.Configurator_message"),
         "BadLogin.Configurator_message without failureType indicates 2FA required");
-  check(!rw_cfg_auth_is_2fa_required(-5000L, "-5000", "Bad password"),
+  check(rw_cfg_auth_is_2fa_required(-5000L, "-5000", "Bad password") == false,
         "-5000 is not Configurator 2FA");
+  char mzmsg[128] = "";
+  rw_dd_sanitize_utf8_msg("MZFinance.BadLogin.Configurator_message", mzmsg, sizeof(mzmsg), 96u);
+  check(strcmp(mzmsg, "MZFinance.BadLogin.Configurator_message") == 0,
+        "MZFinance.* error keys are not redacted to <R>");
 }
 
 int main() {

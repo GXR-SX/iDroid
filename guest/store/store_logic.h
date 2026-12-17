@@ -1180,7 +1180,9 @@ rw_dd_sanitize_utf8_msg(const char *raw, char *out, size_t cap, size_t max_bytes
 				}
 			}
 		}
-		if (digits >= 8u || (tok_chars >= 20u && ((digits > 0u && letters > 0u) || tok_chars >= 24u))) {
+		bool is_mzfin_key = (tlen > 10u && strncmp((const char *)t0, "MZFinance.", 10u) == 0);
+		if (!is_mzfin_key &&
+		    (digits >= 8u || (tok_chars >= 20u && ((digits > 0u && letters > 0u) || tok_chars >= 24u)))) {
 			redact = true;
 		}
 		if (pending_space && opos > 0u) {

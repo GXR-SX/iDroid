@@ -1093,8 +1093,8 @@ rw_apple_no_redir_session(void)
 }
 
 static NSData *
-https_apple_ex(NSString *method, NSString *urlStr, NSDictionary *hdrs, NSData *body,
-    long *statusOut, NSDictionary *__autoreleasing *respHdrsOut)
+https_apple_ex2(NSString *method, NSString *urlStr, NSDictionary *hdrs, NSData *body,
+    long *statusOut, NSDictionary *__autoreleasing *respHdrsOut, bool allow_mzstatic)
 {
 	if (statusOut) *statusOut = 0;
 	if (respHdrsOut) *respHdrsOut = nil;
@@ -1102,7 +1102,10 @@ https_apple_ex(NSString *method, NSString *urlStr, NSDictionary *hdrs, NSData *b
 	NSString *scheme = u.scheme.lowercaseString;
 	NSString *host = u.host;
 	if (!u || ![scheme isEqualToString:@"https"] || !host.length) return nil;
-	if (![host.lowercaseString hasSuffix:@".apple.com"]) {
+	NSString *hostL = host.lowercaseString;
+	bool hostOk = [hostL hasSuffix:@".apple.com"] ||
+	    (allow_mzstatic && ([hostL isEqualToString:@"mzstatic.com"] || [hostL hasSuffix:@".mzstatic.com"]));
+	if (!hostOk) {
 		fprintf(stderr, "[redwood_anisetted] REFUSE non-apple host: %s\n", host.UTF8String);
 		return nil;
 	}
@@ -1196,6 +1199,13 @@ https_apple_ex(NSString *method, NSString *urlStr, NSDictionary *hdrs, NSData *b
 	return outData;
 }
 
+static NSData *
+https_apple_ex(NSString *method, NSString *urlStr, NSDictionary *hdrs, NSData *body,
+    long *statusOut, NSDictionary *__autoreleasing *respHdrsOut)
+{
+	return https_apple_ex2(method, urlStr, hdrs, body, statusOut, respHdrsOut, false);
+}
+
 static uint64_t
 rw_ani_fnv64_pair(const std::string &a, const std::string &b)
 {
@@ -1280,6 +1290,7 @@ struct AnisetteState {
 	uint64_t cfg_last_cred_fp = 0ULL;
 	int64_t cfg_last_cred_ms = 0LL;
 	bool cfg_last_cred_ok = false;
+	std::string cfg_last_outcome = "none";
 	rw_prov_slot_meta_t prov_meta[RW_ANI_MAX_PROV_SESSIONS] = {};
 	std::unique_ptr<apple_auth::ProvisioningSession> prov_sessions[RW_ANI_MAX_PROV_SESSIONS];
 	uint32_t next_prov_sid = 1u;
@@ -1996,6 +2007,7 @@ struct AnisetteState {
 		cfg_last_cred_fp = 0ULL;
 		cfg_last_cred_ms = 0LL;
 		cfg_last_cred_ok = false;
+		cfg_last_outcome = "erased";
 		pthread_mutex_unlock(&mu);
 		fprintf(stderr, "[redwood_anisetted] erased Store AMD profile\n");
 	}
@@ -2093,6 +2105,7 @@ struct AnisetteState {
 			std::string auth_url, sap_cert_url, sap_setup_url;
 			if (!load_cfg_bag_urls(guid_hex, auth_url, sap_cert_url, sap_setup_url)) {
 				pthread_mutex_lock(&mu);
+				cfg_last_outcome = "bag_fail";
 				cfg_in_flight = false;
 				cfg_in_flight_dsid = 0ULL;
 				pthread_mutex_unlock(&mu);
@@ -2107,8 +2120,8 @@ struct AnisetteState {
 			};
 
 			long stCert = 0L;
-			NSData *certPlistData = https_apple_ex(@"GET", rw_safe_nsstr(sap_cert_url.c_str(), @""),
-			    commonHdrs, nil, &stCert, NULL);
+			NSData *certPlistData = https_apple_ex2(@"GET", rw_safe_nsstr(sap_cert_url.c_str(), @""),
+			    commonHdrs, nil, &stCert, NULL, true);
 			NSData *certBytes = nil;
 			if (stCert == 200L && certPlistData.length > 0u) {
 				id cpl = [NSPropertyListSerialization propertyListWithData:certPlistData options:0 format:NULL error:nil];
@@ -2121,7 +2134,10 @@ struct AnisetteState {
 			}
 			if (!certBytes.length) {
 				fprintf(stderr, "[redwood_anisetted] cfg_auth sap cert failed http=%ld\n", stCert);
+				char obuf[48];
+				snprintf(obuf, sizeof(obuf), "sap_cert_http_%ld", stCert);
 				pthread_mutex_lock(&mu);
+				cfg_last_outcome = obuf;
 				cfg_in_flight = false;
 				cfg_in_flight_dsid = 0ULL;
 				pthread_mutex_unlock(&mu);
@@ -2156,7 +2172,10 @@ struct AnisetteState {
 				}
 				if (!replyBuf.length) {
 					fprintf(stderr, "[redwood_anisetted] cfg_auth sap setup failed http=%ld\n", stSetup);
+					char obuf[48];
+					snprintf(obuf, sizeof(obuf), "sap_setup_http_%ld", stSetup);
 					pthread_mutex_lock(&mu);
+					cfg_last_outcome = obuf;
 					cfg_in_flight = false;
 					cfg_in_flight_dsid = 0ULL;
 					pthread_mutex_unlock(&mu);
@@ -2166,6 +2185,7 @@ struct AnisetteState {
 			} catch (const std::exception &e) {
 				fprintf(stderr, "[redwood_anisetted] cfg_auth sap exception: %s\n", e.what());
 				pthread_mutex_lock(&mu);
+				cfg_last_outcome = "sap_exc";
 				cfg_in_flight = false;
 				cfg_in_flight_dsid = 0ULL;
 				pthread_mutex_unlock(&mu);
@@ -2215,6 +2235,7 @@ struct AnisetteState {
 			}
 			if (!xmlMut.length) {
 				pthread_mutex_lock(&mu);
+				cfg_last_outcome = "xml_fail";
 				cfg_in_flight = false;
 				cfg_in_flight_dsid = 0ULL;
 				pthread_mutex_unlock(&mu);
@@ -2229,6 +2250,7 @@ struct AnisetteState {
 				mbedtls_platform_zeroize(xmlMut.mutableBytes, xmlMut.length);
 				fprintf(stderr, "[redwood_anisetted] cfg_auth sap sign exception: %s\n", e.what());
 				pthread_mutex_lock(&mu);
+				cfg_last_outcome = "sap_sign_exc";
 				cfg_in_flight = false;
 				cfg_in_flight_dsid = 0ULL;
 				pthread_mutex_unlock(&mu);
@@ -2329,6 +2351,7 @@ struct AnisetteState {
 			mbedtls_platform_zeroize(xmlMut.mutableBytes, xmlMut.length);
 			xmlMut = nil;
 
+			std::string outcome_tag = "unknown_fail";
 			if (finalStatus == 200L && finalBody.length > 0u) {
 				id rpl = [NSPropertyListSerialization propertyListWithData:finalBody options:0 format:NULL error:nil];
 				if ([rpl isKindOfClass:[NSDictionary class]]) {
@@ -2396,6 +2419,7 @@ struct AnisetteState {
 						cfg_sessions[ds] = std::move(sess);
 						cfg_latest_dsid = ds;
 						ok_stored = true;
+						cfg_last_outcome = "ok";
 						cfg_last_cred_fp = job->cred_fp;
 						cfg_last_cred_ms = rw_ani_monotonic_ms();
 						cfg_last_cred_ok = true;
@@ -2414,19 +2438,32 @@ struct AnisetteState {
 						    ? (NSString *)rd[@"customerMessage"] : nil;
 						bool need2fa = rw_cfg_auth_is_2fa_required(ec,
 						    ft.UTF8String, cm.UTF8String);
+						char obuf[64];
+						if (need2fa) {
+							snprintf(obuf, sizeof(obuf), "needs_2fa");
+						} else {
+							snprintf(obuf, sizeof(obuf), "rejected_st_%ld_ec_%ld", plistSt, ec);
+						}
+						outcome_tag = obuf;
 						fprintf(stderr, "[redwood_anisetted] cfg_auth %s dsid_hint=%llu st=%ld ec=%ld ft=%.24s\n",
 						    need2fa ? "needs_2fa" : "rejected",
 						    (unsigned long long)job->dsid_hint, plistSt, ec,
 						    ft.UTF8String != NULL ? ft.UTF8String : "none");
 					}
+				} else {
+					outcome_tag = "bad_plist";
 				}
 			} else {
+				char obuf[48];
+				snprintf(obuf, sizeof(obuf), "http_%ld", finalStatus);
+				outcome_tag = obuf;
 				fprintf(stderr, "[redwood_anisetted] cfg_auth HTTP failed http=%ld dsid_hint=%llu\n",
 				    finalStatus, (unsigned long long)job->dsid_hint);
 			}
 
 			if (!ok_stored) {
 				pthread_mutex_lock(&mu);
+				cfg_last_outcome = outcome_tag;
 				cfg_last_cred_fp = job->cred_fp;
 				cfg_last_cred_ms = rw_ani_monotonic_ms();
 				cfg_last_cred_ok = false;
@@ -2560,15 +2597,23 @@ struct AnisetteState {
 				return 500;
 			}
 		}
+		std::string reason_copy = cfg_last_outcome.empty() ? "none" : cfg_last_outcome;
 		bool pending = (cfg_in_flight && (now_ms - cfg_in_flight_since_ms) < 20000LL &&
 		    (dsid_hint == 0ULL || cfg_in_flight_dsid == 0ULL || cfg_in_flight_dsid == dsid_hint));
 		pthread_mutex_unlock(&mu);
-		if (pending) {
-			out_json = "{\"status\":\"pending\"}";
-			return 202;
+		@autoreleasepool {
+			NSDictionary *rd = @{
+				@"status": pending ? @"pending" : @"none",
+				@"reason": rw_safe_nsstr(reason_copy.c_str(), @"none"),
+			};
+			NSData *jd = [NSJSONSerialization dataWithJSONObject:rd options:0 error:nil];
+			if (jd.length > 0u) {
+				out_json.assign((const char *)jd.bytes, jd.length);
+			} else {
+				out_json = pending ? "{\"status\":\"pending\"}" : "{\"status\":\"none\"}";
+			}
 		}
-		out_json = "{\"status\":\"none\"}";
-		return 404;
+		return pending ? 202 : 404;
 	}
 
 	std::string build_health_json(void) {
