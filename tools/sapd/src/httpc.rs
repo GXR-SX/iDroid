@@ -114,8 +114,8 @@ fn request(method: &str, url: &str, extra: &[(&str, &str)], body: &[u8]) -> crat
     }
     tls.flush().ok();
 
-    // Read the response: status line + headers, then the body per Content-Length
-    // (Apple's endpoints answer with Content-Length; a chunked reply is refused).
+    // Read the response: status line + headers, then the body per Transfer-Encoding: chunked,
+    // Content-Length, or until EOF.
     let mut raw = Vec::new();
     let mut buf = [0u8; 16384];
     let mut header_end: Option<usize> = None;
@@ -144,12 +144,15 @@ fn request(method: &str, url: &str, extra: &[(&str, &str)], body: &[u8]) -> crat
         lines.filter_map(|l| l.split_once(':').map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))).collect();
     let mut resp = Response { status, headers, body: Vec::new() };
 
-    if resp.header("transfer-encoding").map(|v| v.eq_ignore_ascii_case("chunked")).unwrap_or(false) {
-        bail!("{url}: chunked responses are not supported (Apple answers with Content-Length)");
-    }
-    let mut body_bytes = raw[end + 4..].to_vec();
-    let content_length: Option<usize> = resp.header("content-length").and_then(|v| v.trim().parse().ok());
-    if let Some(len) = content_length {
+    let is_chunked = resp
+        .header("transfer-encoding")
+        .map(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case("chunked")))
+        .unwrap_or(false);
+    let initial = &raw[end + 4..];
+    let body_bytes = if is_chunked {
+        decode_chunked_body(initial, &mut tls).with_context(|| format!("{url}: decode chunked response"))?
+    } else if let Some(len) = resp.header("content-length").and_then(|v| v.trim().parse::<usize>().ok()) {
+        let mut body_bytes = initial.to_vec();
         while body_bytes.len() < len {
             let n = tls.read(&mut buf)?;
             if n == 0 {
@@ -158,8 +161,10 @@ fn request(method: &str, url: &str, extra: &[(&str, &str)], body: &[u8]) -> crat
             body_bytes.extend_from_slice(&buf[..n]);
         }
         body_bytes.truncate(len);
+        body_bytes
     } else {
         // no length: read until EOF
+        let mut body_bytes = initial.to_vec();
         loop {
             let n = tls.read(&mut buf)?;
             if n == 0 {
@@ -167,10 +172,84 @@ fn request(method: &str, url: &str, extra: &[(&str, &str)], body: &[u8]) -> crat
             }
             body_bytes.extend_from_slice(&buf[..n]);
         }
-    }
+        body_bytes
+    };
 
     resp.body = body_bytes;
     Ok(resp)
+}
+
+const MAX_CHUNKED_BODY: usize = 64 << 20;
+
+fn decode_chunked_body<R: Read>(initial: &[u8], reader: &mut R) -> crate::Result<Vec<u8>> {
+    let mut buf = initial.to_vec();
+    let mut pos = 0usize;
+    let mut out = Vec::new();
+    let mut tmp = [0u8; 16384];
+
+    let fill_until = |buf: &mut Vec<u8>, pos: usize, need: usize, reader: &mut R, tmp: &mut [u8; 16384]| -> crate::Result<bool> {
+        while buf.len() - pos < need {
+            let n = reader.read(tmp)?;
+            if n == 0 {
+                return Ok(false);
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if buf.len() - pos > MAX_CHUNKED_BODY {
+                bail!("chunked buffer exceeds {} bytes", MAX_CHUNKED_BODY);
+            }
+        }
+        Ok(true)
+    };
+
+    let read_line_crlf = |buf: &mut Vec<u8>, pos: &mut usize, reader: &mut R, tmp: &mut [u8; 16384]| -> crate::Result<String> {
+        loop {
+            if let Some(rel) = buf[*pos..].windows(2).position(|w| w == b"\r\n") {
+                let line = String::from_utf8_lossy(&buf[*pos..*pos + rel]).into_owned();
+                *pos += rel + 2;
+                return Ok(line);
+            }
+            let n = reader.read(tmp)?;
+            if n == 0 {
+                bail!("unexpected EOF in chunk header/trailer");
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if buf.len() - *pos > MAX_CHUNKED_BODY {
+                bail!("chunk line exceeds {} bytes", MAX_CHUNKED_BODY);
+            }
+        }
+    };
+
+    loop {
+        let size_line = read_line_crlf(&mut buf, &mut pos, reader, &mut tmp)?;
+        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        let chunk_len = usize::from_str_radix(size_hex, 16)
+            .map_err(|_| anyhow::anyhow!("invalid chunk size {size_line:?}"))?;
+        if chunk_len == 0 {
+            loop {
+                let trailer = read_line_crlf(&mut buf, &mut pos, reader, &mut tmp)?;
+                if trailer.is_empty() {
+                    break;
+                }
+            }
+            return Ok(out);
+        }
+        if out.len().saturating_add(chunk_len) > MAX_CHUNKED_BODY {
+            bail!("chunked body exceeds {} bytes", MAX_CHUNKED_BODY);
+        }
+        if !fill_until(&mut buf, pos, chunk_len + 2, reader, &mut tmp)? {
+            bail!("unexpected EOF inside {chunk_len}-byte chunk");
+        }
+        out.extend_from_slice(&buf[pos..pos + chunk_len]);
+        pos += chunk_len;
+        if &buf[pos..pos + 2] != b"\r\n" {
+            bail!("missing CRLF after chunk payload");
+        }
+        pos += 2;
+        if pos > 65536 {
+            buf.drain(..pos);
+            pos = 0;
+        }
+    }
 }
 
 /// A GET with the caller's headers; returns the status and the body.
@@ -308,6 +387,33 @@ mod tests {
     #[test]
     fn user_agent_set() {
         assert!(!USER_AGENT.is_empty());
+    }
+
+    struct TrickleReader<'a>(&'a [u8]);
+    impl<'a> Read for TrickleReader<'a> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.0.is_empty() || buf.is_empty() {
+                return Ok(0);
+            }
+            let n = self.0.len().min(buf.len()).min(2);
+            buf[..n].copy_from_slice(&self.0[..n]);
+            self.0 = &self.0[n..];
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn decode_chunked_handles_single_and_split_chunks_with_trailers() {
+        let mut r = TrickleReader(b"orld!\r\n0\r\nX-Trailer: 1\r\n\r\n");
+        let out = decode_chunked_body(b"6;ext=abc\r\nHello \r\n6\r\nw", &mut r).unwrap();
+        assert_eq!(out, b"Hello world!");
+    }
+
+    #[test]
+    fn decode_chunked_rejects_truncated_stream() {
+        let mut r = TrickleReader(b"hel");
+        let err = decode_chunked_body(b"5\r\n", &mut r).unwrap_err();
+        assert!(err.to_string().contains("EOF"), "unexpected err: {err}");
     }
 
     #[test]
