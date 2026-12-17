@@ -1,7 +1,7 @@
 # iCloud（文件）与 App Store 排查进度与问题梳理
 
 日期：2026-12-17  
-分支：`feat/icloud-appstore-port`（PR #1，已合并上游 `upstream/main` `17a04c8`）
+分支：`feat/icloud-appstore-port`（PR #1，已合并上游 `upstream/main` `e8f8d3c`）
 
 ---
 
@@ -13,13 +13,16 @@
 | `defcd72` | 修复 `O_PATH` fd 属性/锁、FileProvider 相关兼容及 `sapd` / 商店诊断基线 | 已推送 |
 | `38bd5a6` | [`tools/sapd/src/httpc.rs`](../tools/sapd/src/httpc.rs)：支持 HTTP/1.1 `Transfer-Encoding: chunked` 解码 | 已验证（商店页加载恢复） |
 | `fb6be8a` | [`kernel/bsd_misc.cpp`](../kernel/bsd_misc.cpp)、[`guest/store/`](../guest/store/)：默认关闭自动物化与补全 CloudDocs FileProvider 匹配 | 已验证（扩展已接入） |
-| `6ebc595` | [`guest/store/`](../guest/store/)：在 `authed buyProduct` 与 fallback 优先注入最新 payment-sheet PET | 已构建 `50025789230`（实机仍复弹确认框，待导日志定位） |
-| `f091220` | [`kernel/ipc.cpp`](../kernel/ipc.cpp)、[`kernel/bsd_misc.cpp`](../kernel/bsd_misc.cpp)、[`kernel/mig.cpp`](../kernel/mig.cpp)：按 XNU `AUTO_REDEEM` 语义在收包时重置跨 persona voucher | 已推送（CI `50029437027` 构建中） |
-| 本次提交 | [`guest/store/inject_store26.m`](../guest/store/inject_store26.m)、[`guest/store/store_logic.h`](../guest/store/store_logic.h)：保留 Round-2 新轮换 `X-Token`、同步 `storeGuid` 的 `kbsync`，并为 `NativeBuyFallback` 补齐 Anisette 头、候选 token 轮询与无签名 `MZFinance` | 已通过 `storetest` 与 `test-host.sh build` |
+| `6ebc595` | [`guest/store/`](../guest/store/)：在 `authed buyProduct` 与 fallback 优先注入最新 payment-sheet PET | 已构建 `50025789230`（实机仍复弹确认框，已查明） |
+| `f091220` | [`kernel/ipc.cpp`](../kernel/ipc.cpp)、[`kernel/bsd_misc.cpp`](../kernel/bsd_misc.cpp)、[`kernel/mig.cpp`](../kernel/mig.cpp)：按 XNU `AUTO_REDEEM` 语义在收包时重置跨 persona voucher | 已合并（`50032195146` 暴露锁序死锁，见 `213dbee`） |
+| `19fb0c1` / `670b7eb` | [`guest/store/inject_store26.m`](../guest/store/inject_store26.m)、[`guest/store/store_logic.h`](../guest/store/store_logic.h)：保留 Round-2 新轮换 `X-Token`、同步 `storeGuid` 的 `kbsync`，并为 `NativeBuyFallback` 补齐 Anisette 头、候选 token 轮询与无签名 `MZFinance` | 已合并（待新包实测） |
+| `213dbee` | [`kernel/proc.cpp`](../kernel/proc.cpp)、[`kernel/bsd_misc.cpp`](../kernel/bsd_misc.cpp)、[`kernel/ipc.cpp`](../kernel/ipc.cpp)：引入无锁 `proc::self_persona()` 并把 `posix_spawn` 的 `ipc::kobject_of` 移出 `proc::g->lock`，消除 `proc/ipc` 锁序死锁（解决 `50032195146` 卡开机） | 已通过 `build.sh` 与宿主测试 |
+| 本次合并 | 合并上游 [`tiann/iDroid`](https://github.com/tiann/iDroid) `main`（`e8f8d3c`，+37 commits），修复 [`tools/fwprep/launchd.go`](../tools/fwprep/launchd.go) `ownJobsStamp` 漏计 `redwood_anisetted` 与 `corespotlightservice` 冲突 | 已通过全部编译与单测 |
 
 ### 本地已通过的验证
 
-- `tools/sapd`：`scripts/build-sapd.sh host && (cd tools/sapd && cargo test)` -> 26 passed, 0 failed, 3 ignored。
+- `tools/fwprep`：`tools/fwprep/with-apfs.sh test ./...` -> `idroid/tools/fwprep` 与 `idroid/tools/fwprep/aea` 全部通过。
+- `tools/sapd`：`(cd tools/sapd && cargo test)` -> 26 passed, 0 failed, 3 ignored。
 - `ikernel` 与宿主单元测试：`scripts/build.sh`、`tests/host/storetest.cpp`（ASan + UBSan）、`scripts/test-host.sh build` -> 全部通过（`storetest: all ok`、`triagelogtest: all ok`）。
 
 ---
