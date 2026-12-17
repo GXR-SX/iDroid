@@ -8809,8 +8809,9 @@ hook_sess_create(id self, SEL _cmd, id req, unsigned long long sp, id activity, 
 			}
 		}
 
-		bool need_pet = (is_appstored_buy && has_authed && recentPet.length > 0u &&
-		    origXtokStr.length == 0u);
+		bool need_pet = rw_dd_should_inject_recent_pet(
+		    is_appstored_buy, has_authed != 0,
+		    recentPet.UTF8String, origXtokStr.UTF8String);
 		bool need_sig = (is_appstored_buy && buyBody != nil && buyBody.length > 0u &&
 		    buyBody.bytes != NULL &&
 		    (rewrittenBody != nil ||
@@ -18284,10 +18285,14 @@ rw_dd_maybe_rewrite_native_buy_dialog(id data, id task, NSURL *fallbackURL, bool
 
 	NSString *origXtok = rw_auth_req_header_ci(reqHdrs, @"X-Token");
 	const char *xtokSrc = "none";
-	NSString *secToken = rw_dd_resolve_secure_token(acct, origXtok ?: snapBuyXtok, snapAnyXtok, &xtokSrc);
-	if ((secToken == nil || secToken.length == 0u)) {
-		NSString *pet = rw_ps_copy_recent_pet(120000LL);
-		if (pet.length > 0u) {
+	NSString *pet = rw_ps_copy_recent_pet(120000LL);
+	NSString *secToken = nil;
+	if (rw_dd_should_prefer_recent_pet_fallback(pet.UTF8String, origXtok.UTF8String)) {
+		secToken = pet;
+		xtokSrc = "ps_pet";
+	} else {
+		secToken = rw_dd_resolve_secure_token(acct, origXtok ?: snapBuyXtok, snapAnyXtok, &xtokSrc);
+		if ((secToken == nil || secToken.length == 0u) && pet.length > 0u) {
 			secToken = pet;
 			xtokSrc = "ps_pet";
 		}

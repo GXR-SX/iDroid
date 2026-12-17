@@ -967,6 +967,28 @@ rw_dd_fallback_buy_succeeded(long http_status, size_t songs_count, long plist_st
 	       (plist_status == 0L || plist_status == -1L);
 }
 
+static inline bool
+rw_dd_should_inject_recent_pet(
+    bool is_appstored_buy,
+    bool has_authed,
+    const char *recent_pet,
+    const char *orig_xtok)
+{
+	if (!is_appstored_buy || !has_authed || recent_pet == NULL || recent_pet[0] == '\0') {
+		return false;
+	}
+	return orig_xtok == NULL || orig_xtok[0] == '\0' || strcmp(orig_xtok, recent_pet) != 0;
+}
+
+static inline bool
+rw_dd_should_prefer_recent_pet_fallback(const char *recent_pet, const char *orig_xtok)
+{
+	if (recent_pet == NULL || recent_pet[0] == '\0') {
+		return false;
+	}
+	return orig_xtok == NULL || orig_xtok[0] == '\0' || strcmp(orig_xtok, recent_pet) != 0;
+}
+
 #ifdef __cplusplus
 }
 #endif

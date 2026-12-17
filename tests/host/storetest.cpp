@@ -691,6 +691,26 @@ static void test_fp_xattr_and_native_buy_fallback() {
   check(!rw_dd_fallback_buy_succeeded(200L, 0u, 0L), "fallback rejects empty songList");
   check(!rw_dd_fallback_buy_succeeded(200L, 1u, 2002L), "fallback rejects non-zero plist status");
   check(!rw_dd_fallback_buy_succeeded(401L, 1u, 0L), "fallback rejects non-200 HTTP");
+
+  check(rw_dd_should_inject_recent_pet(true, true, "fresh-pet", nullptr),
+        "injects fresh PET when X-Token missing");
+  check(rw_dd_should_inject_recent_pet(true, true, "fresh-pet", "stale-acct-tok"),
+        "injects fresh PET even when stale account X-Token present");
+  check(!rw_dd_should_inject_recent_pet(true, true, "fresh-pet", "fresh-pet"),
+        "skips injection when X-Token already matches fresh PET");
+  check(!rw_dd_should_inject_recent_pet(true, false, "fresh-pet", "stale-acct-tok"),
+        "skips PET injection before user authenticates (authed=false)");
+  check(!rw_dd_should_inject_recent_pet(false, true, "fresh-pet", "stale-acct-tok"),
+        "skips PET injection outside appstored buyProduct");
+
+  check(rw_dd_should_prefer_recent_pet_fallback("fresh-pet", "stale-acct-tok"),
+        "fallback prefers fresh PET when buyProduct used a different X-Token");
+  check(rw_dd_should_prefer_recent_pet_fallback("fresh-pet", nullptr),
+        "fallback prefers fresh PET when buyProduct had no X-Token");
+  check(!rw_dd_should_prefer_recent_pet_fallback("fresh-pet", "fresh-pet"),
+        "fallback avoids repeating already-rejected PET");
+  check(!rw_dd_should_prefer_recent_pet_fallback(nullptr, "stale-acct-tok"),
+        "fallback ignores null PET");
 }
 
 int main() {
