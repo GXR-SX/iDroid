@@ -255,6 +255,43 @@ int main() {
       int sym_flags = d::open_flags_to_linux(d::O_RDONLY_ | d::O_SYMLINK_, sym_host.c_str());
       check((sym_flags & O_PATH) != 0 && (sym_flags & O_NOFOLLOW) != 0,
             "O_SYMLINK on symlink sets O_PATH|O_NOFOLLOW");
+
+      int opfd = open(file_host.c_str(), O_PATH | O_CLOEXEC);
+      check(opfd >= 0, "open doc.txt with O_PATH");
+      if (opfd >= 0) {
+        uint32_t actual = 0xffffffffu;
+        check(d::set_guest_flags(nullptr, opfd, 0x40u) == 0 && d::get_guest_flags(nullptr, opfd) == 0x40u,
+              "O_PATH set_guest_flags/get_guest_flags persists UF_TRACKED");
+        check(d::get_guest_docid(nullptr, opfd, 12345ULL) != 0u,
+              "O_PATH get_guest_docid returns non-zero when UF_TRACKED is set");
+        check(d::cas_guest_flags(nullptr, opfd, 0x40u, 0x8040u, &actual) == 0 &&
+                  actual == 0x40u && d::get_guest_flags(nullptr, opfd) == 0x8040u,
+              "O_PATH cas_guest_flags updates 0x40 -> 0x8040");
+        int64_t sec = 0, nsec = 0;
+        check(d::set_guest_crtime(nullptr, opfd, 1700000000LL, 123456789LL) == 0 &&
+                  d::get_guest_crtime(nullptr, opfd, true, &sec, &nsec) &&
+                  sec == 1700000000LL && nsec == 123456789LL,
+              "O_PATH set_guest_crtime/get_guest_crtime persists crtime");
+        check(d::set_guest_mode(nullptr, opfd, 0440) == 0 &&
+                  stat_guest(opfd, nullptr, &st) && (st.st_mode & 07777) == 0440,
+              "O_PATH set_guest_mode updates guest mode");
+
+        int sym_opfd = open(sym_host.c_str(), O_PATH | O_NOFOLLOW | O_CLOEXEC);
+        check(sym_opfd >= 0, "open symlink with O_PATH|O_NOFOLLOW");
+        if (sym_opfd >= 0) {
+          check(d::get_guest_flags(nullptr, sym_opfd, false) == 0u,
+                "O_PATH symlink get_guest_flags does not leak target flags");
+          check(d::get_guest_docid(nullptr, sym_opfd, 99999ULL, false) == 0u,
+                "O_PATH symlink get_guest_docid does not leak target docid");
+          check(!d::get_guest_crtime(nullptr, sym_opfd, false, &sec, &nsec),
+                "O_PATH symlink get_guest_crtime does not leak target crtime");
+          close(sym_opfd);
+        }
+
+        d::set_guest_mode(nullptr, opfd, 0644);
+        d::set_guest_flags(nullptr, opfd, 0u);
+        close(opfd);
+      }
       unlink(sym_host.c_str());
     }
   }

@@ -2142,6 +2142,31 @@ bool global_ipv6_unreachable(int fd, const sockaddr* sa);
 
 // Darwin's msghdr has 32-bit vector and control lengths. The iovec array
 // itself has the native arm64 layout.
+bool is_loopback_addr(const sockaddr_storage& ss) {
+  if (ss.ss_family == AF_INET) {
+    uint32_t ip = ntohl(reinterpret_cast<const sockaddr_in&>(ss).sin_addr.s_addr);
+    return (ip >> 24) == 127;
+  }
+  if (ss.ss_family == AF_INET6)
+    return IN6_IS_ADDR_LOOPBACK(&reinterpret_cast<const sockaddr_in6&>(ss).sin6_addr);
+  return ss.ss_family == AF_UNIX;
+}
+
+bool quic_udp443_blocked(int fd, const Address& dst) {
+  if (is_loopback_addr(dst.storage)) return false;
+  uint16_t dst_port = 0;
+  if (dst.storage.ss_family == AF_INET)
+    dst_port = reinterpret_cast<const sockaddr_in&>(dst.storage).sin_port;
+  else if (dst.storage.ss_family == AF_INET6)
+    dst_port = reinterpret_cast<const sockaddr_in6&>(dst.storage).sin6_port;
+  else
+    return false;
+  if (dst_port != htons(443)) return false;
+  int type = 0;
+  socklen_t length = sizeof type;
+  return getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &length) == 0 && type == SOCK_DGRAM;
+}
+
 Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
   struct Header {
     uint64_t name;
@@ -2227,7 +2252,7 @@ Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
     }
     bool dgram = local_dgram(fd);
     bool lo_udp = lo_routed(peer) || (dgram && lo_bound_port(fd) >= 0);
-    if (h.name && !lo_routed(peer) && global_ipv6_unreachable(fd, peer.ptr())) {
+    if (h.name && !lo_routed(peer) && (global_ipv6_unreachable(fd, peer.ptr()) || quic_udp443_blocked(fd, peer))) {
       return Sys::fail(d::err(ENETUNREACH));
     }
     if (h.control && h.control_len && !lo_udp) {
@@ -4193,31 +4218,6 @@ Sys resolve4(const uint64_t* a) {
   return Sys::ok();
 }
 
-bool is_loopback_addr(const sockaddr_storage& ss) {
-  if (ss.ss_family == AF_INET) {
-    uint32_t ip = ntohl(reinterpret_cast<const sockaddr_in&>(ss).sin_addr.s_addr);
-    return (ip >> 24) == 127;
-  }
-  if (ss.ss_family == AF_INET6)
-    return IN6_IS_ADDR_LOOPBACK(&reinterpret_cast<const sockaddr_in6&>(ss).sin6_addr);
-  return ss.ss_family == AF_UNIX;
-}
-
-bool quic_udp443_blocked(int fd, const Address& dst) {
-  if (is_loopback_addr(dst.storage)) return false;
-  uint16_t dst_port = 0;
-  if (dst.storage.ss_family == AF_INET)
-    dst_port = reinterpret_cast<const sockaddr_in&>(dst.storage).sin_port;
-  else if (dst.storage.ss_family == AF_INET6)
-    dst_port = reinterpret_cast<const sockaddr_in6&>(dst.storage).sin6_port;
-  else
-    return false;
-  if (dst_port != htons(443)) return false;
-  int type = 0;
-  socklen_t length = sizeof type;
-  return getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &length) == 0 && type == SOCK_DGRAM;
-}
-
 bool net_call(int n, const uint64_t* a, Sys* out) {
   int fd = a[0];
   switch (n) {
@@ -4361,7 +4361,8 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       bool done;
       if (!e && a[4]) {
         e = lo_route(fd, addr, false, &done);
-        if (!e && !lo_routed(addr) && global_ipv6_unreachable(fd, addr.ptr()))
+        if (!e && !lo_routed(addr) &&
+            (global_ipv6_unreachable(fd, addr.ptr()) || quic_udp443_blocked(fd, addr)))
           e = d::err(ENETUNREACH);
       }
       if (!e && is_icmp_v4_fd(fd)) {

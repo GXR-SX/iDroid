@@ -20,6 +20,7 @@ use std::time::Duration;
 pub const LISTEN_ADDR: &str = "127.0.0.1:8099";
 const MAX_BODY: usize = 1 << 20;
 const WARM_WAIT_TIMEOUT: Duration = Duration::from_secs(95);
+const SIGN_WARM_WAIT: Duration = Duration::from_secs(2);
 
 struct SignerState {
     signer: Option<Signer>,
@@ -133,7 +134,7 @@ impl Service {
     /// itself failed or is still in progress, fail fast with 503 without
     /// running a second back-to-back `Signer::new()`.
     fn sign(&self, body: &[u8]) -> Result<Vec<u8>, SignError> {
-        self.ensure_signer_warm(WARM_WAIT_TIMEOUT)?;
+        self.ensure_signer_warm(SIGN_WARM_WAIT)?;
         match self.sign_with_ready(body) {
             Ok(sig) => Ok(sig),
             Err(SignError::Sign(first)) => {
@@ -415,5 +416,20 @@ mod tests {
         let res = svc.ensure_signer_warm(Duration::from_secs(2));
         waker.join().unwrap();
         assert!(matches!(res, Err(SignError::Unavailable(_))));
+    }
+
+    #[test]
+    fn sign_fails_fast_with_warming_when_signer_is_none() {
+        let invalid = Config { version: 210, ..Config::oneios() };
+        let svc = Service::new(invalid, None);
+        {
+            let mut g = svc.state.lock().unwrap();
+            g.warming = true;
+        }
+        // Must return Warming rather than blocking the HTTP thread for 95s while warming.
+        let started = std::time::Instant::now();
+        let wait_res = svc.ensure_signer_warm(Duration::from_millis(20));
+        assert!(matches!(wait_res, Err(SignError::Warming)));
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 }

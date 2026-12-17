@@ -937,6 +937,16 @@ rw_fp_is_bplist_magic(const uint8_t *buf, size_t len)
 }
 
 static inline bool
+rw_dd_dialog_kind_eligible(const char *kind, bool has_ok_buy_action)
+{
+	if (kind != NULL &&
+	    (strcmp(kind, "authorization") == 0 || strcmp(kind, "paymentSheet") == 0)) {
+		return true;
+	}
+	return has_ok_buy_action;
+}
+
+static inline bool
 rw_dd_should_fallback_native_buy_dialog(
     bool is_appstored,
     bool in_dd_fetch,

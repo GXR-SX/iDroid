@@ -119,6 +119,60 @@ void stat_from_linux(const struct ::stat& s, stat64_* o) {
 }
 
 
+namespace {
+
+// O_SYMLINK and kernel held descriptors (B_getattrlist, B_chflags, do_setattrlist) use O_PATH,
+// where Linux f*xattr/fchmod fail with EBADF. Only non-symlink O_PATH descriptors redirect
+// through /proc/self/fd/%d so symlink targets are never read or mutated.
+bool is_nonlink_opath(int fd) {
+  int fl = fcntl(fd, F_GETFL);
+  if (fl < 0 || !(fl & O_PATH)) return false;
+  struct ::stat st{};
+  return fstat(fd, &st) == 0 && !S_ISLNK(st.st_mode);
+}
+
+ssize_t fd_getxattr(int fd, const char* name, void* value, size_t size) {
+  ssize_t r = fgetxattr(fd, name, value, size);
+  if (r < 0 && errno == EBADF && is_nonlink_opath(fd)) {
+    char proc[32];
+    snprintf(proc, sizeof proc, "/proc/self/fd/%d", fd);
+    return getxattr(proc, name, value, size);
+  }
+  return r;
+}
+
+int fd_setxattr(int fd, const char* name, const void* value, size_t size, int flags) {
+  int r = fsetxattr(fd, name, value, size, flags);
+  if (r != 0 && errno == EBADF && is_nonlink_opath(fd)) {
+    char proc[32];
+    snprintf(proc, sizeof proc, "/proc/self/fd/%d", fd);
+    return setxattr(proc, name, value, size, flags);
+  }
+  return r;
+}
+
+int fd_removexattr(int fd, const char* name) {
+  int r = fremovexattr(fd, name);
+  if (r != 0 && errno == EBADF && is_nonlink_opath(fd)) {
+    char proc[32];
+    snprintf(proc, sizeof proc, "/proc/self/fd/%d", fd);
+    return removexattr(proc, name);
+  }
+  return r;
+}
+
+int fd_chmod(int fd, mode_t mode) {
+  int r = fchmod(fd, mode);
+  if (r != 0 && errno == EBADF && is_nonlink_opath(fd)) {
+    char proc[32];
+    snprintf(proc, sizeof proc, "/proc/self/fd/%d", fd);
+    return chmod(proc, mode);
+  }
+  return r;
+}
+
+}  // namespace
+
 int set_guest_mode(const char* host_path, int fd, uint32_t mode, bool follow) {
   if (host_path ? is_macos_sealed_host_path(host_path) : is_macos_sealed_fd(fd)) return EROFS_;
   struct ::stat st;
@@ -127,14 +181,14 @@ int set_guest_mode(const char* host_path, int fd, uint32_t mode, bool follow) {
   if (S_ISLNK(st.st_mode)) return 0;  // symlink modes do not matter on Linux
   uint32_t perms = mode & 07777;
   uint32_t host_perms = (perms & 0777) | (S_ISDIR(st.st_mode) ? 0700 : 0600);
-  r = fd >= 0 ? fchmod(fd, host_perms) : chmod(host_path, host_perms);
+  r = fd >= 0 ? fd_chmod(fd, host_perms) : chmod(host_path, host_perms);
   if (r != 0) return err(errno);
   uint16_t v = static_cast<uint16_t>(perms);
   if (host_perms != perms) {
-    if (fd >= 0) fsetxattr(fd, kModeAttr, &v, 2, 0);
+    if (fd >= 0) fd_setxattr(fd, kModeAttr, &v, 2, 0);
     else setxattr(host_path, kModeAttr, &v, 2, 0);
   } else {
-    if (fd >= 0) fremovexattr(fd, kModeAttr);
+    if (fd >= 0) fd_removexattr(fd, kModeAttr);
     else removexattr(host_path, kModeAttr);
   }
   return 0;
@@ -181,7 +235,7 @@ int set_guest_flags(const char* host_path, int fd, uint32_t flags, bool follow) 
   // (sockets, FIFOs, symlinks, device nodes).
   if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)) return 0;
   auto rm_xattr = [&](const char* attr) {
-    if (fd >= 0) fremovexattr(fd, attr);
+    if (fd >= 0) fd_removexattr(fd, attr);
     else if (follow) removexattr(host_path, attr);
     else lremovexattr(host_path, attr);
   };
@@ -190,19 +244,19 @@ int set_guest_flags(const char* host_path, int fd, uint32_t flags, bool follow) 
     rm_xattr(kDocIdAttr);
     return 0;
   }
-  r = fd >= 0 ? fsetxattr(fd, kFlagsAttr, &flags, 4, 0)
+  r = fd >= 0 ? fd_setxattr(fd, kFlagsAttr, &flags, 4, 0)
               : (follow ? setxattr(host_path, kFlagsAttr, &flags, 4, 0)
                         : lsetxattr(host_path, kFlagsAttr, &flags, 4, 0));
   if (r != 0 && errno != ENOTSUP && errno != EOPNOTSUPP) return err(errno);
   if (r == 0) {
     if (flags & kUfTracked) {
       uint32_t cur_docid = 0;
-      ssize_t dn = fd >= 0 ? fgetxattr(fd, kDocIdAttr, &cur_docid, 4)
+      ssize_t dn = fd >= 0 ? fd_getxattr(fd, kDocIdAttr, &cur_docid, 4)
                            : (follow ? getxattr(host_path, kDocIdAttr, &cur_docid, 4)
                                      : lgetxattr(host_path, kDocIdAttr, &cur_docid, 4));
       if (dn != 4 || cur_docid == 0) {
         uint32_t new_docid = docid_from_ino(st.st_ino);
-        if (fd >= 0) fsetxattr(fd, kDocIdAttr, &new_docid, 4, 0);
+        if (fd >= 0) fd_setxattr(fd, kDocIdAttr, &new_docid, 4, 0);
         else if (follow) setxattr(host_path, kDocIdAttr, &new_docid, 4, 0);
         else lsetxattr(host_path, kDocIdAttr, &new_docid, 4, 0);
       }
@@ -252,7 +306,7 @@ int set_guest_crtime(const char* host_path, int fd, int64_t sec, int64_t nsec, b
   // user.* xattrs only on regular files and directories (set_guest_flags).
   if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)) return 0;
   int64_t v[2] = {sec, nsec};
-  r = fd >= 0 ? fsetxattr(fd, kCrtimeAttr, v, sizeof v, 0)
+  r = fd >= 0 ? fd_setxattr(fd, kCrtimeAttr, v, sizeof v, 0)
               : (follow ? setxattr(host_path, kCrtimeAttr, v, sizeof v, 0)
                         : lsetxattr(host_path, kCrtimeAttr, v, sizeof v, 0));
   if (r != 0 && errno != ENOTSUP && errno != EOPNOTSUPP) return err(errno);
@@ -269,16 +323,7 @@ bool get_guest_crtime(const char* host_path, int fd, bool follow, int64_t* sec, 
   int64_t v[2];
   ssize_t n;
   if (fd >= 0) {
-    n = fgetxattr(fd, kCrtimeAttr, v, sizeof v);
-    // An O_PATH descriptor has no xattrs of its own (EBADF): its /proc/self/fd/N name leads
-    // to the same open file. The descriptor's own type decides, not follow: O_SYMLINK opens a
-    // directory as O_PATH too, and only a link (which carries no user.* xattr) is skipped.
-    struct ::stat st;
-    if (n < 0 && errno == EBADF && fstat(fd, &st) == 0 && !S_ISLNK(st.st_mode)) {
-      char proc[32];
-      snprintf(proc, sizeof proc, "/proc/self/fd/%d", fd);
-      n = getxattr(proc, kCrtimeAttr, v, sizeof v);
-    }
+    n = fd_getxattr(fd, kCrtimeAttr, v, sizeof v);
   } else {
     n = follow ? getxattr(host_path, kCrtimeAttr, v, sizeof v) : lgetxattr(host_path, kCrtimeAttr, v, sizeof v);
   }
@@ -346,7 +391,7 @@ uint32_t get_guest_flags(const char* host_path, int fd, bool follow) {
   if (p && is_macos_sealed_host_path(p)) return 0x00080000u;  // SF_RESTRICTED
   if (p && is_immutable_system_path(p)) return 0;
   uint32_t flags = 0;
-  ssize_t n = fd >= 0 ? fgetxattr(fd, kFlagsAttr, &flags, 4)
+  ssize_t n = fd >= 0 ? fd_getxattr(fd, kFlagsAttr, &flags, 4)
                       : (follow ? getxattr(host_path, kFlagsAttr, &flags, 4)
                                 : lgetxattr(host_path, kFlagsAttr, &flags, 4));
   return n == 4 ? flags : 0;
@@ -355,7 +400,7 @@ uint32_t get_guest_flags(const char* host_path, int fd, bool follow) {
 uint32_t get_guest_docid(const char* host_path, int fd, uint64_t ino, bool follow) {
   if ((get_guest_flags(host_path, fd, follow) & kUfTracked) == 0u) return 0u;
   uint32_t docid = 0;
-  ssize_t n = fd >= 0 ? fgetxattr(fd, kDocIdAttr, &docid, 4)
+  ssize_t n = fd >= 0 ? fd_getxattr(fd, kDocIdAttr, &docid, 4)
                       : (follow ? getxattr(host_path, kDocIdAttr, &docid, 4)
                                 : lgetxattr(host_path, kDocIdAttr, &docid, 4));
   if (n == 4 && docid != 0) return docid;
@@ -443,11 +488,11 @@ int set_owner(const char* host_path, int fd, uint32_t uid, uint32_t gid, bool fo
   int r;
   if (uid == def && gid == def) {
     if (is_new) return 0;
-    r = fd >= 0 ? fremovexattr(fd, kOwnerAttr)
+    r = fd >= 0 ? fd_removexattr(fd, kOwnerAttr)
                 : (follow ? removexattr(host_path, kOwnerAttr) : lremovexattr(host_path, kOwnerAttr));
     if (r != 0 && errno == ENODATA) return 0;  // none was recorded: it is the default already
   } else {
-    r = fd >= 0 ? fsetxattr(fd, kOwnerAttr, v, 8, 0)
+    r = fd >= 0 ? fd_setxattr(fd, kOwnerAttr, v, 8, 0)
                 : (follow ? setxattr(host_path, kOwnerAttr, v, 8, 0) : lsetxattr(host_path, kOwnerAttr, v, 8, 0));
   }
   // Linux forbids user.* xattrs (EPERM) on anything other than regular files and directories
@@ -496,7 +541,7 @@ void apply_guest_mode(struct ::stat& st, const char* host_path, int fd, bool fol
   // WebKit counts a body once while its Blobs entry has at least one record link.
   if (host_path && st.st_nlink && S_ISREG(st.st_mode) && strstr(host_path, "/Blobs/.idroid/")) {
     uint32_t links;
-    ssize_t n = fd >= 0 ? fgetxattr(fd, kBlobLinks, &links, sizeof links)
+    ssize_t n = fd >= 0 ? fd_getxattr(fd, kBlobLinks, &links, sizeof links)
                         : lgetxattr(host_path, kBlobLinks, &links, sizeof links);
     if (n == sizeof links) st.st_nlink = links;
   }
@@ -517,7 +562,7 @@ void apply_guest_mode(struct ::stat& st, const char* host_path, int fd, bool fol
   }
   if (need_owner) {
     uint32_t own[2];
-    ssize_t on = fd >= 0 ? fgetxattr(fd, kOwnerAttr, own, 8)
+    ssize_t on = fd >= 0 ? fd_getxattr(fd, kOwnerAttr, own, 8)
                          : (follow ? getxattr(host_path, kOwnerAttr, own, 8) : lgetxattr(host_path, kOwnerAttr, own, 8));
     if (on == 8) {
       st.st_uid = own[0];
@@ -528,7 +573,7 @@ void apply_guest_mode(struct ::stat& st, const char* host_path, int fd, bool fol
   }
   if (!need_mode || S_ISLNK(st.st_mode)) return;
   uint16_t v;
-  ssize_t n = fd >= 0 ? fgetxattr(fd, kModeAttr, &v, 2)
+  ssize_t n = fd >= 0 ? fd_getxattr(fd, kModeAttr, &v, 2)
                       : (follow ? getxattr(host_path, kModeAttr, &v, 2) : lgetxattr(host_path, kModeAttr, &v, 2));
   if (n == 2) st.st_mode = (st.st_mode & S_IFMT) | (v & 07777);
 }

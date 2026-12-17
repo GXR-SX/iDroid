@@ -675,6 +675,15 @@ static void test_fp_xattr_and_native_buy_fallback() {
   check(!rw_dd_should_fallback_native_buy_dialog(false, false, false, true, true, false),
         "fallback runs only in appstored");
 
+  check(rw_dd_dialog_kind_eligible("authorization", false),
+        "dialog kind authorization is eligible");
+  check(rw_dd_dialog_kind_eligible("paymentSheet", false),
+        "dialog kind paymentSheet is eligible");
+  check(rw_dd_dialog_kind_eligible("okCancel", true),
+        "dialog with Buy/Authenticate okButtonAction is eligible");
+  check(!rw_dd_dialog_kind_eligible("okCancel", false),
+        "generic non-auth okCancel dialog without Buy action is skipped");
+
   check(rw_dd_fallback_buy_succeeded(200L, 1u, 0L), "fallback accepts status=0 with songs");
   check(rw_dd_fallback_buy_succeeded(200L, 1u, -1L), "fallback accepts omitted status with songs");
   check(!rw_dd_fallback_buy_succeeded(200L, 0u, 0L), "fallback rejects empty songList");

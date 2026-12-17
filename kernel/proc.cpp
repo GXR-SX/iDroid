@@ -1025,7 +1025,7 @@ bool is_protected_daemon(const char* path) {
       "sntpd",                "ClarityBoard",        "checkerboard",     "idroid-installd",
       "idroid-dns",           "cameracaptured",      "redwood_anisetted", "apsd",
       "akd",                  "cloudd",              "SecureBackupDaemon", "com.apple.sbd",
-      "appstored",            "installd",
+      "fileproviderd",        "bird",                "appstored",            "installd",
       // macOS core session, input, display, directory, and sandbox daemons.
       "WindowServer",         "hidd",                "opendirectoryd",   "diskarbitrationd",
       "logind",               "loginwindow",         "coreaudiod",       "iconservicesd",

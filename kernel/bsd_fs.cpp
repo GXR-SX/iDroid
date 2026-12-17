@@ -554,9 +554,75 @@ size_t local_ino_slot(int32_t fsid, uint64_t ino) {
 
 constexpr const char kSyncRootXattr[] = "user.idroid.sync_root";
 
+bool opath_kind(int fd, bool* is_link) {
+  int fl = fcntl(fd, F_GETFL);
+  if (fl < 0 || !(fl & O_PATH)) return false;
+  struct stat st{};
+  if (fstat(fd, &st) != 0) return false;
+  if (is_link) *is_link = S_ISLNK(st.st_mode);
+  return true;
+}
+
+ssize_t fs_fd_getxattr(int fd, const char* name, void* buf, size_t size, bool* was_link = nullptr) {
+  if (was_link) *was_link = false;
+  ssize_t r = fgetxattr(fd, name, buf, size);
+  if (r < 0 && errno == EBADF) {
+    bool link = false;
+    if (opath_kind(fd, &link)) {
+      if (link) {
+        if (was_link) *was_link = true;
+        errno = ENODATA;
+        return -1;
+      }
+      char proc[32];
+      snprintf(proc, sizeof proc, "/proc/self/fd/%d", fd);
+      return getxattr(proc, name, buf, size);
+    }
+  }
+  return r;
+}
+
+int fs_fd_setxattr(int fd, const char* name, const void* val, size_t size, int flags, bool* was_link = nullptr) {
+  if (was_link) *was_link = false;
+  int r = fsetxattr(fd, name, val, size, flags);
+  if (r != 0 && errno == EBADF) {
+    bool link = false;
+    if (opath_kind(fd, &link)) {
+      if (link) {
+        if (was_link) *was_link = true;
+        errno = EPERM;
+        return -1;
+      }
+      char proc[32];
+      snprintf(proc, sizeof proc, "/proc/self/fd/%d", fd);
+      return setxattr(proc, name, val, size, flags);
+    }
+  }
+  return r;
+}
+
+int fs_fd_removexattr(int fd, const char* name, bool* was_link = nullptr) {
+  if (was_link) *was_link = false;
+  int r = fremovexattr(fd, name);
+  if (r != 0 && errno == EBADF) {
+    bool link = false;
+    if (opath_kind(fd, &link)) {
+      if (link) {
+        if (was_link) *was_link = true;
+        errno = ENODATA;
+        return -1;
+      }
+      char proc[32];
+      snprintf(proc, sizeof proc, "/proc/self/fd/%d", fd);
+      return removexattr(proc, name);
+    }
+  }
+  return r;
+}
+
 bool has_sync_root_xattr(const char* host_path, int fd, bool follow = false) {
   uint32_t v = 0;
-  ssize_t r = fd >= 0 ? fgetxattr(fd, kSyncRootXattr, &v, sizeof v)
+  ssize_t r = fd >= 0 ? fs_fd_getxattr(fd, kSyncRootXattr, &v, sizeof v)
             : follow  ? getxattr(host_path, kSyncRootXattr, &v, sizeof v)
                       : lgetxattr(host_path, kSyncRootXattr, &v, sizeof v);
   if (r <= 0) return false;
@@ -1995,11 +2061,23 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       // (path|fd, name, value, size, position, options)
       char nm[256];
       if ((e = xattr_name(gstr(a[1]), nm, sizeof nm))) { *out = Sys::fail(e); return true; }
+      const bool no_links = (a[5] & 0x40) != 0;
+      const bool follow = !no_links && !(a[5] & 1);
+      if (n == B_getxattr && (a[5] & 0x80)) { *out = Sys::fail(d::ENOTSUP_); return true; }
       ssize_t r;
-      if (n == B_fgetxattr) r = fgetxattr(static_cast<int>(a[0]), nm, gp<void>(a[2]), a[3]);
-      else {
-        if ((e = path::resolve(gstr(a[0]), !(a[5] & 1), hp))) { *out = Sys::fail(e); return true; }
-        r = (a[5] & 1) ? lgetxattr(hp, nm, gp<void>(a[2]), a[3]) : getxattr(hp, nm, gp<void>(a[2]), a[3]);
+      if (n == B_fgetxattr) {
+        r = fs_fd_getxattr(static_cast<int>(a[0]), nm, gp<void>(a[2]), a[3]);
+      } else {
+        if ((e = copy_in_path(a[0], gpath)) ||
+            (e = path::resolve(gpath, follow, hp, nullptr, nullptr, no_links))) {
+          *out = Sys::fail(e);
+          return true;
+        }
+        r = follow ? getxattr(hp, nm, gp<void>(a[2]), a[3]) : lgetxattr(hp, nm, gp<void>(a[2]), a[3]);
+        if (r < 0 && errno == EPERM && !follow) {
+          struct stat st{};
+          if (lstat(hp, &st) == 0 && S_ISLNK(st.st_mode)) errno = ENODATA;
+        }
       }
       if (r < 0 && (errno == ENODATA || errno == ENOTSUP || errno == EOPNOTSUPP)) { *out = Sys::fail(d::ENOATTR_); return true; }
       *out = host(r);
@@ -2011,16 +2089,23 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       // Darwin sys/xattr.h: CREATE and REPLACE are 2 and 4. Let the
       // host check existence in the same operation that writes the value.
       if ((a[5] & 6) == 6) { *out = Sys::fail(d::EINVAL_); return true; }
+      if (n == B_setxattr && (a[5] & 0x80)) { *out = Sys::fail(d::ENOTSUP_); return true; }
+      const bool no_links = (a[5] & 0x40) != 0;
+      const bool follow = !no_links && !(a[5] & 1);
       int flags = (a[5] & 2) ? XATTR_CREATE : (a[5] & 4) ? XATTR_REPLACE : 0;
       int r;
       if (n == B_fsetxattr) {
         if (d::is_macos_sealed_fd(static_cast<int>(a[0]))) { *out = Sys::fail(d::EROFS_); return true; }
-        r = fsetxattr(static_cast<int>(a[0]), nm, gp<void>(a[2]), a[3], flags);
+        r = fs_fd_setxattr(static_cast<int>(a[0]), nm, gp<void>(a[2]), a[3], flags);
       } else {
-        if ((e = path::resolve(gstr(a[0]), !(a[5] & 1), hp))) { *out = Sys::fail(e); return true; }
+        if ((e = copy_in_path(a[0], gpath)) ||
+            (e = path::resolve(gpath, follow, hp, nullptr, nullptr, no_links))) {
+          *out = Sys::fail(e);
+          return true;
+        }
         if (d::is_macos_sealed_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
-        r = (a[5] & 1) ? lsetxattr(hp, nm, gp<void>(a[2]), a[3], flags)
-                       : setxattr(hp, nm, gp<void>(a[2]), a[3], flags);
+        r = follow ? setxattr(hp, nm, gp<void>(a[2]), a[3], flags)
+                   : lsetxattr(hp, nm, gp<void>(a[2]), a[3], flags);
       }
       if (r < 0 && errno == ENODATA) *out = Sys::fail(d::ENOATTR_);
       else if (r < 0 && !flags && (errno == ENOTSUP || errno == EOPNOTSUPP)) *out = Sys::ok();
@@ -2030,15 +2115,26 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     case B_removexattr: case B_fremovexattr: {
       char nm[256];
       if ((e = xattr_name(gstr(a[1]), nm, sizeof nm))) { *out = Sys::fail(e); return true; }
+      const bool no_links = (a[2] & 0x40) != 0;
+      const bool follow = !no_links && !(a[2] & 1);
+      if (n == B_removexattr && (a[2] & 0x80)) { *out = Sys::fail(d::ENOTSUP_); return true; }
       int r;
       if (n == B_fremovexattr) {
         if (d::is_macos_sealed_fd(static_cast<int>(a[0]))) { *out = Sys::fail(d::EROFS_); return true; }
-        r = fremovexattr(static_cast<int>(a[0]), nm);
+        r = fs_fd_removexattr(static_cast<int>(a[0]), nm);
       } else {
         // (path, name, options): XATTR_NOFOLLOW 0x1 asks for the link itself.
-        if ((e = path::resolve(gstr(a[0]), !(a[2] & 1), hp))) { *out = Sys::fail(e); return true; }
+        if ((e = copy_in_path(a[0], gpath)) ||
+            (e = path::resolve(gpath, follow, hp, nullptr, nullptr, no_links))) {
+          *out = Sys::fail(e);
+          return true;
+        }
         if (d::is_macos_sealed_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
-        r = (a[2] & 1) ? lremovexattr(hp, nm) : removexattr(hp, nm);
+        r = follow ? removexattr(hp, nm) : lremovexattr(hp, nm);
+        if (r < 0 && errno == EPERM && !follow) {
+          struct stat st{};
+          if (lstat(hp, &st) == 0 && S_ISLNK(st.st_mode)) errno = ENODATA;
+        }
       }
       if (r < 0 && (errno == ENODATA || errno == ENOTSUP || errno == EOPNOTSUPP)) { *out = Sys::fail(d::ENOATTR_); return true; }
       *out = host(r);
@@ -2056,15 +2152,16 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         *out = Sys::fail(e);
         return true;
       }
-      auto list = [&](char* buf, size_t size) {
+      auto list = [&](char* buf, size_t size) -> ssize_t {
         if (n == B_flistxattr) {
           int fd = static_cast<int>(a[0]);
           ssize_t result = flistxattr(fd, buf, size);
           if (result >= 0 || errno != EBADF) return result;
-          // O_SYMLINK uses O_PATH. Follow the proc magic link directly
-          // to the held inode, never resolve the original pathname.
-          int flags = fcntl(fd, F_GETFL);
-          if (flags < 0 || !(flags & O_PATH)) return result;
+          // O_SYMLINK uses O_PATH. Non-symlink O_PATH descriptors resolve via
+          // /proc/self/fd/N; symlink descriptors carry no user.* xattrs.
+          bool link = false;
+          if (!opath_kind(fd, &link)) return result;
+          if (link) return 0;
           char proc[64];
           snprintf(proc, sizeof proc, "/proc/self/fd/%d", fd);
           return listxattr(proc, buf, size);
@@ -2206,14 +2303,16 @@ Sys fsctl_call(int n, const uint64_t* a) {
   }
 
   char hp[path::kMax], gpth_resolved[path::kMax];
+  hp[0] = 0;
+  gpth_resolved[0] = 0;
   struct stat st{};
   int fd = -1;
   bool follow = true;
   if (n == B_ffsctl) {
     fd = static_cast<int>(a[0]);
-    if (int e = fd_guest_path(fd, gpth_resolved)) return Sys::fail(e);
+    follow = (a[3] & 1 /*FSOPT_NOFOLLOW*/) == 0;
     if (fstat(fd, &st) != 0) return Sys::fail(d::err(errno));
-    if (int e = path::resolve(gpth_resolved, true, hp)) return Sys::fail(e);
+    if (fd_guest_path(fd, gpth_resolved) == 0) (void)path::resolve(gpth_resolved, follow, hp);
   } else {
     const char* gpth = gstr(a[0]);
     if (!gpth) return Sys::fail(d::EFAULT_);
@@ -2231,11 +2330,11 @@ Sys fsctl_call(int n, const uint64_t* a) {
       memcpy(&flag, gp<uint8_t>(data), 4);
       if (flag) {
         uint32_t v = 1;
-        int r = fd >= 0 ? fsetxattr(fd, kSyncRootXattr, &v, sizeof v, 0)
+        int r = fd >= 0 ? fs_fd_setxattr(fd, kSyncRootXattr, &v, sizeof v, 0)
                         : lsetxattr(hp, kSyncRootXattr, &v, sizeof v, 0);
         if (r != 0) return Sys::fail(d::err(errno));
       } else {
-        int r = fd >= 0 ? fremovexattr(fd, kSyncRootXattr)
+        int r = fd >= 0 ? fs_fd_removexattr(fd, kSyncRootXattr)
                         : lremovexattr(hp, kSyncRootXattr);
         if (r != 0 && errno != ENODATA && errno != ENOENT) return Sys::fail(d::err(errno));
       }
@@ -2243,14 +2342,14 @@ Sys fsctl_call(int n, const uint64_t* a) {
     }
     case 0x40044a48u: {  // APFSIOC_SYNC_ROOT_GET_FLAG
       if (int e = check_buf(4)) return Sys::fail(e);
-      uint32_t flag = (S_ISDIR(st.st_mode) && has_sync_root_xattr(hp, fd, follow)) ? 1u : 0u;
+      uint32_t flag = (S_ISDIR(st.st_mode) && has_sync_root_xattr(hp[0] ? hp : nullptr, fd, follow)) ? 1u : 0u;
       memcpy(gp<uint8_t>(data), &flag, 4);
       return Sys::ok();
     }
     case 0x40084a4au:    // APFSIOC_GET_SYNC_ROOT_ID
     case 0x40084a73u: {  // APFSIOC_GET_SYNC_ROOT
       if (int e = check_buf(8)) return Sys::fail(e);
-      uint64_t root_id = find_sync_root_inode(gpth_resolved);
+      uint64_t root_id = gpth_resolved[0] ? find_sync_root_inode(gpth_resolved) : 0;
       memcpy(gp<uint8_t>(data), &root_id, 8);
       return Sys::ok();
     }
@@ -2264,7 +2363,13 @@ Sys fsctl_call(int n, const uint64_t* a) {
         uint64_t reserved;
       } ds{};
       if (S_ISDIR(st.st_mode)) {
-        if (DIR* dd = opendir(hp)) {
+        char proc[32];
+        const char* dir_path = hp;
+        if (fd >= 0) {
+          snprintf(proc, sizeof proc, "/proc/self/fd/%d", fd);
+          dir_path = proc;
+        }
+        if (DIR* dd = dir_path[0] ? opendir(dir_path) : nullptr) {
           int dfd = dirfd(dd);
           while (dirent* e = readdir(dd)) {
             if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
@@ -2290,7 +2395,7 @@ Sys fsctl_call(int n, const uint64_t* a) {
         uint32_t actual_flags;
       } cas{};
       memcpy(&cas, gp<uint8_t>(data), sizeof cas);
-      if (int e = d::cas_guest_flags(hp, fd, cas.expected_flags, cas.new_flags,
+      if (int e = d::cas_guest_flags(hp[0] ? hp : nullptr, fd, cas.expected_flags, cas.new_flags,
                                      &cas.actual_flags, follow)) {
         return Sys::fail(e);
       }

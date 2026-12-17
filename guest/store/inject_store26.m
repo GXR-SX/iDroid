@@ -10236,8 +10236,16 @@ hook_ams_decoder_result(id self, SEL _cmd, id result, NSError *__autoreleasing *
 	}
 	id outRes = orig_ams_decoder_result != NULL
 	    ? orig_ams_decoder_result(self, _cmd, result, error) : result;
-	if (patchedData != nil && outRes != nil) {
-		rw_ams_result_apply_patch(outRes, patchedData, patchedObj);
+	if (patchedData != nil) {
+		if (outRes == nil && [patchedObj isKindOfClass:[NSDictionary class]]) {
+			outRes = result;
+			if (error != NULL) {
+				*error = nil;
+			}
+		}
+		if (outRes != nil) {
+			rw_ams_result_apply_patch(outRes, patchedData, patchedObj);
+		}
 	}
 	return outRes;
 }
@@ -10252,9 +10260,20 @@ hook_ph_handle_completion(id self, SEL _cmd, id task, id metrics, id decodedObj,
 		id songsObj = d[@"songList"];
 		bool hasSongs = ([songsObj isKindOfClass:[NSArray class]] && [(NSArray *)songsObj count] > 0u);
 		id dlgObj = d[@"dialog"];
-		bool hasAuthDlg = ([dlgObj isKindOfClass:[NSDictionary class]] &&
-		    [((NSDictionary *)dlgObj)[@"kind"] isKindOfClass:[NSString class]] &&
-		    [(NSString *)((NSDictionary *)dlgObj)[@"kind"] isEqualToString:@"authorization"]);
+		bool hasAuthDlg = false;
+		if ([dlgObj isKindOfClass:[NSDictionary class]]) {
+			NSDictionary *dlg = (NSDictionary *)dlgObj;
+			id kindObj = dlg[@"kind"];
+			const char *kindC = ([kindObj isKindOfClass:[NSString class]]) ? [(NSString *)kindObj UTF8String] : NULL;
+			id oba = dlg[@"okButtonAction"];
+			bool hasOkBuy = false;
+			if ([oba isKindOfClass:[NSDictionary class]]) {
+				id ak = ((NSDictionary *)oba)[@"kind"];
+				hasOkBuy = ([ak isKindOfClass:[NSString class]] &&
+				    ([(NSString *)ak isEqualToString:@"Buy"] || [(NSString *)ak isEqualToString:@"Authenticate"]));
+			}
+			hasAuthDlg = rw_dd_dialog_kind_eligible(kindC, hasOkBuy);
+		}
 		if (!hasSongs && hasAuthDlg) {
 			NSURLRequest *cur = [task respondsToSelector:@selector(currentRequest)]
 			    ? ((NSURLRequest *(*)(id, SEL))objc_msgSend)(task, @selector(currentRequest)) : nil;
@@ -16898,15 +16917,13 @@ rw_dd_sign_request(NSMutableURLRequest *req, NSData *xmlBody, id bag,
 			}
 		}
 	}
-	/* Fallback (or explicit SHA1_20): sign 20-byte SHA-1 of XML body (matches AMSMescal Type 1) */
-	uint8_t sha20[20];
-	rw_dd_sha1((const uint8_t *)xmlBody.bytes, (size_t)xmlBody.length, sha20);
-	NSData *sig = rw_sapd_sign([NSData dataWithBytes:sha20 length:sizeof(sha20)]);
+	/* Fallback (or explicit SHA1_20): sapd hashes internally (matches CommerceKit _Fc3vhtJDvr and hook_sess_create) */
+	NSData *sig = rw_sapd_sign(xmlBody);
 	if (sig.length > 0) {
 		NSString *sigB64 = [sig base64EncodedStringWithOptions:0];
 		if (sigB64.length > 0) {
 			if (sigUsedOut != NULL) {
-				*sigUsedOut = "sha1_20";
+				*sigUsedOut = "sapd_raw";
 			}
 			return sigB64;
 		}
@@ -17011,6 +17028,14 @@ rw_dd_post_plist_ex(NSString *urlStr, NSDictionary<NSString *, NSString *> *head
 {
 	return rw_dd_post_plist_signed(urlStr, headers, bodyDict, allowAppleRedirects,
 	    signMescal ? RW_DD_SIGN_SHA1_20 : RW_DD_SIGN_NONE, nil, NULL, httpStatusOut);
+}
+
+static NSData *
+rw_dd_post_plist_with_bag(NSString *urlStr, NSDictionary<NSString *, NSString *> *headers,
+    NSDictionary *bodyDict, bool allowAppleRedirects, id bag, long *httpStatusOut)
+{
+	return rw_dd_post_plist_signed(urlStr, headers, bodyDict, allowAppleRedirects,
+	    bag != nil ? RW_DD_SIGN_AMS_BAG : RW_DD_SIGN_SHA1_20, bag, NULL, httpStatusOut);
 }
 
 typedef struct {
@@ -18096,11 +18121,17 @@ rw_dd_maybe_rewrite_native_buy_dialog(id data, id task, NSURL *fallbackURL, bool
 	id dlgObj = root[@"dialog"];
 	bool has_auth_dialog = false;
 	if ([dlgObj isKindOfClass:[NSDictionary class]]) {
-		id kindObj = ((NSDictionary *)dlgObj)[@"kind"];
-		if ([kindObj isKindOfClass:[NSString class]] &&
-		    [(NSString *)kindObj isEqualToString:@"authorization"]) {
-			has_auth_dialog = true;
+		NSDictionary *dlg = (NSDictionary *)dlgObj;
+		id kindObj = dlg[@"kind"];
+		const char *kindC = ([kindObj isKindOfClass:[NSString class]]) ? [(NSString *)kindObj UTF8String] : NULL;
+		id oba = dlg[@"okButtonAction"];
+		bool hasOkBuy = false;
+		if ([oba isKindOfClass:[NSDictionary class]]) {
+			id ak = ((NSDictionary *)oba)[@"kind"];
+			hasOkBuy = ([ak isKindOfClass:[NSString class]] &&
+			    ([(NSString *)ak isEqualToString:@"Buy"] || [(NSString *)ak isEqualToString:@"Authenticate"]));
 		}
+		has_auth_dialog = rw_dd_dialog_kind_eligible(kindC, hasOkBuy);
 	}
 	if (has_songs || !has_auth_dialog) {
 		return data;
@@ -18126,6 +18157,7 @@ rw_dd_maybe_rewrite_native_buy_dialog(id data, id task, NSURL *fallbackURL, bool
 		}
 	}
 	NSDictionary *snapWinBody = nil;
+	id snapWinBag = nil;
 	NSString *snapAnyXtok = nil;
 	NSString *snapBuyXtok = nil;
 	NSString *snapAdsid = nil;
@@ -18139,6 +18171,7 @@ rw_dd_maybe_rewrite_native_buy_dialog(id data, id task, NSURL *fallbackURL, bool
 	uint64_t snapDsid = 0ULL;
 	pthread_mutex_lock(&g_dd_cache_mu);
 	snapWinBody = [g_dd_win_buy_body copy];
+	snapWinBag = g_dd_win_buy_bag;
 	snapAnyXtok = g_dd_xtoken;
 	snapBuyXtok = g_dd_buy_xtoken;
 	snapAdsid = g_dd_adsid;
@@ -18155,7 +18188,9 @@ rw_dd_maybe_rewrite_native_buy_dialog(id data, id task, NSURL *fallbackURL, bool
 	if (bd == nil) {
 		bd = snapWinBody;
 	}
-	bool req_has_authed = (bd != nil && rw_dd_plist_val_truthy(bd[@"hasBeenAuthedForBuy"]));
+	bool req_has_authed = (bd != nil &&
+	    (rw_dd_plist_val_truthy(bd[@"hasBeenAuthedForBuy"]) ||
+	     rw_dd_plist_val_truthy(bd[@"hasConfirmedPaymentSheet"])));
 	if (!rw_dd_should_fallback_native_buy_dialog(
 	        g_is_appstored, t_in_dd_fetch > 0, has_songs, has_auth_dialog, req_has_authed, false)) {
 		if (task != nil) objc_setAssociatedObject(task, &kRwTaskNativeBuyFallbackKey, [NSNull null], OBJC_ASSOCIATION_RETAIN);
@@ -18332,7 +18367,7 @@ rw_dd_maybe_rewrite_native_buy_dialog(id data, id task, NSURL *fallbackURL, bool
 			bCfg[@"appExtVrsId"] = evidStr;
 		}
 		long st = 0L;
-		NSData *r = rw_dd_post_plist_ex(finURL, hCfg, bCfg, false, true, &st);
+		NSData *r = rw_dd_post_plist_with_bag(finURL, hCfg, bCfg, false, snapWinBag, &st);
 		rw_dd_diag_t diag;
 		(void)rw_dd_parse_asset_plist(r, "NativeBuyFallback",
 		    NULL, NULL, NULL, NULL, NULL, NULL, &diag);
@@ -18370,7 +18405,7 @@ rw_dd_maybe_rewrite_native_buy_dialog(id data, id task, NSURL *fallbackURL, bool
 		NSString *buyURL = [NSString stringWithFormat:@"https://%@%s?guid=%@",
 		    buyHost, RW_DD_BUY_PRODUCT_PATH, effGuid];
 		long st3 = 0L;
-		NSData *r3 = rw_dd_post_plist_ex(buyURL, hBuy, bBuy, false, true, &st3);
+		NSData *r3 = rw_dd_post_plist_with_bag(buyURL, hBuy, bBuy, false, snapWinBag, &st3);
 		rw_dd_diag_t diag3;
 		(void)rw_dd_parse_asset_plist(r3, "NativeBuyFallback",
 		    NULL, NULL, NULL, NULL, NULL, NULL, &diag3);
