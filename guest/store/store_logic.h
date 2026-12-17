@@ -972,12 +972,20 @@ rw_dd_should_inject_recent_pet(
     bool is_appstored_buy,
     bool has_authed,
     const char *recent_pet,
-    const char *orig_xtok)
+    const char *orig_xtok,
+    const char *preauth_xtok)
 {
 	if (!is_appstored_buy || !has_authed || recent_pet == NULL || recent_pet[0] == '\0') {
 		return false;
 	}
-	return orig_xtok == NULL || orig_xtok[0] == '\0' || strcmp(orig_xtok, recent_pet) != 0;
+	if (orig_xtok == NULL || orig_xtok[0] == '\0') {
+		return true;
+	}
+	if (preauth_xtok != NULL && preauth_xtok[0] != '\0' &&
+	    strcmp(orig_xtok, preauth_xtok) == 0 && strcmp(orig_xtok, recent_pet) != 0) {
+		return true;
+	}
+	return false;
 }
 
 static inline bool
@@ -987,6 +995,38 @@ rw_dd_should_prefer_recent_pet_fallback(const char *recent_pet, const char *orig
 		return false;
 	}
 	return orig_xtok == NULL || orig_xtok[0] == '\0' || strcmp(orig_xtok, recent_pet) != 0;
+}
+
+static inline size_t
+rw_dd_collect_fallback_tokens(
+    const char *pre_orig,
+    const char *req_xtok,
+    const char *recent_pet,
+    const char *sec_tok,
+    const char *out_tok[4],
+    const char *out_src[4])
+{
+	const char *cands[4] = { pre_orig, req_xtok, recent_pet, sec_tok };
+	const char *srcs[4]  = { "pre_orig", "req_xtok", "ps_pet", "sec_tok" };
+	size_t n = 0u;
+	for (size_t i = 0u; i < 4u; i++) {
+		if (cands[i] == NULL || cands[i][0] == '\0') {
+			continue;
+		}
+		bool dup = false;
+		for (size_t j = 0u; j < n; j++) {
+			if (strcmp(out_tok[j], cands[i]) == 0) {
+				dup = true;
+				break;
+			}
+		}
+		if (!dup) {
+			out_tok[n] = cands[i];
+			out_src[n] = srcs[i];
+			n++;
+		}
+	}
+	return n;
 }
 
 #ifdef __cplusplus

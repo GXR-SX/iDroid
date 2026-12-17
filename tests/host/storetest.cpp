@@ -692,15 +692,19 @@ static void test_fp_xattr_and_native_buy_fallback() {
   check(!rw_dd_fallback_buy_succeeded(200L, 1u, 2002L), "fallback rejects non-zero plist status");
   check(!rw_dd_fallback_buy_succeeded(401L, 1u, 0L), "fallback rejects non-200 HTTP");
 
-  check(rw_dd_should_inject_recent_pet(true, true, "fresh-pet", nullptr),
+  check(rw_dd_should_inject_recent_pet(true, true, "fresh-pet", nullptr, "stale-pre"),
         "injects fresh PET when X-Token missing");
-  check(rw_dd_should_inject_recent_pet(true, true, "fresh-pet", "stale-acct-tok"),
-        "injects fresh PET even when stale account X-Token present");
-  check(!rw_dd_should_inject_recent_pet(true, true, "fresh-pet", "fresh-pet"),
+  check(rw_dd_should_inject_recent_pet(true, true, "fresh-pet", "stale-pre", "stale-pre"),
+        "injects fresh PET when X-Token unchanged from preauth token");
+  check(!rw_dd_should_inject_recent_pet(true, true, "fresh-pet", "rotated-round2", "stale-pre"),
+        "preserves rotated Round-2 X-Token when it differs from preauth token");
+  check(!rw_dd_should_inject_recent_pet(true, true, "fresh-pet", "stale-tok", nullptr),
+        "preserves Round-2 X-Token when preauth token unknown");
+  check(!rw_dd_should_inject_recent_pet(true, true, "fresh-pet", "fresh-pet", "stale-pre"),
         "skips injection when X-Token already matches fresh PET");
-  check(!rw_dd_should_inject_recent_pet(true, false, "fresh-pet", "stale-acct-tok"),
+  check(!rw_dd_should_inject_recent_pet(true, false, "fresh-pet", "stale-pre", "stale-pre"),
         "skips PET injection before user authenticates (authed=false)");
-  check(!rw_dd_should_inject_recent_pet(false, true, "fresh-pet", "stale-acct-tok"),
+  check(!rw_dd_should_inject_recent_pet(false, true, "fresh-pet", "stale-pre", "stale-pre"),
         "skips PET injection outside appstored buyProduct");
 
   check(rw_dd_should_prefer_recent_pet_fallback("fresh-pet", "stale-acct-tok"),
@@ -711,6 +715,18 @@ static void test_fp_xattr_and_native_buy_fallback() {
         "fallback avoids repeating already-rejected PET");
   check(!rw_dd_should_prefer_recent_pet_fallback(nullptr, "stale-acct-tok"),
         "fallback ignores null PET");
+
+  const char *toks[4] = { nullptr, nullptr, nullptr, nullptr };
+  const char *srcs[4] = { nullptr, nullptr, nullptr, nullptr };
+  size_t cnt = rw_dd_collect_fallback_tokens(
+      "rot-orig", "fresh-pet", "fresh-pet", "stale-sec", toks, srcs);
+  check(cnt == 3u, "dedups repeated candidate tokens");
+  check(strcmp(toks[0], "rot-orig") == 0 && strcmp(srcs[0], "pre_orig") == 0,
+        "orders pre_orig first");
+  check(strcmp(toks[1], "fresh-pet") == 0 && strcmp(srcs[1], "req_xtok") == 0,
+        "orders req_xtok second");
+  check(strcmp(toks[2], "stale-sec") == 0 && strcmp(srcs[2], "sec_tok") == 0,
+        "orders sec_tok last");
 }
 
 int main() {

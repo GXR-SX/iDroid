@@ -14,12 +14,28 @@
 | `38bd5a6` | [`tools/sapd/src/httpc.rs`](../tools/sapd/src/httpc.rs)：支持 HTTP/1.1 `Transfer-Encoding: chunked` 解码 | 已验证（商店页加载恢复） |
 | `fb6be8a` | [`kernel/bsd_misc.cpp`](../kernel/bsd_misc.cpp)、[`guest/store/`](../guest/store/)：默认关闭自动物化与补全 CloudDocs FileProvider 匹配 | 已验证（扩展已接入） |
 | `6ebc595` | [`guest/store/`](../guest/store/)：在 `authed buyProduct` 与 fallback 优先注入最新 payment-sheet PET | 已构建 `50025789230`（实机仍复弹确认框，待导日志定位） |
-| 本次提交 | [`kernel/ipc.cpp`](../kernel/ipc.cpp)、[`kernel/bsd_misc.cpp`](../kernel/bsd_misc.cpp)、[`kernel/mig.cpp`](../kernel/mig.cpp)：按 XNU `AUTO_REDEEM` 语义在收包时重置跨 persona voucher | 已通过 `build.sh` 与 `test-host.sh build` |
+| `f091220` | [`kernel/ipc.cpp`](../kernel/ipc.cpp)、[`kernel/bsd_misc.cpp`](../kernel/bsd_misc.cpp)、[`kernel/mig.cpp`](../kernel/mig.cpp)：按 XNU `AUTO_REDEEM` 语义在收包时重置跨 persona voucher | 已推送（CI `50029437027` 构建中） |
+| 本次提交 | [`guest/store/inject_store26.m`](../guest/store/inject_store26.m)、[`guest/store/store_logic.h`](../guest/store/store_logic.h)：保留 Round-2 新轮换 `X-Token`、同步 `storeGuid` 的 `kbsync`，并为 `NativeBuyFallback` 补齐 Anisette 头、候选 token 轮询与无签名 `MZFinance` | 已通过 `storetest` 与 `test-host.sh build` |
 
 ### 本地已通过的验证
 
 - `tools/sapd`：`scripts/build-sapd.sh host && (cd tools/sapd && cargo test)` -> 26 passed, 0 failed, 3 ignored。
 - `ikernel` 与宿主单元测试：`scripts/build.sh`、`tests/host/storetest.cpp`（ASan + UBSan）、`scripts/test-host.sh build` -> 全部通过（`storetest: all ok`、`triagelogtest: all ok`）。
+
+---
+
+## 五（新增）`store_summary_pet.txt` 复盘：App Store `6ebc595` 复弹购买确认框根因与修复
+
+基于 `store_summary_pet.txt` 与苹果 Store 协议对照分析，定位出 `6ebc595` 仍返回 `dialog kind=authorization` 及 `NativeBuyFallback` 返回 `fail=2002` 的三重原因：
+
+1. **误覆盖 `appstored` 自己刚拿到的新 `X-Token`**：
+   - `MZPurchaseDaap` 日志确认账号表里旧 `sec_tok`（`47145c`）已失效并返回 `ams_http=401`。
+   - 用户输入密码确认后，`AMSPaymentSheetResult` 返回 `pet_h=7d258a`，同时 `appstored` 自己已为 Round-2 `MZBuy/buyProduct` 轮换出新 token（`orig=e39e55`）。
+   - 旧逻辑无条件把 `orig=e39e55` 替换成了 `pet=7d258a`（`inj_pet=1`），并在 `NativeBuyFallback` 里因为 `origXtok == pet` 跳过了新 token，转而使用 `rw_dd_resolve_secure_token` 里仍然过期的 `[acct ams_secureToken]`（`47145c` = `sec_tok`），导致 3 次 fallback 全发过期 token（`fail=2002`）。
+2. **`NativeBuyFallback` 缺少 Anisette 请求头**：
+   - 此前 `NativeBuyFallback` 的 `hCfg` 未携带 `X-Apple-AMD*`、`X-Apple-MD*` 与 `X-Apple-I-MD*`（日志里主请求有 `amd=1 md=1`），且缺少 `origPage` / `origPageLocation` / `price=0`；现在统一复制主请求并叠加三通道 Anisette 头，同时在 `MZFinance` 按 `pre_orig -> req_xtok -> ps_pet -> sec_tok` 顺序去重轮询，并增加不带 `?guid=` / 不签名的 `MZFinance_noSig` 兜底。
+3. **`storeGuid` 重写时同步重算 `kbsync`**：
+   - 在 `hook_sess_create` 把 `bd[@"guid"]` 从 `deviceGUID` 改为 12 位 hex `storeGuid` 时，同步用 `storeGuid` 重新拉取 `bd[@"kbsync"]`，保证 `guid` 与 `kbsync` 一致。
 
 ---
 
