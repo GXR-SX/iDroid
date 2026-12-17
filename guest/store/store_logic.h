@@ -559,7 +559,8 @@ rw_fp_diag_proc_match(const char *proc)
 	       strcmp(proc, "LocalStorageFileProvider") == 0 ||
 	       strcmp(proc, "com.apple.DocumentManager.Service") == 0 ||
 	       strcmp(proc, "Files") == 0 ||
-	       strcmp(proc, "iCloudDriveFileProvider") == 0;
+	       strcmp(proc, "iCloudDriveFileProvider") == 0 ||
+	       strcmp(proc, "com.apple.CloudDocs.iCloudDriveFileProvider") == 0;
 }
 
 typedef enum {

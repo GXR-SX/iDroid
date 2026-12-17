@@ -599,6 +599,8 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         else g_iopol[scope][type].store(policy, std::memory_order_relaxed);
       } else if (a[0] == 1) {
         int32_t v = scope == 1 ? t_iopol[type] : g_iopol[scope][type].load(std::memory_order_relaxed);
+        // XNU iOS default for IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES (3) at process scope is OFF (1).
+        if (type == 3 && scope != 1 && v == 0) v = 1;
         memcpy(gp<uint8_t>(a[1]) + 8, &v, 4);
       } else {
         *out = Sys::fail(d::EINVAL_);

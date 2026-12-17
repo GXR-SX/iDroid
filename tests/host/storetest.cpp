@@ -462,6 +462,8 @@ static void test_fp_diag_proc_match() {
         "matches com.apple.DocumentManager.Service");
   check(rw_fp_diag_proc_match("Files"), "matches Files");
   check(rw_fp_diag_proc_match("iCloudDriveFileProvider"), "matches iCloudDriveFileProvider");
+  check(rw_fp_diag_proc_match("com.apple.CloudDocs.iCloudDriveFileProvider"),
+        "matches com.apple.CloudDocs.iCloudDriveFileProvider");
   check(!rw_fp_diag_proc_match("bird"), "does not match bird as fp_diag_only");
   check(!rw_fp_diag_proc_match("iCloudDriveFileProvider2"), "requires exact proc name");
   check(!rw_fp_diag_proc_match(""), "rejects empty proc name");
