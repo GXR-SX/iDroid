@@ -8187,6 +8187,9 @@ static int64_t g_last_ps_pet_ms = 0;
 static NSString *g_last_authed_orig_xtok = nil;
 static int64_t g_last_authed_orig_xtok_ms = 0;
 
+static NSData *rw_fetch_local_kbsync_for_hw(uint64_t dsid, NSString *explicitHw,
+    bool force_store_guid, char *guid_out, size_t guid_cap);
+
 static NSString *
 rw_ps_copy_recent_pet(int64_t max_age_ms)
 {
