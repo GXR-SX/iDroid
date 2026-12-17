@@ -1245,14 +1245,32 @@ struct CfgStoreSession {
 	}
 };
 
+struct CfgWipeStr {
+	std::string &s;
+	~CfgWipeStr() {
+		if (!s.empty()) {
+			mbedtls_platform_zeroize(s.data(), s.size());
+			s.clear();
+		}
+	}
+};
+
 struct CfgAuthJob {
 	std::string apple_id;
 	std::string password;
+	std::string twofa_code;
+	std::string resume_auth_url;
+	std::vector<std::pair<std::string, std::string>> seed_cookies;
+	std::unique_ptr<apple_auth::SapSession> sap;
 	uint64_t dsid_hint = 0ULL;
 	std::string storefront_hint;
 	uint64_t cred_fp = 0ULL;
 
 	~CfgAuthJob() {
+		if (!twofa_code.empty()) {
+			mbedtls_platform_zeroize(twofa_code.data(), twofa_code.size());
+			twofa_code.clear();
+		}
 		if (!password.empty()) {
 			mbedtls_platform_zeroize(password.data(), password.size());
 			password.clear();
@@ -1261,6 +1279,49 @@ struct CfgAuthJob {
 			mbedtls_platform_zeroize(apple_id.data(), apple_id.size());
 			apple_id.clear();
 		}
+		for (auto &kv : seed_cookies) {
+			if (!kv.second.empty()) {
+				mbedtls_platform_zeroize(kv.second.data(), kv.second.size());
+				kv.second.clear();
+			}
+		}
+		seed_cookies.clear();
+	}
+};
+
+struct PendingCfg2FA {
+	bool active = false;
+	uint64_t dsid_hint = 0ULL;
+	std::string apple_id;
+	std::string password;
+	std::string storefront_hint;
+	std::string auth_url;
+	std::vector<std::pair<std::string, std::string>> cookies;
+	std::unique_ptr<apple_auth::SapSession> sap;
+	int64_t created_ms = 0LL;
+
+	void wipe() {
+		active = false;
+		dsid_hint = 0ULL;
+		created_ms = 0LL;
+		if (!password.empty()) {
+			mbedtls_platform_zeroize(password.data(), password.size());
+			password.clear();
+		}
+		if (!apple_id.empty()) {
+			mbedtls_platform_zeroize(apple_id.data(), apple_id.size());
+			apple_id.clear();
+		}
+		for (auto &kv : cookies) {
+			if (!kv.second.empty()) {
+				mbedtls_platform_zeroize(kv.second.data(), kv.second.size());
+				kv.second.clear();
+			}
+		}
+		cookies.clear();
+		storefront_hint.clear();
+		auth_url.clear();
+		sap.reset();
 	}
 };
 
@@ -1280,6 +1341,7 @@ struct AnisetteState {
 	std::unique_ptr<apple_auth::Profile> store_profile;
 	std::unordered_map<uint64_t, std::unique_ptr<apple_auth::Profile>> md_profiles;
 	std::unordered_map<uint64_t, CfgStoreSession> cfg_sessions;
+	PendingCfg2FA cfg_pending_2fa;
 	uint64_t cfg_latest_dsid = 0ULL;
 	std::string cfg_bag_auth_url;
 	std::string cfg_bag_sap_cert_url;
@@ -2003,6 +2065,7 @@ struct AnisetteState {
 			kv.second.wipe();
 		}
 		cfg_sessions.clear();
+		cfg_pending_2fa.wipe();
 		cfg_latest_dsid = 0ULL;
 		cfg_last_cred_fp = 0ULL;
 		cfg_last_cred_ms = 0LL;
@@ -2190,73 +2253,84 @@ struct AnisetteState {
 				@"Accept-Language": @"en",
 			};
 
-			long stCert = 0L;
-			NSData *certPlistData = https_apple_ex2(@"GET", rw_safe_nsstr(sap_cert_url.c_str(), @""),
-			    commonHdrs, nil, &stCert, NULL, true);
-			NSData *certBytes = nil;
-			if (stCert == 200L && certPlistData.length > 0u) {
-				NSDictionary *cpl = decode_store_dict_payload(certPlistData);
-				id cv = cpl[@"sign-sap-setup-cert"];
-				if ([cv isKindOfClass:[NSData class]]) {
-					certBytes = (NSData *)cv;
-				}
-			}
-			if (!certBytes.length) {
-				fprintf(stderr, "[redwood_anisetted] cfg_auth sap cert failed http=%ld\n", stCert);
-				char obuf[48];
-				snprintf(obuf, sizeof(obuf), "sap_cert_http_%ld", stCert);
-				pthread_mutex_lock(&mu);
-				cfg_last_outcome = obuf;
-				cfg_in_flight = false;
-				cfg_in_flight_dsid = 0ULL;
-				pthread_mutex_unlock(&mu);
-				return;
-			}
+			std::unique_ptr<apple_auth::SapSession> sap = std::move(job->sap);
+			bool is_attempt1 = job->twofa_code.empty();
+			std::string aid_keep = is_attempt1 ? job->apple_id : std::string();
+			std::string pw_keep = is_attempt1 ? job->password : std::string();
+			CfgWipeStr wipe_aid_keep{aid_keep};
+			CfgWipeStr wipe_pw_keep{pw_keep};
 
-			std::unique_ptr<apple_auth::SapSession> sap;
-			try {
-				sap = std::make_unique<apple_auth::SapSession>(
-				    apple_auth::ByteView((const uint8_t *)certBytes.bytes, certBytes.length),
-				    apple_auth::SapPlatform::macos);
-				NSData *sapReqBuf = [NSData dataWithBytes:sap->request().data() length:sap->request().size()];
-				NSData *sapReqPlist = [NSPropertyListSerialization
-				    dataWithPropertyList:@{ @"sign-sap-setup-buffer": sapReqBuf }
-				                  format:NSPropertyListXMLFormat_v1_0
-				                 options:0
-				                   error:nil];
-				NSMutableDictionary *setupHdrs = [commonHdrs mutableCopy];
-				setupHdrs[@"Content-Type"] = @"application/x-plist";
-				long stSetup = 0L;
-				NSData *setupResp = https_apple_ex(@"POST", rw_safe_nsstr(sap_setup_url.c_str(), @""),
-				    setupHdrs, sapReqPlist, &stSetup, NULL);
-				NSData *replyBuf = nil;
-				if (stSetup == 200L && setupResp.length > 0u) {
-					NSDictionary *spl = decode_store_dict_payload(setupResp);
-					id rv = spl[@"sign-sap-setup-buffer"];
-					if ([rv isKindOfClass:[NSData class]]) {
-						replyBuf = (NSData *)rv;
+			if (!sap) {
+				long stCert = 0L;
+				NSData *certPlistData = https_apple_ex2(@"GET", rw_safe_nsstr(sap_cert_url.c_str(), @""),
+				    commonHdrs, nil, &stCert, NULL, true);
+				NSData *certBytes = nil;
+				if (stCert == 200L && certPlistData.length > 0u) {
+					NSDictionary *cpl = decode_store_dict_payload(certPlistData);
+					id cv = cpl[@"sign-sap-setup-cert"];
+					if ([cv isKindOfClass:[NSData class]]) {
+						certBytes = (NSData *)cv;
 					}
 				}
-				if (!replyBuf.length) {
-					fprintf(stderr, "[redwood_anisetted] cfg_auth sap setup failed http=%ld\n", stSetup);
+				if (!certBytes.length) {
+					fprintf(stderr, "[redwood_anisetted] cfg_auth sap cert failed http=%ld\n", stCert);
 					char obuf[48];
-					snprintf(obuf, sizeof(obuf), "sap_setup_http_%ld", stSetup);
+					snprintf(obuf, sizeof(obuf), "sap_cert_http_%ld", stCert);
 					pthread_mutex_lock(&mu);
+					cfg_pending_2fa.wipe();
 					cfg_last_outcome = obuf;
 					cfg_in_flight = false;
 					cfg_in_flight_dsid = 0ULL;
 					pthread_mutex_unlock(&mu);
 					return;
 				}
-				sap->finish(apple_auth::ByteView((const uint8_t *)replyBuf.bytes, replyBuf.length));
-			} catch (const std::exception &e) {
-				fprintf(stderr, "[redwood_anisetted] cfg_auth sap exception: %s\n", e.what());
-				pthread_mutex_lock(&mu);
-				cfg_last_outcome = "sap_exc";
-				cfg_in_flight = false;
-				cfg_in_flight_dsid = 0ULL;
-				pthread_mutex_unlock(&mu);
-				return;
+
+				try {
+					sap = std::make_unique<apple_auth::SapSession>(
+					    apple_auth::ByteView((const uint8_t *)certBytes.bytes, certBytes.length),
+					    apple_auth::SapPlatform::macos);
+					NSData *sapReqBuf = [NSData dataWithBytes:sap->request().data() length:sap->request().size()];
+					NSData *sapReqPlist = [NSPropertyListSerialization
+					    dataWithPropertyList:@{ @"sign-sap-setup-buffer": sapReqBuf }
+					                  format:NSPropertyListXMLFormat_v1_0
+					                 options:0
+					                   error:nil];
+					NSMutableDictionary *setupHdrs = [commonHdrs mutableCopy];
+					setupHdrs[@"Content-Type"] = @"application/x-plist";
+					long stSetup = 0L;
+					NSData *setupResp = https_apple_ex(@"POST", rw_safe_nsstr(sap_setup_url.c_str(), @""),
+					    setupHdrs, sapReqPlist, &stSetup, NULL);
+					NSData *replyBuf = nil;
+					if (stSetup == 200L && setupResp.length > 0u) {
+						NSDictionary *spl = decode_store_dict_payload(setupResp);
+						id rv = spl[@"sign-sap-setup-buffer"];
+						if ([rv isKindOfClass:[NSData class]]) {
+							replyBuf = (NSData *)rv;
+						}
+					}
+					if (!replyBuf.length) {
+						fprintf(stderr, "[redwood_anisetted] cfg_auth sap setup failed http=%ld\n", stSetup);
+						char obuf[48];
+						snprintf(obuf, sizeof(obuf), "sap_setup_http_%ld", stSetup);
+						pthread_mutex_lock(&mu);
+						cfg_pending_2fa.wipe();
+						cfg_last_outcome = obuf;
+						cfg_in_flight = false;
+						cfg_in_flight_dsid = 0ULL;
+						pthread_mutex_unlock(&mu);
+						return;
+					}
+					sap->finish(apple_auth::ByteView((const uint8_t *)replyBuf.bytes, replyBuf.length));
+				} catch (const std::exception &e) {
+					fprintf(stderr, "[redwood_anisetted] cfg_auth sap exception: %s\n", e.what());
+					pthread_mutex_lock(&mu);
+					cfg_pending_2fa.wipe();
+					cfg_last_outcome = "sap_exc";
+					cfg_in_flight = false;
+					cfg_in_flight_dsid = 0ULL;
+					pthread_mutex_unlock(&mu);
+					return;
+				}
 			}
 
 			NSMutableData *xmlMut = nil;
@@ -2265,12 +2339,14 @@ struct AnisetteState {
 				NSString *idNs = [[NSString alloc] initWithBytes:job->apple_id.data()
 				                                          length:job->apple_id.size()
 				                                        encoding:NSUTF8StringEncoding];
-				NSString *pwNs = [[NSString alloc] initWithBytes:job->password.data()
-				                                          length:job->password.size()
+				std::string combined_pw = is_attempt1 ? job->password : (job->password + job->twofa_code);
+				CfgWipeStr wipe_combined{combined_pw};
+				NSString *pwNs = [[NSString alloc] initWithBytes:combined_pw.data()
+				                                          length:combined_pw.size()
 				                                        encoding:NSUTF8StringEncoding];
 				if (idNs.length > 0u && pwNs.length > 0u) {
 					NSDictionary *payload = @{
-						@"attempt": @"1",
+						@"attempt": is_attempt1 ? @"1" : @"2",
 						@"appleId": idNs,
 						@"password": pwNs,
 						@"rmp": @"0",
@@ -2292,6 +2368,10 @@ struct AnisetteState {
 				}
 			}
 			/* Immediately wipe job credentials in RAM once serialized into xmlMut */
+			if (!job->twofa_code.empty()) {
+				mbedtls_platform_zeroize(job->twofa_code.data(), job->twofa_code.size());
+				job->twofa_code.clear();
+			}
 			if (!job->password.empty()) {
 				mbedtls_platform_zeroize(job->password.data(), job->password.size());
 				job->password.clear();
@@ -2302,6 +2382,7 @@ struct AnisetteState {
 			}
 			if (!xmlMut.length) {
 				pthread_mutex_lock(&mu);
+				cfg_pending_2fa.wipe();
 				cfg_last_outcome = "xml_fail";
 				cfg_in_flight = false;
 				cfg_in_flight_dsid = 0ULL;
@@ -2317,6 +2398,7 @@ struct AnisetteState {
 				mbedtls_platform_zeroize(xmlMut.mutableBytes, xmlMut.length);
 				fprintf(stderr, "[redwood_anisetted] cfg_auth sap sign exception: %s\n", e.what());
 				pthread_mutex_lock(&mu);
+				cfg_pending_2fa.wipe();
 				cfg_last_outcome = "sap_sign_exc";
 				cfg_in_flight = false;
 				cfg_in_flight_dsid = 0ULL;
@@ -2329,7 +2411,17 @@ struct AnisetteState {
 			    : @"143478-2,13";
 			NSMutableDictionary<NSString *, NSString *> *rootCkMap = [NSMutableDictionary dictionary];
 			NSMutableDictionary<NSString *, NSString *> *allCkMap = [NSMutableDictionary dictionary];
-			NSString *curURL = rw_safe_nsstr(auth_url.c_str(), @"");
+			for (const auto &kv : job->seed_cookies) {
+				NSString *ckN = rw_safe_nsstr(kv.first.c_str(), @"");
+				NSString *ckV = rw_safe_nsstr(kv.second.c_str(), @"");
+				if (ckN.length > 0u && ckV != nil) {
+					allCkMap[ckN] = ckV;
+				}
+			}
+			NSString *curURL = (!job->resume_auth_url.empty() &&
+			    rw_auth_configurator_redirect_allowed(job->resume_auth_url.c_str()))
+			    ? rw_safe_nsstr(job->resume_auth_url.c_str(), @"")
+			    : rw_safe_nsstr(auth_url.c_str(), @"");
 			NSData *finalBody = nil;
 			NSDictionary *finalRespHdrs = nil;
 			long finalStatus = 0L;
@@ -2484,6 +2576,7 @@ struct AnisetteState {
 						}
 						cfg_sessions[ds] = std::move(sess);
 						cfg_latest_dsid = ds;
+						cfg_pending_2fa.wipe();
 						ok_stored = true;
 						cfg_last_outcome = "ok";
 						cfg_last_cred_fp = job->cred_fp;
@@ -2511,6 +2604,28 @@ struct AnisetteState {
 							snprintf(obuf, sizeof(obuf), "rejected_st_%ld_ec_%ld", plistSt, ec);
 						}
 						outcome_tag = obuf;
+						if (need2fa && is_attempt1 && !aid_keep.empty() && !pw_keep.empty()) {
+							std::vector<std::pair<std::string, std::string>> cks;
+							for (NSString *k in allCkMap) {
+								NSString *v = allCkMap[k];
+								if (k.UTF8String != NULL && v.UTF8String != NULL) {
+									cks.emplace_back(k.UTF8String, v.UTF8String);
+								}
+							}
+							std::string resume_u = (finalURL.UTF8String != NULL) ? finalURL.UTF8String : auth_url;
+							pthread_mutex_lock(&mu);
+							cfg_pending_2fa.wipe();
+							cfg_pending_2fa.active = true;
+							cfg_pending_2fa.dsid_hint = job->dsid_hint;
+							cfg_pending_2fa.apple_id = std::move(aid_keep);
+							cfg_pending_2fa.password = std::move(pw_keep);
+							cfg_pending_2fa.storefront_hint = job->storefront_hint;
+							cfg_pending_2fa.auth_url = std::move(resume_u);
+							cfg_pending_2fa.cookies = std::move(cks);
+							cfg_pending_2fa.sap = std::move(sap);
+							cfg_pending_2fa.created_ms = rw_ani_monotonic_ms();
+							pthread_mutex_unlock(&mu);
+						}
 						fprintf(stderr, "[redwood_anisetted] cfg_auth %s dsid_hint=%llu st=%ld ec=%ld ft=%.24s\n",
 						    need2fa ? "needs_2fa" : "rejected",
 						    (unsigned long long)job->dsid_hint, plistSt, ec,
@@ -2529,6 +2644,9 @@ struct AnisetteState {
 
 			if (!ok_stored) {
 				pthread_mutex_lock(&mu);
+				if (outcome_tag != "needs_2fa") {
+					cfg_pending_2fa.wipe();
+				}
 				cfg_last_outcome = outcome_tag;
 				cfg_last_cred_fp = job->cred_fp;
 				cfg_last_cred_ms = rw_ani_monotonic_ms();
@@ -2538,6 +2656,15 @@ struct AnisetteState {
 				pthread_mutex_unlock(&mu);
 			}
 		}
+	}
+
+	static dispatch_queue_t cfg_auth_queue(void) {
+		static dispatch_queue_t q = nil;
+		static dispatch_once_t onceToken;
+		dispatch_once(&onceToken, ^{
+			q = dispatch_queue_create("dev.idroid.redwood.cfg_auth", DISPATCH_QUEUE_SERIAL);
+		});
+		return q;
 	}
 
 	int submit_cfg_auth_json(std::vector<uint8_t> &req_body, std::string &out_json) {
@@ -2597,6 +2724,16 @@ struct AnisetteState {
 			out_json = "{\"status\":\"pending\"}";
 			return 202;
 		}
+		if (dsid_hint != 0ULL) {
+			auto sit = cfg_sessions.find(dsid_hint);
+			if (sit != cfg_sessions.end() && (now_ms - sit->second.created_ms) <= 14400000LL) {
+				pthread_mutex_unlock(&mu);
+				mbedtls_platform_zeroize(password.data(), password.size());
+				mbedtls_platform_zeroize(apple_id.data(), apple_id.size());
+				out_json = "{\"status\":\"cached\"}";
+				return 200;
+			}
+		}
 		if (cfg_last_cred_fp == fp && (now_ms - cfg_last_cred_ms) < 15000LL) {
 			bool cached_ok = cfg_last_cred_ok;
 			pthread_mutex_unlock(&mu);
@@ -2605,6 +2742,7 @@ struct AnisetteState {
 			out_json = cached_ok ? "{\"status\":\"cached\"}" : "{\"status\":\"recent_fail\"}";
 			return cached_ok ? 200 : 409;
 		}
+		cfg_pending_2fa.wipe();
 		cfg_in_flight = true;
 		cfg_in_flight_dsid = dsid_hint;
 		cfg_in_flight_since_ms = now_ms;
@@ -2617,16 +2755,122 @@ struct AnisetteState {
 		job->storefront_hint = std::move(sf);
 		job->cred_fp = fp;
 
-		static dispatch_queue_t q = nil;
-		static dispatch_once_t onceToken;
-		dispatch_once(&onceToken, ^{
-			q = dispatch_queue_create("dev.idroid.redwood.cfg_auth", DISPATCH_QUEUE_SERIAL);
-		});
-		dispatch_async(q, ^{
+		dispatch_async(cfg_auth_queue(), ^{
 			this->run_cfg_auth_job(job);
 		});
 		out_json = "{\"status\":\"pending\"}";
 		return 202;
+	}
+
+	int submit_cfg_auth_2fa_json(std::vector<uint8_t> &req_body, std::string &out_json) {
+		out_json.clear();
+		if (req_body.empty() || req_body.size() > 4096u) {
+			if (!req_body.empty()) {
+				mbedtls_platform_zeroize(req_body.data(), req_body.size());
+			}
+			out_json = "{\"error\":\"invalid_body\"}";
+			return 400;
+		}
+		std::string raw_code;
+		uint64_t dsid_hint = 0ULL;
+		bool parse_ok = false;
+		@autoreleasepool {
+			NSData *d = [NSData dataWithBytes:req_body.data() length:req_body.size()];
+			id obj = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
+			if ([obj isKindOfClass:[NSDictionary class]]) {
+				NSDictionary *dict = (NSDictionary *)obj;
+				id codeObj = dict[@"code"];
+				id dsidObj = dict[@"dsid"];
+				if ([codeObj isKindOfClass:[NSString class]] && ((NSString *)codeObj).UTF8String != NULL) {
+					raw_code = ((NSString *)codeObj).UTF8String;
+				}
+				if ([dsidObj isKindOfClass:[NSNumber class]]) {
+					dsid_hint = [(NSNumber *)dsidObj unsignedLongLongValue];
+				} else if ([dsidObj isKindOfClass:[NSString class]] && ((NSString *)dsidObj).UTF8String != NULL) {
+					(void)rw_dsid_parse_strict(((NSString *)dsidObj).UTF8String, &dsid_hint);
+				}
+				parse_ok = true;
+			}
+		}
+		mbedtls_platform_zeroize(req_body.data(), req_body.size());
+
+		char code6[8] = "";
+		bool valid_code = parse_ok && rw_cfg_auth_normalize_2fa_code(raw_code.c_str(), code6, sizeof(code6));
+		if (!raw_code.empty()) {
+			mbedtls_platform_zeroize(raw_code.data(), raw_code.size());
+			raw_code.clear();
+		}
+		if (!valid_code) {
+			mbedtls_platform_zeroize(code6, sizeof(code6));
+			out_json = "{\"error\":\"invalid_2fa_code\"}";
+			return 400;
+		}
+
+		int64_t now_ms = rw_ani_monotonic_ms();
+		pthread_mutex_lock(&mu);
+		if (cfg_in_flight && (now_ms - cfg_in_flight_since_ms) < 20000LL) {
+			pthread_mutex_unlock(&mu);
+			mbedtls_platform_zeroize(code6, sizeof(code6));
+			out_json = "{\"status\":\"pending\"}";
+			return 202;
+		}
+		if (!cfg_pending_2fa.active || (now_ms - cfg_pending_2fa.created_ms) > 180000LL ||
+		    (dsid_hint != 0ULL && cfg_pending_2fa.dsid_hint != 0ULL && cfg_pending_2fa.dsid_hint != dsid_hint)) {
+			cfg_pending_2fa.wipe();
+			pthread_mutex_unlock(&mu);
+			mbedtls_platform_zeroize(code6, sizeof(code6));
+			out_json = "{\"error\":\"no_pending_2fa\"}";
+			return 404;
+		}
+		CfgAuthJob *job = new CfgAuthJob();
+		job->apple_id = std::move(cfg_pending_2fa.apple_id);
+		job->password = std::move(cfg_pending_2fa.password);
+		job->twofa_code.assign(code6, 6u);
+		job->dsid_hint = (dsid_hint != 0ULL) ? dsid_hint : cfg_pending_2fa.dsid_hint;
+		job->storefront_hint = std::move(cfg_pending_2fa.storefront_hint);
+		job->resume_auth_url = std::move(cfg_pending_2fa.auth_url);
+		job->seed_cookies = std::move(cfg_pending_2fa.cookies);
+		job->sap = std::move(cfg_pending_2fa.sap);
+		job->cred_fp = cfg_last_cred_fp;
+		cfg_pending_2fa.wipe();
+		cfg_in_flight = true;
+		cfg_in_flight_dsid = job->dsid_hint;
+		cfg_in_flight_since_ms = now_ms;
+		cfg_last_outcome = "pending_2fa";
+		pthread_mutex_unlock(&mu);
+		mbedtls_platform_zeroize(code6, sizeof(code6));
+
+		dispatch_async(cfg_auth_queue(), ^{
+			this->run_cfg_auth_job(job);
+		});
+		out_json = "{\"status\":\"pending\"}";
+		return 202;
+	}
+
+	void erase_cfg_session_json(uint64_t dsid_hint) {
+		pthread_mutex_lock(&mu);
+		if (dsid_hint != 0ULL) {
+			auto it = cfg_sessions.find(dsid_hint);
+			if (it != cfg_sessions.end()) {
+				it->second.wipe();
+				cfg_sessions.erase(it);
+			}
+			if (cfg_latest_dsid == dsid_hint) {
+				cfg_latest_dsid = 0ULL;
+			}
+		} else {
+			for (auto &kv : cfg_sessions) {
+				kv.second.wipe();
+			}
+			cfg_sessions.clear();
+			cfg_latest_dsid = 0ULL;
+		}
+		cfg_pending_2fa.wipe();
+		cfg_last_cred_fp = 0ULL;
+		cfg_last_cred_ms = 0LL;
+		cfg_last_cred_ok = false;
+		cfg_last_outcome = "erased";
+		pthread_mutex_unlock(&mu);
 	}
 
 	int get_cfg_session_json(uint64_t dsid_hint, std::string &out_json) {
@@ -2636,7 +2880,7 @@ struct AnisetteState {
 		uint64_t lookup = (dsid_hint != 0ULL) ? dsid_hint : cfg_latest_dsid;
 		auto it = (lookup != 0ULL) ? cfg_sessions.find(lookup) : cfg_sessions.end();
 		if (it != cfg_sessions.end()) {
-			if ((now_ms - it->second.created_ms) > 1800000LL) {
+			if ((now_ms - it->second.created_ms) > 14400000LL) {
 				it->second.wipe();
 				cfg_sessions.erase(it);
 			} else {
@@ -3765,6 +4009,37 @@ handle_client(int cfd)
 			std::string body;
 			int st = g_state.get_cfg_session_json(dsid, body);
 			send_http_json(cfd, st, http_reason(st), body);
+			close(cfd);
+			return;
+		}
+		if (path_is_endpoint(path, "/store/cfg_auth_2fa")) {
+			if (strcmp(method, "POST") != 0) {
+				if (!req_body.empty()) {
+					mbedtls_platform_zeroize(req_body.data(), req_body.size());
+				}
+				send_http_json(cfd, 405, "Method Not Allowed", "{\"error\":\"method_not_allowed\"}");
+				close(cfd);
+				return;
+			}
+			std::string body;
+			int st = g_state.submit_cfg_auth_2fa_json(req_body, body);
+			send_http_json(cfd, st, http_reason(st), body);
+			close(cfd);
+			return;
+		}
+		if (path_is_endpoint(path, "/store/cfg_erase")) {
+			if (strcmp(method, "POST") != 0) {
+				if (!req_body.empty()) {
+					mbedtls_platform_zeroize(req_body.data(), req_body.size());
+				}
+				send_http_json(cfd, 405, "Method Not Allowed", "{\"error\":\"method_not_allowed\"}");
+				close(cfd);
+				return;
+			}
+			uint64_t dsid = 0ULL;
+			(void)parse_query_params(path, &dsid, NULL, NULL);
+			g_state.erase_cfg_session_json(dsid);
+			send_http_json(cfd, 200, "OK", "{\"status\":\"erased\"}");
 			close(cfd);
 			return;
 		}

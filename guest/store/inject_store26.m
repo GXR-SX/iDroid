@@ -12092,11 +12092,85 @@ rw_adjust_kc_dict(CFDictionaryRef dict)
 	return copy;
 }
 
+static uint32_t g_kc_icloud_fail_logs = 0u;
+
+static bool
+rw_is_icloud_kc_diag_proc(void)
+{
+	return g_is_cloudd || g_is_cdpd ||
+	    strcmp(g_proc, "bird") == 0 ||
+	    strcmp(g_proc, "ProtectedCloudKeySyncing") == 0 ||
+	    strcmp(g_proc, "com.apple.sbd") == 0;
+}
+
+static const char *
+rw_cf_dict_str_utf8(CFDictionaryRef dict, const void *key, const char *fallback)
+{
+	if (dict == NULL || key == NULL) {
+		return fallback;
+	}
+	CFTypeRef val = CFDictionaryGetValue(dict, key);
+	if (val != NULL && CFGetTypeID(val) == CFStringGetTypeID()) {
+		const char *s = [(__bridge NSString *)val UTF8String];
+		if (s != NULL && s[0] != '\0') {
+			return s;
+		}
+	}
+	return fallback;
+}
+
+static void
+rw_log_kc_icloud_fail(const char *op, OSStatus st, CFDictionaryRef orig, CFErrorRef err)
+{
+	if (!rw_is_icloud_kc_diag_proc()) {
+		return;
+	}
+	if (__atomic_fetch_add(&g_kc_icloud_fail_logs, 1u, __ATOMIC_RELAXED) >= 16u) {
+		return;
+	}
+	@autoreleasepool {
+		const char *cls = rw_cf_dict_str_utf8(orig, kSecClass, "none");
+		const char *svc = rw_cf_dict_str_utf8(orig, kSecAttrService, "none");
+		const char *agrp = rw_cf_dict_str_utf8(orig, kSecAttrAccessGroup, "none");
+		const char *acc = rw_cf_dict_str_utf8(orig, kSecAttrAccessible, "none");
+		int hasAC = (orig != NULL && CFDictionaryGetValue(orig, kSecAttrAccessControl) != NULL) ? 1 : 0;
+		int syncVal = -1;
+		if (orig != NULL) {
+			CFTypeRef syncRef = CFDictionaryGetValue(orig, kSecAttrSynchronizable);
+			if (syncRef != NULL) {
+				if (CFGetTypeID(syncRef) == CFBooleanGetTypeID()) {
+					syncVal = CFBooleanGetValue((CFBooleanRef)syncRef) ? 1 : 0;
+				} else if (CFGetTypeID(syncRef) == CFStringGetTypeID()) {
+					syncVal = 2;
+				}
+			}
+		}
+		long errCode = 0L;
+		const char *errDom = "none";
+		if (err != NULL) {
+			errCode = (long)CFErrorGetCode(err);
+			CFStringRef domRef = CFErrorGetDomain(err);
+			if (domRef != NULL && CFGetTypeID(domRef) == CFStringGetTypeID()) {
+				const char *ds = [(__bridge NSString *)domRef UTF8String];
+				if (ds != NULL && ds[0] != '\0') {
+					errDom = ds;
+				}
+			}
+		}
+		rw_log("redwood_store[%s]: kc_fail op=%s st=%d err=%ld dom=%.48s cls=%.24s svc=%.48s agrp=%.48s acc=%.32s ac=%d sync=%d\n",
+		    g_proc, op ?: "?", (int)st, errCode, errDom, cls, svc, agrp, acc, hasAC, syncVal);
+	}
+}
+
 static OSStatus
 hook_SecItemAdd(CFDictionaryRef attrs, CFTypeRef *result)
 {
 	if (!g_needs_kc_compat || t_in_sec_item > 0) {
-		return SecItemAdd(attrs, result);
+		OSStatus st = SecItemAdd(attrs, result);
+		if (t_in_sec_item == 0 && st != errSecSuccess && st != errSecDuplicateItem && st != errSecItemNotFound) {
+			rw_log_kc_icloud_fail("SecItemAdd", st, attrs, NULL);
+		}
+		return st;
 	}
 	t_in_sec_item++;
 	CFDictionaryRef adj = rw_adjust_kc_dict(attrs);
@@ -12108,6 +12182,9 @@ hook_SecItemAdd(CFDictionaryRef attrs, CFTypeRef *result)
 		st = SecItemAdd(attrs, result);
 	}
 	t_in_sec_item--;
+	if (st != errSecSuccess && st != errSecDuplicateItem && st != errSecItemNotFound) {
+		rw_log_kc_icloud_fail("SecItemAdd", st, attrs, NULL);
+	}
 	return st;
 }
 
@@ -12115,7 +12192,11 @@ static OSStatus
 hook_SecItemUpdate(CFDictionaryRef query, CFDictionaryRef attrs)
 {
 	if (!g_needs_kc_compat || t_in_sec_item > 0) {
-		return SecItemUpdate(query, attrs);
+		OSStatus st = SecItemUpdate(query, attrs);
+		if (t_in_sec_item == 0 && st != errSecSuccess && st != errSecDuplicateItem && st != errSecItemNotFound) {
+			rw_log_kc_icloud_fail("SecItemUpdate", st, query != NULL ? query : attrs, NULL);
+		}
+		return st;
 	}
 	t_in_sec_item++;
 	CFDictionaryRef adj = rw_adjust_kc_dict(attrs);
@@ -12127,22 +12208,40 @@ hook_SecItemUpdate(CFDictionaryRef query, CFDictionaryRef attrs)
 		st = SecItemUpdate(query, attrs);
 	}
 	t_in_sec_item--;
+	if (st != errSecSuccess && st != errSecDuplicateItem && st != errSecItemNotFound) {
+		rw_log_kc_icloud_fail("SecItemUpdate", st, query != NULL ? query : attrs, NULL);
+	}
 	return st;
 }
 
 static SecKeyRef
 hook_SecKeyCreateRandomKey(CFDictionaryRef params, CFErrorRef *error)
 {
+	CFErrorRef localErr = NULL;
+	CFErrorRef *errPtr = (error != NULL) ? error : &localErr;
 	if (!g_needs_kc_compat || t_in_sec_item > 0) {
-		return SecKeyCreateRandomKey(params, error);
+		SecKeyRef res = SecKeyCreateRandomKey(params, errPtr);
+		if (t_in_sec_item == 0 && res == NULL) {
+			rw_log_kc_icloud_fail("SecKeyCreateRandomKey", 0, params, *errPtr);
+		}
+		if (error == NULL && localErr != NULL) {
+			CFRelease(localErr);
+		}
+		return res;
 	}
 	t_in_sec_item++;
 	CFDictionaryRef adj = rw_adjust_kc_dict(params);
-	SecKeyRef res = SecKeyCreateRandomKey(adj != NULL ? adj : params, error);
+	SecKeyRef res = SecKeyCreateRandomKey(adj != NULL ? adj : params, errPtr);
 	if (adj != NULL) {
 		CFRelease(adj);
 	}
 	t_in_sec_item--;
+	if (res == NULL) {
+		rw_log_kc_icloud_fail("SecKeyCreateRandomKey", 0, params, *errPtr);
+	}
+	if (error == NULL && localErr != NULL) {
+		CFRelease(localErr);
+	}
 	return res;
 }
 
@@ -18606,6 +18705,192 @@ rw_dd_plist_val_truthy(id val)
 	return false;
 }
 
+static pthread_mutex_t g_cfg_2fa_prompt_mu = PTHREAD_MUTEX_INITIALIZER;
+static int64_t g_cfg_2fa_last_prompt_ms = 0LL;
+static uint64_t g_cfg_2fa_last_dsid = 0ULL;
+
+static void
+rw_zero_buf(void *p, size_t n)
+{
+	if (p == NULL) {
+		return;
+	}
+	volatile unsigned char *vp = (volatile unsigned char *)p;
+	while (n-- > 0u) {
+		*vp++ = 0u;
+	}
+}
+
+static int64_t
+rw_2fa_mono_ms(void)
+{
+	struct timespec ts;
+	if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+		return (int64_t)ts.tv_sec * 1000LL + (int64_t)ts.tv_nsec / 1000000LL;
+	}
+	return 0LL;
+}
+
+static NSString *
+rw_cf_notif_key(const char *sym_name, NSString *fallback)
+{
+	void *p = (sym_name != NULL) ? dlsym(RTLD_DEFAULT, sym_name) : NULL;
+	if (p != NULL) {
+		CFStringRef s = *(CFStringRef *)p;
+		if (s != NULL && CFGetTypeID(s) == CFStringGetTypeID()) {
+			return (__bridge NSString *)s;
+		}
+	}
+	return fallback;
+}
+
+static bool
+rw_prompt_cfg_2fa_code(uint64_t dsid, char *out6, size_t out_cap)
+{
+	if (out6 == NULL || out_cap < 7u) {
+		return false;
+	}
+	out6[0] = '\0';
+
+	typedef CFTypeRef (*rw_cf_notif_create_fn)(CFAllocatorRef, CFTimeInterval, CFOptionFlags, SInt32 *, CFDictionaryRef);
+	typedef SInt32 (*rw_cf_notif_recv_fn)(CFTypeRef, CFTimeInterval, CFOptionFlags *);
+	typedef CFStringRef (*rw_cf_notif_val_fn)(CFTypeRef, CFStringRef, CFIndex);
+
+	rw_cf_notif_create_fn fn_create = (rw_cf_notif_create_fn)dlsym(RTLD_DEFAULT, "CFUserNotificationCreate");
+	rw_cf_notif_recv_fn fn_recv = (rw_cf_notif_recv_fn)dlsym(RTLD_DEFAULT, "CFUserNotificationReceiveResponse");
+	rw_cf_notif_val_fn fn_val = (rw_cf_notif_val_fn)dlsym(RTLD_DEFAULT, "CFUserNotificationGetResponseValue");
+	if (fn_create == NULL || fn_recv == NULL || fn_val == NULL) {
+		rw_log("redwood_store[appstored]: NativeBuyFallback cfg_2fa_prompt unavailable (missing CFUserNotification symbols)\n");
+		return false;
+	}
+
+	pthread_mutex_lock(&g_cfg_2fa_prompt_mu);
+	int64_t now_ms = rw_2fa_mono_ms();
+	if (g_cfg_2fa_last_prompt_ms > 0LL && now_ms >= g_cfg_2fa_last_prompt_ms &&
+	    (now_ms - g_cfg_2fa_last_prompt_ms) < 15000LL && g_cfg_2fa_last_dsid == dsid) {
+		pthread_mutex_unlock(&g_cfg_2fa_prompt_mu);
+		rw_log("redwood_store[appstored]: NativeBuyFallback cfg_2fa_prompt skipped (cooldown dsid=%llu)\n",
+		    (unsigned long long)dsid);
+		return false;
+	}
+
+	bool ok = false;
+	SInt32 createErr = 0;
+	SInt32 recvSt = -1;
+	CFOptionFlags respFlags = 0u;
+	char tmp6[8] = "";
+
+	@autoreleasepool {
+		NSString *kHdr = rw_cf_notif_key("kCFUserNotificationAlertHeaderKey", @"AlertHeader");
+		NSString *kMsg = rw_cf_notif_key("kCFUserNotificationAlertMessageKey", @"AlertMessage");
+		NSString *kDefBtn = rw_cf_notif_key("kCFUserNotificationDefaultButtonTitleKey", @"DefaultButtonTitle");
+		NSString *kAltBtn = rw_cf_notif_key("kCFUserNotificationAlternateButtonTitleKey", @"AlternateButtonTitle");
+		NSString *kTxtTitles = rw_cf_notif_key("kCFUserNotificationTextFieldTitlesKey", @"TextFieldTitles");
+		NSString *kTxtVals = rw_cf_notif_key("kCFUserNotificationTextFieldValuesKey", @"TextFieldValues");
+
+		NSString *msg = [NSString stringWithFormat:@"请输入 6 位验证码以完成 App Store 验证 (DSID %llu)：",
+		    (unsigned long long)dsid];
+		NSDictionary *opts = @{
+			kHdr: @"Apple ID 双重认证",
+			kMsg: msg,
+			kDefBtn: @"确认",
+			kAltBtn: @"取消",
+			kTxtTitles: @[@"6 位验证码"],
+			kTxtVals: @[@""],
+		};
+
+		CFTypeRef notif = fn_create(kCFAllocatorDefault, 90.0, 3u, &createErr, (__bridge CFDictionaryRef)opts);
+		if (notif != NULL) {
+			recvSt = fn_recv(notif, 90.0, &respFlags);
+			if (recvSt == 0 && (respFlags & 0x3u) == 0u) {
+				CFStringRef val = fn_val(notif, (__bridge CFStringRef)kTxtVals, 0);
+				if (val != NULL && CFGetTypeID(val) == CFStringGetTypeID()) {
+					const char *u8 = [(__bridge NSString *)val UTF8String];
+					if (rw_cfg_auth_normalize_2fa_code(u8, tmp6, sizeof(tmp6))) {
+						memcpy(out6, tmp6, 7u);
+						ok = true;
+					}
+				}
+			}
+			CFRelease(notif);
+		}
+	}
+	rw_zero_buf(tmp6, sizeof(tmp6));
+
+	g_cfg_2fa_last_prompt_ms = rw_2fa_mono_ms();
+	g_cfg_2fa_last_dsid = dsid;
+	pthread_mutex_unlock(&g_cfg_2fa_prompt_mu);
+
+	rw_log("redwood_store[appstored]: NativeBuyFallback cfg_2fa_prompt dsid=%llu cerr=%d recv=%d btn=%lu valid=%d\n",
+	    (unsigned long long)dsid, (int)createErr, (int)recvSt, (unsigned long)(respFlags & 0x3u), ok ? 1 : 0);
+	return ok;
+}
+
+static long
+rw_poll_cfg_session(uint64_t dsid, int max_polls, NSString **outReason, NSString **outTok,
+    NSString **outCookie, NSString **outGuid, NSString **outBuyURL, NSString **outSf)
+{
+	long cfgSessionHttp = 0L;
+	NSString *reason = @"none";
+	NSString *aniBase = rw_anisette_configured_url();
+	if (aniBase != nil && rw_anisette_is_loopback_url(aniBase.UTF8String)) {
+		NSString *cfgPath = [NSString stringWithFormat:@"/store/cfg_session?dsid=%llu",
+		    (unsigned long long)dsid];
+		for (int poll = 0; poll < max_polls; poll++) {
+			long cst = 0L;
+			NSData *cresp = rw_anisette_loopback_req(@"GET", cfgPath, nil, nil, &cst);
+			cfgSessionHttp = cst;
+			id cobj = (cresp.length > 0u)
+			    ? [NSJSONSerialization JSONObjectWithData:cresp options:0 error:nil] : nil;
+			if ([cobj isKindOfClass:[NSDictionary class]]) {
+				NSDictionary *cd = (NSDictionary *)cobj;
+				id rsnV = cd[@"reason"];
+				if ([rsnV isKindOfClass:[NSString class]] && [(NSString *)rsnV length] > 0u &&
+				    rw_dd_header_value_safe([(NSString *)rsnV UTF8String], 64u)) {
+					reason = (NSString *)rsnV;
+				}
+				if (cst == 200L) {
+					id tokV = cd[@"passwordToken"];
+					id ckV = cd[@"cookie"];
+					id gV = cd[@"guid"];
+					id puV = cd[@"purchase_url"];
+					id sfV = cd[@"storefront"];
+					if (outTok != NULL && [tokV isKindOfClass:[NSString class]] &&
+					    rw_dd_header_value_safe([(NSString *)tokV UTF8String], 4096u)) {
+						*outTok = (NSString *)tokV;
+					}
+					if (outCookie != NULL && [ckV isKindOfClass:[NSString class]] &&
+					    rw_dd_header_value_safe([(NSString *)ckV UTF8String], 65536u)) {
+						*outCookie = (NSString *)ckV;
+					}
+					if (outGuid != NULL && [gV isKindOfClass:[NSString class]] && [(NSString *)gV length] == 12u) {
+						*outGuid = (NSString *)gV;
+					}
+					if (outBuyURL != NULL && [puV isKindOfClass:[NSString class]]) {
+						NSURL *pu = [NSURL URLWithString:(NSString *)puV];
+						if (pu != nil && pu.host.UTF8String != NULL &&
+						    rw_auth_is_buy_host_ci(pu.host.UTF8String)) {
+							*outBuyURL = (NSString *)puV;
+						}
+					}
+					if (outSf != NULL && [sfV isKindOfClass:[NSString class]] &&
+					    rw_dd_header_value_safe([(NSString *)sfV UTF8String], 64u)) {
+						*outSf = (NSString *)sfV;
+					}
+				}
+			}
+			if (cst == 200L || cst != 202L) {
+				break;
+			}
+			usleep(150000);
+		}
+	}
+	if (outReason != NULL) {
+		*outReason = reason;
+	}
+	return cfgSessionHttp;
+}
+
 static id
 rw_dd_maybe_rewrite_native_buy_dialog(id data, id task, NSURL *fallbackURL, bool want_mutable)
 {
@@ -18820,65 +19105,42 @@ rw_dd_maybe_rewrite_native_buy_dialog(id data, id task, NSURL *fallbackURL, bool
 	NSString *cfgCs0Guid = nil;
 	NSString *cfgCs0BuyURL = nil;
 	NSString *cfgCs0Sf = nil;
-	long cfgSessionHttp = 0L;
 	NSString *cfgSessionReason = @"none";
-	{
-		NSString *aniBase = rw_anisette_configured_url();
-		if (aniBase != nil && rw_anisette_is_loopback_url(aniBase.UTF8String)) {
-			NSString *cfgPath = [NSString stringWithFormat:@"/store/cfg_session?dsid=%llu",
-			    (unsigned long long)dsid];
-			for (int poll = 0; poll < 60; poll++) {
-				long cst = 0L;
-				NSData *cresp = rw_anisette_loopback_req(@"GET", cfgPath, nil, nil, &cst);
-				cfgSessionHttp = cst;
-				id cobj = (cresp.length > 0u)
-				    ? [NSJSONSerialization JSONObjectWithData:cresp options:0 error:nil] : nil;
-				if ([cobj isKindOfClass:[NSDictionary class]]) {
-					NSDictionary *cd = (NSDictionary *)cobj;
-					id rsnV = cd[@"reason"];
-					if ([rsnV isKindOfClass:[NSString class]] && [(NSString *)rsnV length] > 0u &&
-					    rw_dd_header_value_safe([(NSString *)rsnV UTF8String], 64u)) {
-						cfgSessionReason = (NSString *)rsnV;
-					}
-					if (cst == 200L) {
-						id tokV = cd[@"passwordToken"];
-						id ckV = cd[@"cookie"];
-						id gV = cd[@"guid"];
-						id puV = cd[@"purchase_url"];
-						id sfV = cd[@"storefront"];
-						if ([tokV isKindOfClass:[NSString class]] &&
-						    rw_dd_header_value_safe([(NSString *)tokV UTF8String], 4096u)) {
-							cfgCs0Tok = (NSString *)tokV;
-						}
-						if ([ckV isKindOfClass:[NSString class]] &&
-						    rw_dd_header_value_safe([(NSString *)ckV UTF8String], 65536u)) {
-							cfgCs0Cookie = (NSString *)ckV;
-						}
-						if ([gV isKindOfClass:[NSString class]] && [(NSString *)gV length] == 12u) {
-							cfgCs0Guid = (NSString *)gV;
-						}
-						if ([puV isKindOfClass:[NSString class]]) {
-							NSURL *pu = [NSURL URLWithString:(NSString *)puV];
-							if (pu != nil && pu.host.UTF8String != NULL &&
-							    rw_auth_is_buy_host_ci(pu.host.UTF8String)) {
-								cfgCs0BuyURL = (NSString *)puV;
-							}
-						}
-						if ([sfV isKindOfClass:[NSString class]] &&
-						    rw_dd_header_value_safe([(NSString *)sfV UTF8String], 64u)) {
-							cfgCs0Sf = (NSString *)sfV;
-						}
-					}
+	long cfgSessionHttp = rw_poll_cfg_session(dsid, 60, &cfgSessionReason,
+	    &cfgCs0Tok, &cfgCs0Cookie, &cfgCs0Guid, &cfgCs0BuyURL, &cfgCs0Sf);
+	rw_log("redwood_store[appstored]: NativeBuyFallback cfg_session dsid=%llu http=%ld reason=%.48s has_tok=%d ck=%d\n",
+	    (unsigned long long)dsid, cfgSessionHttp, cfgSessionReason.UTF8String ?: "none",
+	    cfgCs0Tok.length > 0u ? 1 : 0, cfgCs0Cookie.length > 0u ? 1 : 0);
+	if (cfgSessionHttp == 404L && [cfgSessionReason isEqualToString:@"needs_2fa"]) {
+		char code6[8] = "";
+		if (rw_prompt_cfg_2fa_code(dsid, code6, sizeof(code6))) {
+			char json2fa[128] = "";
+			int jn = snprintf(json2fa, sizeof(json2fa), "{\"dsid\":%llu,\"code\":\"%s\"}",
+			    (unsigned long long)dsid, code6);
+			rw_zero_buf(code6, sizeof(code6));
+			NSData *req2fa = (jn > 0 && (size_t)jn < sizeof(json2fa))
+			    ? [NSData dataWithBytes:json2fa length:(size_t)jn] : nil;
+			rw_zero_buf(json2fa, sizeof(json2fa));
+			if (req2fa != nil) {
+				long st2fa = 0L;
+				(void)rw_anisette_loopback_req(@"POST", @"/store/cfg_auth_2fa",
+				    @"application/json", req2fa, &st2fa);
+				rw_log("redwood_store[appstored]: NativeBuyFallback cfg_2fa_submit dsid=%llu http=%ld\n",
+				    (unsigned long long)dsid, st2fa);
+				if (st2fa == 202L || st2fa == 200L) {
+					cfgSessionHttp = rw_poll_cfg_session(dsid, 60, &cfgSessionReason,
+					    &cfgCs0Tok, &cfgCs0Cookie, &cfgCs0Guid, &cfgCs0BuyURL, &cfgCs0Sf);
+					rw_log("redwood_store[appstored]: NativeBuyFallback cfg_session_after_2fa dsid=%llu http=%ld reason=%.48s has_tok=%d ck=%d\n",
+					    (unsigned long long)dsid, cfgSessionHttp, cfgSessionReason.UTF8String ?: "none",
+					    cfgCs0Tok.length > 0u ? 1 : 0, cfgCs0Cookie.length > 0u ? 1 : 0);
 				}
-				if (cst == 200L || cst != 202L) {
-					break;
-				}
-				usleep(150000);
 			}
+		} else {
+			rw_zero_buf(code6, sizeof(code6));
+			/* Another concurrent thread may have just finished 2FA during cooldown: re-check once */
+			cfgSessionHttp = rw_poll_cfg_session(dsid, 10, &cfgSessionReason,
+			    &cfgCs0Tok, &cfgCs0Cookie, &cfgCs0Guid, &cfgCs0BuyURL, &cfgCs0Sf);
 		}
-		rw_log("redwood_store[appstored]: NativeBuyFallback cfg_session dsid=%llu http=%ld reason=%.48s has_tok=%d ck=%d\n",
-		    (unsigned long long)dsid, cfgSessionHttp, cfgSessionReason.UTF8String ?: "none",
-		    cfgCs0Tok.length > 0u ? 1 : 0, cfgCs0Cookie.length > 0u ? 1 : 0);
 	}
 
 	NSString *preOrig = rw_ps_copy_recent_authed_orig_xtok(120000LL);
@@ -19192,6 +19454,14 @@ rw_dd_maybe_rewrite_native_buy_dialog(id data, id task, NSURL *fallbackURL, bool
 			winResp = rCs0;
 		} else if (rw_dd_fallback_license_acquired(stCs0, diagCs0.plist_status, diagCs0.jingle_doc_type)) {
 			winResp = fetchSongsAfterLicense(hCs0, cs0Guid, cs0Kb, cs0Serial, "cfg_cs0");
+		} else if (diagCs0.plist_status == 2002L || diagCs0.plist_status == 2042L ||
+		    strcmp(diagCs0.fail, "2002") == 0 || strcmp(diagCs0.fail, "2042") == 0) {
+			long stErase = 0L;
+			NSString *erasePath = [NSString stringWithFormat:@"/store/cfg_erase?dsid=%llu",
+			    (unsigned long long)dsid];
+			(void)rw_anisette_loopback_req(@"POST", erasePath, nil, nil, &stErase);
+			rw_log("redwood_store[appstored]: NativeBuyFallback cfg_session erased stale session dsid=%llu st=%ld http=%ld\n",
+			    (unsigned long long)dsid, diagCs0.plist_status, stErase);
 		}
 	}
 

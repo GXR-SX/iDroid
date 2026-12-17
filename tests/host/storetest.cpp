@@ -854,6 +854,18 @@ static void test_bag_payload_extraction_and_urls() {
         "non-apple URL rejected for bag redirect");
   check(!rw_store_url_is_apple_https("http://init.itunes.apple.com/bag.xml"),
         "plaintext HTTP URL rejected");
+
+  char c2fa[8] = "";
+  check(rw_cfg_auth_normalize_2fa_code("123 456", c2fa, sizeof(c2fa)) && strcmp(c2fa, "123456") == 0,
+        "2FA normalizer strips spaces");
+  check(rw_cfg_auth_normalize_2fa_code("123-456\n", c2fa, sizeof(c2fa)) && strcmp(c2fa, "123456") == 0,
+        "2FA normalizer strips hyphens and newlines");
+  check(!rw_cfg_auth_normalize_2fa_code("12345", c2fa, sizeof(c2fa)),
+        "2FA normalizer rejects 5 digits");
+  check(!rw_cfg_auth_normalize_2fa_code("1234567", c2fa, sizeof(c2fa)),
+        "2FA normalizer rejects 7 digits");
+  check(!rw_cfg_auth_normalize_2fa_code("12ab56", c2fa, sizeof(c2fa)),
+        "2FA normalizer rejects non-digits");
 }
 
 int main() {

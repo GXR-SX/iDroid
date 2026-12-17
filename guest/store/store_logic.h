@@ -1401,6 +1401,39 @@ rw_store_url_is_apple_https(const char *url)
 	return rw_store_str_eq_ci(host + (hlen - slen), k_suf);
 }
 
+static inline bool
+rw_cfg_auth_normalize_2fa_code(const char *raw, char *out, size_t cap)
+{
+	if (out != NULL && cap > 0u) {
+		out[0] = '\0';
+	}
+	if (raw == NULL || out == NULL || cap < 7u) {
+		return false;
+	}
+	size_t n = 0u;
+	for (const char *p = raw; *p != '\0'; p++) {
+		unsigned char c = (unsigned char)*p;
+		if (c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '-') {
+			continue;
+		}
+		if (c < '0' || c > '9') {
+			out[0] = '\0';
+			return false;
+		}
+		if (n >= 6u) {
+			out[0] = '\0';
+			return false;
+		}
+		out[n++] = (char)c;
+	}
+	if (n != 6u) {
+		out[0] = '\0';
+		return false;
+	}
+	out[6] = '\0';
+	return true;
+}
+
 #ifdef __cplusplus
 }
 #endif
