@@ -24,11 +24,13 @@
 #import <Foundation/Foundation.h>
 #include <dispatch/dispatch.h>
 #include <apple_auth/core.hpp>
+#include <apple_auth/srp.hpp>
 #include <apple_auth/store_core.hpp>
 #include <mbedtls/platform_util.h>
 #include "redwood_anisette_util.h"
 #include "store_logic.h"
 
+#include <algorithm>
 #include <arpa/inet.h>
 #include <dirent.h>
 #include <dlfcn.h>
@@ -40,6 +42,7 @@
 #include <pthread.h>
 #include <signal.h>
 #include <spawn.h>
+#include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -1255,12 +1258,208 @@ struct CfgWipeStr {
 	}
 };
 
+static void __attribute__((format(printf, 1, 2)))
+rw_ani_diag_log(const char *fmt, ...)
+{
+	char buf[1024];
+	va_list ap;
+	va_start(ap, fmt);
+	int n = vsnprintf(buf, sizeof(buf) - 1u, fmt, ap);
+	va_end(ap);
+	if (n <= 0) {
+		return;
+	}
+	size_t len = ((size_t)n < sizeof(buf) - 1u) ? (size_t)n : (sizeof(buf) - 2u);
+	if (buf[len - 1u] != '\n') {
+		buf[len++] = '\n';
+	}
+	buf[len] = '\0';
+	fwrite(buf, 1u, len, stderr);
+	int fd = open("/private/var/tmp/appstore_diag.log",
+	    O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0666);
+	if (fd >= 0) {
+		(void)fchmod(fd, 0666);
+		size_t off = 0u;
+		while (off < len) {
+			ssize_t w = write(fd, buf + off, len - off);
+			if (w < 0 && errno == EINTR) continue;
+			if (w <= 0) break;
+			off += (size_t)w;
+		}
+		close(fd);
+	}
+}
+
+struct CfgCookie {
+	std::string name;
+	std::string value;
+	std::string domain;
+	std::string path;
+	bool host_only = true;
+	time_t expires = 0;
+
+	void wipe() {
+		if (!value.empty()) {
+			mbedtls_platform_zeroize(value.data(), value.size());
+			value.clear();
+		}
+	}
+};
+
+static std::string
+rw_cfg_sanitize_body_snippet(NSData *body)
+{
+	if (body.length == 0u) {
+		return "empty";
+	}
+	const uint8_t *p = (const uint8_t *)body.bytes;
+	size_t n = body.length;
+	std::string out;
+	out.reserve(128u);
+	unsigned digits_run = 0u;
+	for (size_t i = 0u; i < n && out.size() < 120u; i++) {
+		unsigned char c = p[i];
+		if (c == '\r' || c == '\n' || c == '\t') {
+			c = ' ';
+		} else if (c < 0x20u || c >= 0x7fu) {
+			continue;
+		}
+		if (c >= '0' && c <= '9') {
+			digits_run++;
+			if (digits_run > 5u) {
+				continue;
+			}
+		} else {
+			digits_run = 0u;
+		}
+		if (c == '"') c = '\'';
+		out.push_back((char)c);
+	}
+	return out.empty() ? "binary" : out;
+}
+
+static bool
+rw_cfg_is_apple_cookie_domain(const char *domain)
+{
+	if (domain == NULL || domain[0] == '\0') {
+		return false;
+	}
+	const char *d = (domain[0] == '.') ? (domain + 1) : domain;
+	if (rw_store_str_eq_ci(d, "apple.com")) {
+		return true;
+	}
+	size_t len = strlen(d);
+	static const char kSuf[] = ".apple.com";
+	size_t slen = sizeof(kSuf) - 1u;
+	return len > slen && rw_store_str_eq_ci(d + (len - slen), kSuf);
+}
+
+static void
+rw_cfg_cookies_update(std::vector<CfgCookie> &jar, NSDictionary *respHdrs, NSURL *url)
+{
+	if (respHdrs == nil || url == nil || url.host.UTF8String == NULL) {
+		return;
+	}
+	NSArray<NSHTTPCookie *> *cks = [NSHTTPCookie cookiesWithResponseHeaderFields:respHdrs forURL:url];
+	if (cks.count == 0u) {
+		return;
+	}
+	time_t now = time(NULL);
+	const char *reqHost = url.host.UTF8String;
+	for (NSHTTPCookie *c in cks) {
+		if (!c.name.length || c.name.UTF8String == NULL || c.value == nil || c.value.UTF8String == NULL) {
+			continue;
+		}
+		std::string nm = c.name.UTF8String;
+		std::string val = c.value.UTF8String;
+		std::string dom = (c.domain.length > 0u && c.domain.UTF8String != NULL)
+		    ? c.domain.lowercaseString.UTF8String : reqHost;
+		std::string pth = (c.path.length > 0u && c.path.UTF8String != NULL)
+		    ? c.path.UTF8String : "/";
+		bool host_only = !dom.empty() && dom[0] != '.';
+		if (!rw_cfg_is_apple_cookie_domain(dom.c_str()) ||
+		    !rw_cfg_cookie_domain_matches(reqHost, dom.c_str(), host_only)) {
+			if (!val.empty()) mbedtls_platform_zeroize(val.data(), val.size());
+			continue;
+		}
+		time_t exp = 0;
+		bool expired = false;
+		if (!c.isSessionOnly && c.expiresDate != nil) {
+			double ts = [c.expiresDate timeIntervalSince1970];
+			exp = (ts > 1.0) ? (time_t)ts : 1;
+			if (exp <= now) {
+				expired = true;
+			}
+		}
+		for (auto it = jar.begin(); it != jar.end(); ) {
+			if (it->name == nm && it->domain == dom && it->path == pth) {
+				it->wipe();
+				it = jar.erase(it);
+			} else {
+				++it;
+			}
+		}
+		if (expired || jar.size() >= 256u) {
+			if (!val.empty()) mbedtls_platform_zeroize(val.data(), val.size());
+			continue;
+		}
+		CfgCookie ck;
+		ck.name = std::move(nm);
+		ck.value = std::move(val);
+		ck.domain = std::move(dom);
+		ck.path = std::move(pth);
+		ck.host_only = host_only;
+		ck.expires = exp;
+		jar.push_back(std::move(ck));
+	}
+}
+
+static NSString *
+rw_cfg_cookie_header(const std::vector<CfgCookie> &jar, NSURL *url, std::string *names_out = NULL)
+{
+	if (names_out != NULL) {
+		names_out->clear();
+	}
+	if (jar.empty() || url == nil || url.host.UTF8String == NULL) {
+		return nil;
+	}
+	const char *host = url.host.UTF8String;
+	const char *path = (url.path.length > 0u && url.path.UTF8String != NULL) ? url.path.UTF8String : "/";
+	time_t now = time(NULL);
+	std::vector<const CfgCookie *> matches;
+	for (const auto &ck : jar) {
+		if (ck.expires != 0 && ck.expires <= now) {
+			continue;
+		}
+		if (rw_cfg_cookie_domain_matches(host, ck.domain.c_str(), ck.host_only) &&
+		    rw_cfg_cookie_path_matches(path, ck.path.c_str())) {
+			matches.push_back(&ck);
+		}
+	}
+	if (matches.empty()) {
+		return nil;
+	}
+	std::stable_sort(matches.begin(), matches.end(), [](const CfgCookie *a, const CfgCookie *b) {
+		return a->path.size() > b->path.size();
+	});
+	NSMutableString *hdr = [NSMutableString string];
+	for (const CfgCookie *ck : matches) {
+		if (hdr.length > 0u) [hdr appendString:@"; "];
+		[hdr appendFormat:@"%s=%s", ck->name.c_str(), ck->value.c_str()];
+		if (names_out != NULL) {
+			if (!names_out->empty()) names_out->push_back(',');
+			*names_out += ck->name;
+		}
+	}
+	return hdr.length > 0u ? hdr : nil;
+}
+
 struct CfgAuthJob {
 	std::string apple_id;
 	std::string password;
 	std::string twofa_code;
 	std::string resume_auth_url;
-	std::vector<std::pair<std::string, std::string>> seed_cookies;
+	std::vector<CfgCookie> seed_cookies;
 	std::unique_ptr<apple_auth::SapSession> sap;
 	uint64_t dsid_hint = 0ULL;
 	std::string storefront_hint;
@@ -1279,11 +1478,8 @@ struct CfgAuthJob {
 			mbedtls_platform_zeroize(apple_id.data(), apple_id.size());
 			apple_id.clear();
 		}
-		for (auto &kv : seed_cookies) {
-			if (!kv.second.empty()) {
-				mbedtls_platform_zeroize(kv.second.data(), kv.second.size());
-				kv.second.clear();
-			}
+		for (auto &ck : seed_cookies) {
+			ck.wipe();
 		}
 		seed_cookies.clear();
 	}
@@ -1296,7 +1492,7 @@ struct PendingCfg2FA {
 	std::string password;
 	std::string storefront_hint;
 	std::string auth_url;
-	std::vector<std::pair<std::string, std::string>> cookies;
+	std::vector<CfgCookie> cookies;
 	std::unique_ptr<apple_auth::SapSession> sap;
 	int64_t created_ms = 0LL;
 
@@ -1312,11 +1508,8 @@ struct PendingCfg2FA {
 			mbedtls_platform_zeroize(apple_id.data(), apple_id.size());
 			apple_id.clear();
 		}
-		for (auto &kv : cookies) {
-			if (!kv.second.empty()) {
-				mbedtls_platform_zeroize(kv.second.data(), kv.second.size());
-				kv.second.clear();
-			}
+		for (auto &ck : cookies) {
+			ck.wipe();
 		}
 		cookies.clear();
 		storefront_hint.clear();
@@ -2409,15 +2602,7 @@ struct AnisetteState {
 			NSString *reqSf = (!job->storefront_hint.empty() && rw_storefront_is_valid(job->storefront_hint.c_str()))
 			    ? rw_safe_nsstr(job->storefront_hint.c_str(), @"143478-2,13")
 			    : @"143478-2,13";
-			NSMutableDictionary<NSString *, NSString *> *rootCkMap = [NSMutableDictionary dictionary];
-			NSMutableDictionary<NSString *, NSString *> *allCkMap = [NSMutableDictionary dictionary];
-			for (const auto &kv : job->seed_cookies) {
-				NSString *ckN = rw_safe_nsstr(kv.first.c_str(), @"");
-				NSString *ckV = rw_safe_nsstr(kv.second.c_str(), @"");
-				if (ckN.length > 0u && ckV != nil) {
-					allCkMap[ckN] = ckV;
-				}
-			}
+			std::vector<CfgCookie> jar = std::move(job->seed_cookies);
 			NSString *curURL = (!job->resume_auth_url.empty() &&
 			    rw_auth_configurator_redirect_allowed(job->resume_auth_url.c_str()))
 			    ? rw_safe_nsstr(job->resume_auth_url.c_str(), @"")
@@ -2427,7 +2612,8 @@ struct AnisetteState {
 			long finalStatus = 0L;
 			NSString *finalURL = curURL;
 
-			for (unsigned redir = 0u, decoy = 0u; redir <= 3u; ) {
+			for (unsigned redir = 0u, decoy = 0u, hop = 0u; redir <= 3u; hop++) {
+				NSURL *curNSURL = [NSURL URLWithString:curURL];
 				NSMutableDictionary<NSString *, NSString *> *hdrs = [NSMutableDictionary dictionaryWithDictionary:@{
 					@"User-Agent": @RW_AUTH_NATIVE_CONFIGURATOR_UA_STR,
 					@"Content-Type": @"application/x-www-form-urlencoded; charset=utf-8",
@@ -2435,40 +2621,17 @@ struct AnisetteState {
 					@"Accept-Language": @"en",
 					@"X-Apple-Store-Front": reqSf,
 					@"X-Apple-Tz": @"0",
-					@"Accept": @"*/*",
 					@"X-Apple-ActionSignature": sigB64,
 				}];
-				if (allCkMap.count > 0u) {
-					NSMutableString *ck = [NSMutableString string];
-					for (NSString *k in allCkMap) {
-						if (ck.length > 0u) [ck appendString:@"; "];
-						[ck appendFormat:@"%@=%@", k, allCkMap[k]];
-					}
-					if (ck.length > 0u) {
-						hdrs[@"Cookie"] = ck;
-					}
+				std::string sentCkNames;
+				NSString *ckHdr = rw_cfg_cookie_header(jar, curNSURL, &sentCkNames);
+				if (ckHdr.length > 0u) {
+					hdrs[@"Cookie"] = ckHdr;
 				}
 				long st = 0L;
 				NSDictionary *rh = nil;
 				NSData *resp = https_apple_ex(@"POST", curURL, hdrs, xmlMut, &st, &rh);
-				NSURL *curNSURL = [NSURL URLWithString:curURL];
-				if (rh != nil && curNSURL != nil) {
-					NSArray<NSHTTPCookie *> *cks = [NSHTTPCookie cookiesWithResponseHeaderFields:rh forURL:curNSURL];
-					NSDate *now = [NSDate date];
-					for (NSHTTPCookie *c in cks) {
-						if (c.expiresDate != nil && [c.expiresDate compare:now] != NSOrderedDescending) {
-							continue;
-						}
-						if (!c.name.length || !c.value) continue;
-						allCkMap[c.name] = c.value;
-						if ([c.domain.lowercaseString isEqualToString:@".apple.com"] ||
-						    [c.domain.lowercaseString isEqualToString:@"apple.com"]) {
-							if ([c.path isEqualToString:@"/"]) {
-								rootCkMap[c.name] = c.value;
-							}
-						}
-					}
-				}
+				rw_cfg_cookies_update(jar, rh, curNSURL);
 				NSString *respInst = nil;
 				NSString *loc = nil;
 				for (id k in rh) {
@@ -2480,20 +2643,28 @@ struct AnisetteState {
 					}
 				}
 				bool hasLoc = (loc.length > 0u);
+				NSURL *locU = hasLoc ? [NSURL URLWithString:loc relativeToURL:curNSURL].absoluteURL : nil;
+				rw_ani_diag_log("[redwood_anisetted] cfg_hop att=%d hop=%u host=%.48s path=%.48s sf=%.16s http=%ld ri=%d loc_host=%.48s ck_sent=[%.96s] jar=%zu len=%lu\n",
+				    is_attempt1 ? 1 : 2, hop,
+				    curNSURL.host.UTF8String ?: "none", curNSURL.path.UTF8String ?: "/",
+				    reqSf.UTF8String ?: "none", st, respInst.length > 0u ? 1 : 0,
+				    locU.host.UTF8String ?: "none",
+				    sentCkNames.empty() ? "none" : sentCkNames.c_str(),
+				    jar.size(), (unsigned long)resp.length);
 				if (decoy < 3u && rw_auth_configurator_is_shield_decoy(st, respInst.length > 0u, hasLoc)) {
 					decoy++;
+					usleep(250000);
 					continue;
 				}
 				if ((st == 302L || st == 307L) && hasLoc && redir < 3u) {
-					NSURL *nextU = [NSURL URLWithString:loc relativeToURL:curNSURL].absoluteURL;
-					if (nextU.absoluteString.UTF8String != NULL &&
-					    rw_auth_configurator_redirect_allowed(nextU.absoluteString.UTF8String)) {
+					if (locU.absoluteString.UTF8String != NULL &&
+					    rw_auth_configurator_redirect_allowed(locU.absoluteString.UTF8String)) {
 						char norm[1024];
 						if (rw_auth_configurator_normalize_redirect_url(
-						        nextU.absoluteString.UTF8String, norm, sizeof(norm))) {
+						        locU.absoluteString.UTF8String, norm, sizeof(norm))) {
 							curURL = [NSString stringWithUTF8String:norm];
 						} else {
-							curURL = nextU.absoluteString;
+							curURL = locU.absoluteString;
 						}
 						redir++;
 						continue;
@@ -2540,15 +2711,27 @@ struct AnisetteState {
 						if (!sfOut.length) {
 							sfOut = reqSf;
 						}
-						NSDictionary<NSString *, NSString *> *useCk = (rootCkMap.count > 0u) ? rootCkMap : allCkMap;
-						NSMutableString *ckStr = [NSMutableString string];
-						for (NSString *k in useCk) {
-							if (ckStr.length > 0u) [ckStr appendString:@"; "];
-							[ckStr appendFormat:@"%@=%@", k, useCk[k]];
-						}
 						NSURL *fURL = [NSURL URLWithString:finalURL];
 						NSString *host = fURL.host.length > 0u ? fURL.host : @"buy.itunes.apple.com";
 						NSString *purURL = [NSString stringWithFormat:@"https://%@/WebObjects/MZFinance.woa/wa/buyProduct", host];
+						NSURL *purNSURL = [NSURL URLWithString:purURL];
+						std::string rootNames;
+						NSMutableString *ckStr = [NSMutableString string];
+						for (const auto &ck : jar) {
+							if ((ck.domain == ".apple.com" || ck.domain == "apple.com") &&
+							    ck.path == "/" && (ck.expires == 0 || ck.expires > time(NULL))) {
+								if (ckStr.length > 0u) [ckStr appendString:@"; "];
+								[ckStr appendFormat:@"%s=%s", ck.name.c_str(), ck.value.c_str()];
+								if (!rootNames.empty()) rootNames.push_back(',');
+								rootNames += ck.name;
+							}
+						}
+						if (!ckStr.length && purNSURL != nil) {
+							NSString *fb = rw_cfg_cookie_header(jar, purNSURL, &rootNames);
+							if (fb.length > 0u) {
+								[ckStr setString:fb];
+							}
+						}
 
 						CfgStoreSession sess;
 						sess.dsid = ds;
@@ -2586,8 +2769,9 @@ struct AnisetteState {
 						cfg_in_flight_dsid = 0ULL;
 						pthread_mutex_unlock(&mu);
 
-						fprintf(stderr, "[redwood_anisetted] cfg_auth OK dsid=%llu host=%s cookies=%lu\n",
-						    (unsigned long long)ds, host.UTF8String, (unsigned long)useCk.count);
+						rw_ani_diag_log("[redwood_anisetted] cfg_auth OK dsid=%llu host=%.48s cookies=[%.96s]\n",
+						    (unsigned long long)ds, host.UTF8String ?: "none",
+						    rootNames.empty() ? "none" : rootNames.c_str());
 					} else {
 						long ec = [rd[@"errorCode"] respondsToSelector:@selector(longValue)]
 						    ? [rd[@"errorCode"] longValue] : 0L;
@@ -2605,13 +2789,6 @@ struct AnisetteState {
 						}
 						outcome_tag = obuf;
 						if (need2fa && is_attempt1 && !aid_keep.empty() && !pw_keep.empty()) {
-							std::vector<std::pair<std::string, std::string>> cks;
-							for (NSString *k in allCkMap) {
-								NSString *v = allCkMap[k];
-								if (k.UTF8String != NULL && v.UTF8String != NULL) {
-									cks.emplace_back(k.UTF8String, v.UTF8String);
-								}
-							}
 							std::string resume_u = (finalURL.UTF8String != NULL) ? finalURL.UTF8String : auth_url;
 							pthread_mutex_lock(&mu);
 							cfg_pending_2fa.wipe();
@@ -2621,26 +2798,34 @@ struct AnisetteState {
 							cfg_pending_2fa.password = std::move(pw_keep);
 							cfg_pending_2fa.storefront_hint = job->storefront_hint;
 							cfg_pending_2fa.auth_url = std::move(resume_u);
-							cfg_pending_2fa.cookies = std::move(cks);
+							cfg_pending_2fa.cookies = std::move(jar);
 							cfg_pending_2fa.sap = std::move(sap);
 							cfg_pending_2fa.created_ms = rw_ani_monotonic_ms();
 							pthread_mutex_unlock(&mu);
 						}
-						fprintf(stderr, "[redwood_anisetted] cfg_auth %s dsid_hint=%llu st=%ld ec=%ld ft=%.24s\n",
-						    need2fa ? "needs_2fa" : "rejected",
+						rw_ani_diag_log("[redwood_anisetted] cfg_auth %s att=%d dsid_hint=%llu st=%ld ec=%ld ft=%.24s cm=%.48s\n",
+						    need2fa ? "needs_2fa" : "rejected", is_attempt1 ? 1 : 2,
 						    (unsigned long long)job->dsid_hint, plistSt, ec,
-						    ft.UTF8String != NULL ? ft.UTF8String : "none");
+						    ft.UTF8String != NULL ? ft.UTF8String : "none",
+						    cm.UTF8String != NULL ? cm.UTF8String : "none");
 					}
 				} else {
 					outcome_tag = "bad_plist";
+					rw_ani_diag_log("[redwood_anisetted] cfg_auth bad_plist att=%d body=\"%s\"\n",
+					    is_attempt1 ? 1 : 2, rw_cfg_sanitize_body_snippet(finalBody).c_str());
 				}
 			} else {
 				char obuf[48];
 				snprintf(obuf, sizeof(obuf), "http_%ld", finalStatus);
 				outcome_tag = obuf;
-				fprintf(stderr, "[redwood_anisetted] cfg_auth HTTP failed http=%ld dsid_hint=%llu\n",
-				    finalStatus, (unsigned long long)job->dsid_hint);
+				rw_ani_diag_log("[redwood_anisetted] cfg_auth HTTP failed att=%d http=%ld dsid_hint=%llu body=\"%s\"\n",
+				    is_attempt1 ? 1 : 2, finalStatus, (unsigned long long)job->dsid_hint,
+				    rw_cfg_sanitize_body_snippet(finalBody).c_str());
 			}
+			for (auto &ck : jar) {
+				ck.wipe();
+			}
+			jar.clear();
 
 			if (!ok_stored) {
 				pthread_mutex_lock(&mu);
@@ -2648,7 +2833,7 @@ struct AnisetteState {
 					cfg_pending_2fa.wipe();
 				}
 				cfg_last_outcome = outcome_tag;
-				cfg_last_cred_fp = job->cred_fp;
+				cfg_last_cred_fp = is_attempt1 ? job->cred_fp : 0ULL;
 				cfg_last_cred_ms = rw_ani_monotonic_ms();
 				cfg_last_cred_ok = false;
 				cfg_in_flight = false;
@@ -2734,7 +2919,7 @@ struct AnisetteState {
 				return 200;
 			}
 		}
-		if (cfg_last_cred_fp == fp && (now_ms - cfg_last_cred_ms) < 15000LL) {
+		if (cfg_last_cred_fp == fp && (now_ms - cfg_last_cred_ms) < 2000LL) {
 			bool cached_ok = cfg_last_cred_ok;
 			pthread_mutex_unlock(&mu);
 			mbedtls_platform_zeroize(password.data(), password.size());
@@ -2845,6 +3030,323 @@ struct AnisetteState {
 		});
 		out_json = "{\"status\":\"pending\"}";
 		return 202;
+	}
+
+	int submit_cfg_auth_sms_json(std::vector<uint8_t> &req_body, std::string &out_json) {
+		out_json.clear();
+		uint64_t dsid_hint = 0ULL;
+		if (!req_body.empty()) {
+			if (req_body.size() <= 4096u) {
+				@autoreleasepool {
+					NSData *d = [NSData dataWithBytes:req_body.data() length:req_body.size()];
+					id obj = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
+					if ([obj isKindOfClass:[NSDictionary class]]) {
+						id dsidObj = ((NSDictionary *)obj)[@"dsid"];
+						if ([dsidObj isKindOfClass:[NSNumber class]]) {
+							dsid_hint = [(NSNumber *)dsidObj unsignedLongLongValue];
+						} else if ([dsidObj isKindOfClass:[NSString class]] && ((NSString *)dsidObj).UTF8String != NULL) {
+							(void)rw_dsid_parse_strict(((NSString *)dsidObj).UTF8String, &dsid_hint);
+						}
+					}
+				}
+			}
+			mbedtls_platform_zeroize(req_body.data(), req_body.size());
+		}
+
+		std::string aid, pw, mid, otp, rinfo, lu, dev_id;
+		CfgWipeStr wipe_aid{aid}, wipe_pw{pw};
+		int64_t now_ms = rw_ani_monotonic_ms();
+		pthread_mutex_lock(&mu);
+		if (!cfg_pending_2fa.active || (now_ms - cfg_pending_2fa.created_ms) > 180000LL ||
+		    (dsid_hint != 0ULL && cfg_pending_2fa.dsid_hint != 0ULL && cfg_pending_2fa.dsid_hint != dsid_hint)) {
+			pthread_mutex_unlock(&mu);
+			out_json = "{\"error\":\"no_pending_2fa\"}";
+			return 404;
+		}
+		aid = cfg_pending_2fa.apple_id;
+		pw = cfg_pending_2fa.password;
+		uint64_t eff_dsid = (dsid_hint != 0ULL) ? dsid_hint : cfg_pending_2fa.dsid_hint;
+		cfg_pending_2fa.created_ms = now_ms;
+		bool prov_ok = provision_locked(false);
+		if (prov_ok && profile) {
+			try {
+				mid = profile->machine_id_header();
+				otp = profile->otp_header(apple_auth::time_counter(time(NULL)));
+				rinfo = routing_info.empty() ? RW_ANI_DEFAULT_RINFO : routing_info;
+				lu = local_user_hash;
+				dev_id = device_id;
+			} catch (const std::exception &) {
+				prov_ok = false;
+			}
+		}
+		pthread_mutex_unlock(&mu);
+
+		if (aid.empty() || pw.empty()) {
+			out_json = "{\"error\":\"missing_credentials\"}";
+			return 404;
+		}
+		if (!prov_ok || mid.empty() || otp.empty() || lu.empty() || dev_id.empty()) {
+			rw_ani_diag_log("[redwood_anisetted] cfg_auth_sms failed: adi_unprovisioned\n");
+			out_json = "{\"error\":\"adi_unprovisioned\"}";
+			return 503;
+		}
+
+		@autoreleasepool {
+			auto makeGsaHdrs = [&](bool isSms, NSString *idTok) -> NSMutableDictionary<NSString *, NSString *> * {
+				NSString *nowStr = rw_safe_nsstr(iso_utc_now().c_str(), @"");
+				NSMutableDictionary<NSString *, NSString *> *h = [NSMutableDictionary dictionaryWithDictionary:@{
+					@"X-Apple-I-MD": rw_safe_nsstr(otp.c_str(), @""),
+					@"X-Apple-I-MD-M": rw_safe_nsstr(mid.c_str(), @""),
+					@"X-Apple-I-MD-LU": rw_safe_nsstr(lu.c_str(), @""),
+					@"X-Apple-I-MD-RINFO": rw_safe_nsstr(rinfo.c_str(), @RW_ANI_DEFAULT_RINFO),
+					@"X-Mme-Device-Id": rw_safe_nsstr(dev_id.c_str(), @""),
+					@"X-MMe-Client-Info": @RW_ANI_PROV_CLIENT_INFO,
+					@"X-Apple-I-Client-Time": nowStr,
+					@"X-Apple-I-TimeZone": @"UTC",
+					@"X-Apple-Locale": @"en_US",
+				}];
+				if (!isSms) {
+					h[@"Content-Type"] = @"text/x-xml-plist";
+					h[@"Accept"] = @"*/*";
+					h[@"User-Agent"] = @"iCloud/7.4";
+				} else {
+					h[@"X-Apple-Identity-Token"] = idTok ?: @"";
+					h[@"X-Apple-App-Info"] = @"com.apple.gs.xcode.auth";
+					h[@"User-Agent"] = @"Xcode";
+					h[@"X-Xcode-Version"] = @"27.2 (27B52)";
+					h[@"Content-Type"] = @"application/json";
+					h[@"Accept"] = @"application/json";
+				}
+				return h;
+			};
+
+			auto makeCpd = [&](NSDictionary *h) -> NSDictionary * {
+				return @{
+					@"bootstrap": @YES,
+					@"icscrec": @YES,
+					@"loc": @"en_US",
+					@"pbe": @NO,
+					@"prkgen": @YES,
+					@"svct": @"iCloud",
+					@"X-Apple-I-MD": h[@"X-Apple-I-MD"] ?: @"",
+					@"X-Apple-I-MD-M": h[@"X-Apple-I-MD-M"] ?: @"",
+					@"X-Apple-I-MD-LU": h[@"X-Apple-I-MD-LU"] ?: @"",
+					@"X-Apple-I-MD-RINFO": h[@"X-Apple-I-MD-RINFO"] ?: @"",
+					@"X-Mme-Device-Id": h[@"X-Mme-Device-Id"] ?: @"",
+					@"X-MMe-Client-Info": h[@"X-MMe-Client-Info"] ?: @"",
+					@"X-Apple-I-Client-Time": h[@"X-Apple-I-Client-Time"] ?: @"",
+					@"X-Apple-I-TimeZone": @"UTC",
+					@"X-Apple-Locale": @"en_US",
+				};
+			};
+
+			long st = 0L;
+			NSData *lkpData = https_apple_ex(@"GET", @"https://gsa.apple.com/grandslam/GsService2/lookup",
+			    makeGsaHdrs(false, nil), nil, &st, NULL);
+			NSDictionary *lkpPl = (st == 200L && lkpData.length > 0u) ? decode_store_dict_payload(lkpData) : nil;
+			NSDictionary *urls = [lkpPl[@"urls"] isKindOfClass:[NSDictionary class]] ? (NSDictionary *)lkpPl[@"urls"] : nil;
+			NSString *gsURL = [urls[@"gsService"] isKindOfClass:[NSString class]] ? (NSString *)urls[@"gsService"] : nil;
+			NSString *secURL = [urls[@"secondaryAuth"] isKindOfClass:[NSString class]] ? (NSString *)urls[@"secondaryAuth"] : nil;
+			if (!gsURL.length || !secURL.length) {
+				rw_ani_diag_log("[redwood_anisetted] cfg_auth_sms lookup failed http=%ld\n", st);
+				out_json = "{\"error\":\"gsa_lookup_failed\"}";
+				return 503;
+			}
+
+			NSString *aidNs = [[NSString alloc] initWithBytes:aid.data() length:aid.size() encoding:NSUTF8StringEncoding];
+			if (!aidNs.length) {
+				out_json = "{\"error\":\"invalid_credentials\"}";
+				return 400;
+			}
+
+			apple_auth::SrpHandshake srp;
+			auto a2k = srp.public_key();
+			NSMutableDictionary *initHdrs = makeGsaHdrs(false, nil);
+			NSDictionary *initBodyDict = @{
+				@"Header": @{ @"Version": @"1.0.1" },
+				@"Request": @{
+					@"A2k": [NSData dataWithBytes:a2k.data() length:a2k.size()],
+					@"o": @"init",
+					@"ps": @[ @"s2k", @"s2k_fo" ],
+					@"u": aidNs,
+					@"cpd": makeCpd(initHdrs),
+				},
+			};
+			NSData *initXml = [NSPropertyListSerialization dataWithPropertyList:initBodyDict
+			                                                           format:NSPropertyListXMLFormat_v1_0
+			                                                          options:0 error:nil];
+			NSData *initResp = https_apple_ex(@"POST", gsURL, initHdrs, initXml, &st, NULL);
+			NSDictionary *initPl = (st == 200L && initResp.length > 0u) ? decode_store_dict_payload(initResp) : nil;
+			NSDictionary *initR = [initPl[@"Response"] isKindOfClass:[NSDictionary class]] ? (NSDictionary *)initPl[@"Response"] : nil;
+			NSDictionary *initS = [initR[@"Status"] isKindOfClass:[NSDictionary class]] ? (NSDictionary *)initR[@"Status"] : nil;
+			long initEc = [initS[@"ec"] respondsToSelector:@selector(longValue)] ? [initS[@"ec"] longValue] : -1L;
+			NSData *saltD = [initR[@"s"] isKindOfClass:[NSData class]] ? (NSData *)initR[@"s"] : nil;
+			NSData *srvB = [initR[@"B"] isKindOfClass:[NSData class]] ? (NSData *)initR[@"B"] : nil;
+			NSString *spStr = [initR[@"sp"] isKindOfClass:[NSString class]] ? (NSString *)initR[@"sp"] : nil;
+			NSString *cStr = [initR[@"c"] isKindOfClass:[NSString class]] ? (NSString *)initR[@"c"] : nil;
+			long iters = [initR[@"i"] respondsToSelector:@selector(longValue)] ? [initR[@"i"] longValue] : 0L;
+			if (st != 200L || initEc != 0L || !saltD.length || !srvB.length || !spStr.length || !cStr.length || iters <= 0L) {
+				rw_ani_diag_log("[redwood_anisetted] cfg_auth_sms gsa init failed http=%ld ec=%ld\n", st, initEc);
+				out_json = "{\"error\":\"gsa_init_failed\"}";
+				return 503;
+			}
+
+			std::string idTokStr;
+			CfgWipeStr wipe_idTok{idTokStr};
+			try {
+				auto proof = srp.complete(aid, pw,
+				    apple_auth::ByteView((const uint8_t *)saltD.bytes, saltD.length),
+				    apple_auth::ByteView((const uint8_t *)srvB.bytes, srvB.length),
+				    (int)iters, spStr.UTF8String);
+				mbedtls_platform_zeroize(pw.data(), pw.size());
+				pw.clear();
+
+				NSMutableDictionary *cmpHdrs = makeGsaHdrs(false, nil);
+				NSDictionary *cmpBodyDict = @{
+					@"Header": @{ @"Version": @"1.0.1" },
+					@"Request": @{
+						@"M1": [NSData dataWithBytes:proof.m1.data() length:proof.m1.size()],
+						@"c": cStr,
+						@"o": @"complete",
+						@"u": aidNs,
+						@"cpd": makeCpd(cmpHdrs),
+					},
+				};
+				mbedtls_platform_zeroize(aid.data(), aid.size());
+				aid.clear();
+
+				NSData *cmpXml = [NSPropertyListSerialization dataWithPropertyList:cmpBodyDict
+				                                                          format:NSPropertyListXMLFormat_v1_0
+				                                                         options:0 error:nil];
+				NSData *cmpResp = https_apple_ex(@"POST", gsURL, cmpHdrs, cmpXml, &st, NULL);
+				NSDictionary *cmpPl = (st == 200L && cmpResp.length > 0u) ? decode_store_dict_payload(cmpResp) : nil;
+				NSDictionary *cmpR = [cmpPl[@"Response"] isKindOfClass:[NSDictionary class]] ? (NSDictionary *)cmpPl[@"Response"] : nil;
+				NSDictionary *cmpS = [cmpR[@"Status"] isKindOfClass:[NSDictionary class]] ? (NSDictionary *)cmpR[@"Status"] : nil;
+				long cmpEc = [cmpS[@"ec"] respondsToSelector:@selector(longValue)] ? [cmpS[@"ec"] longValue] : -1L;
+				NSData *m2D = [cmpR[@"M2"] isKindOfClass:[NSData class]] ? (NSData *)cmpR[@"M2"] : nil;
+				NSData *spdD = [cmpR[@"spd"] isKindOfClass:[NSData class]] ? (NSData *)cmpR[@"spd"] : nil;
+				if (st != 200L || cmpEc != 0L || !m2D.length || !spdD.length) {
+					rw_ani_diag_log("[redwood_anisetted] cfg_auth_sms gsa complete failed http=%ld ec=%ld\n", st, cmpEc);
+					out_json = "{\"error\":\"gsa_complete_failed\"}";
+					return 503;
+				}
+				auto clear = proof.decrypt_session(
+				    apple_auth::ByteView((const uint8_t *)m2D.bytes, m2D.length),
+				    apple_auth::ByteView((const uint8_t *)spdD.bytes, spdD.length));
+				NSMutableData *wrapped = [NSMutableData dataWithBytes:clear.data() length:clear.size()];
+				mbedtls_platform_zeroize(clear.data(), clear.size());
+				NSString *rawClear = [[NSString alloc] initWithData:wrapped encoding:NSUTF8StringEncoding];
+				NSDictionary *sessPl = nil;
+				if (rawClear != nil) {
+					NSString *trimmed = [rawClear stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+					if ([trimmed hasPrefix:@"<dict>"]) {
+						NSString *full = [NSString stringWithFormat:@"<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\">%@</plist>", trimmed];
+						sessPl = decode_store_dict_payload([full dataUsingEncoding:NSUTF8StringEncoding]);
+					} else {
+						sessPl = decode_store_dict_payload(wrapped);
+					}
+				}
+				mbedtls_platform_zeroize(wrapped.mutableBytes, wrapped.length);
+				NSString *adsid = [sessPl[@"adsid"] isKindOfClass:[NSString class]] ? (NSString *)sessPl[@"adsid"] : nil;
+				NSString *gsTok = [sessPl[@"GsIdmsToken"] isKindOfClass:[NSString class]] ? (NSString *)sessPl[@"GsIdmsToken"] : nil;
+				if (!adsid.length || !gsTok.length || adsid.UTF8String == NULL || gsTok.UTF8String == NULL) {
+					rw_ani_diag_log("[redwood_anisetted] cfg_auth_sms missing adsid/GsIdmsToken\n");
+					out_json = "{\"error\":\"gsa_missing_identity_token\"}";
+					return 503;
+				}
+				std::string rawPair = std::string(adsid.UTF8String) + ":" + std::string(gsTok.UTF8String);
+				CfgWipeStr wipe_pair{rawPair};
+				idTokStr = apple_auth::base64(apple_auth::ByteView((const uint8_t *)rawPair.data(), rawPair.size()));
+			} catch (const std::exception &e) {
+				rw_ani_diag_log("[redwood_anisetted] cfg_auth_sms srp exc: %s\n", e.what());
+				out_json = "{\"error\":\"gsa_srp_failed\"}";
+				return 503;
+			}
+
+			NSString *idTokNs = rw_safe_nsstr(idTokStr.c_str(), @"");
+			NSData *secResp = https_apple_ex(@"GET", secURL, makeGsaHdrs(true, idTokNs), nil, &st, NULL);
+			if ((st != 200L && st != 201L && st != 202L) || !secResp.length) {
+				rw_ani_diag_log("[redwood_anisetted] cfg_auth_sms secondaryAuth GET http=%ld\n", st);
+				out_json = "{\"error\":\"sms_config_failed\"}";
+				return 503;
+			}
+			id secJson = [NSJSONSerialization JSONObjectWithData:secResp options:0 error:nil];
+			NSDictionary *secRoot = [secJson isKindOfClass:[NSDictionary class]] ? (NSDictionary *)secJson : nil;
+			NSDictionary *pnv = [secRoot[@"phoneNumberVerification"] isKindOfClass:[NSDictionary class]]
+			    ? (NSDictionary *)secRoot[@"phoneNumberVerification"] : secRoot;
+			NSArray *phones = [pnv[@"trustedPhoneNumbers"] isKindOfClass:[NSArray class]]
+			    ? (NSArray *)pnv[@"trustedPhoneNumbers"]
+			    : ([secRoot[@"trustedPhoneNumbers"] isKindOfClass:[NSArray class]] ? (NSArray *)secRoot[@"trustedPhoneNumbers"] : nil);
+			NSDictionary *selPhone = [pnv[@"phoneNumber"] isKindOfClass:[NSDictionary class]]
+			    ? (NSDictionary *)pnv[@"phoneNumber"]
+			    : ([secRoot[@"phoneNumber"] isKindOfClass:[NSDictionary class]] ? (NSDictionary *)secRoot[@"phoneNumber"] : nil);
+
+			long long chosenId = 0LL;
+			NSString *chosenDisplay = @"受信任手机号";
+			auto pickPhone = [&](NSDictionary *ph) {
+				if (![ph isKindOfClass:[NSDictionary class]]) return;
+				long long pid = [ph[@"id"] respondsToSelector:@selector(longLongValue)] ? [ph[@"id"] longLongValue] : 0LL;
+				if (pid <= 0LL) return;
+				chosenId = pid;
+				for (NSString *k in @[ @"numberWithDialCode", @"obfuscatedNumber", @"lastTwoDigits" ]) {
+					id dv = ph[k];
+					if ([dv isKindOfClass:[NSString class]] && [(NSString *)dv length] > 0u) {
+						chosenDisplay = [k isEqualToString:@"lastTwoDigits"]
+						    ? [@"**" stringByAppendingString:(NSString *)dv]
+						    : (NSString *)dv;
+						break;
+					}
+				}
+			};
+			for (id item in phones) {
+				if ([item isKindOfClass:[NSDictionary class]]) {
+					pickPhone((NSDictionary *)item);
+					if (chosenId > 0LL) break;
+				}
+			}
+			if (chosenId <= 0LL && selPhone != nil) {
+				pickPhone(selPhone);
+			}
+			if (chosenId <= 0LL) {
+				rw_ani_diag_log("[redwood_anisetted] cfg_auth_sms no trusted phone found\n");
+				out_json = "{\"error\":\"no_trusted_phone\"}";
+				return 404;
+			}
+
+			bool alreadySent = (st == 201L);
+			if (!alreadySent) {
+				NSString *putURL = [secURL hasSuffix:@"/"]
+				    ? [secURL stringByAppendingString:@"verify/phone"]
+				    : [secURL stringByAppendingString:@"/verify/phone"];
+				NSDictionary *putDict = @{
+					@"phoneNumber": @{ @"id": @(chosenId) },
+					@"mode": @"sms",
+				};
+				NSData *putBody = [NSJSONSerialization dataWithJSONObject:putDict options:0 error:nil];
+				long putSt = 0L;
+				(void)https_apple_ex(@"PUT", putURL, makeGsaHdrs(true, idTokNs), putBody, &putSt, NULL);
+				if (putSt < 200L || putSt >= 300L) {
+					rw_ani_diag_log("[redwood_anisetted] cfg_auth_sms PUT verify/phone failed http=%ld\n", putSt);
+					out_json = "{\"error\":\"sms_send_failed\"}";
+					return 503;
+				}
+			}
+			rw_ani_diag_log("[redwood_anisetted] cfg_auth_sms OK dsid_hint=%llu phone=%.32s already=%d\n",
+			    (unsigned long long)eff_dsid, chosenDisplay.UTF8String ?: "none", alreadySent ? 1 : 0);
+
+			NSDictionary *respDict = @{
+				@"status": @"sent",
+				@"phone": chosenDisplay ?: @"",
+				@"phone_id": @(chosenId),
+			};
+			NSData *rj = [NSJSONSerialization dataWithJSONObject:respDict options:0 error:nil];
+			if (rj.length > 0u) {
+				out_json.assign((const char *)rj.bytes, rj.length);
+			} else {
+				out_json = "{\"status\":\"sent\"}";
+			}
+			return 200;
+		}
 	}
 
 	void erase_cfg_session_json(uint64_t dsid_hint) {
@@ -4023,6 +4525,21 @@ handle_client(int cfd)
 			}
 			std::string body;
 			int st = g_state.submit_cfg_auth_2fa_json(req_body, body);
+			send_http_json(cfd, st, http_reason(st), body);
+			close(cfd);
+			return;
+		}
+		if (path_is_endpoint(path, "/store/cfg_auth_sms")) {
+			if (strcmp(method, "POST") != 0) {
+				if (!req_body.empty()) {
+					mbedtls_platform_zeroize(req_body.data(), req_body.size());
+				}
+				send_http_json(cfd, 405, "Method Not Allowed", "{\"error\":\"method_not_allowed\"}");
+				close(cfd);
+				return;
+			}
+			std::string body;
+			int st = g_state.submit_cfg_auth_sms_json(req_body, body);
 			send_http_json(cfd, st, http_reason(st), body);
 			close(cfd);
 			return;

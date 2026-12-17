@@ -12162,12 +12162,25 @@ rw_log_kc_icloud_fail(const char *op, OSStatus st, CFDictionaryRef orig, CFError
 	}
 }
 
+static bool
+rw_kc_should_log_status(OSStatus st)
+{
+	if (st == errSecSuccess || st == errSecDuplicateItem) {
+		return false;
+	}
+	if (st == errSecItemNotFound) {
+		return strcmp(g_proc, "ProtectedCloudKeySyncing") == 0 ||
+		       strcmp(g_proc, "com.apple.sbd") == 0;
+	}
+	return true;
+}
+
 static OSStatus
 hook_SecItemAdd(CFDictionaryRef attrs, CFTypeRef *result)
 {
 	if (!g_needs_kc_compat || t_in_sec_item > 0) {
 		OSStatus st = SecItemAdd(attrs, result);
-		if (t_in_sec_item == 0 && st != errSecSuccess && st != errSecDuplicateItem && st != errSecItemNotFound) {
+		if (t_in_sec_item == 0 && rw_kc_should_log_status(st)) {
 			rw_log_kc_icloud_fail("SecItemAdd", st, attrs, NULL);
 		}
 		return st;
@@ -12182,7 +12195,7 @@ hook_SecItemAdd(CFDictionaryRef attrs, CFTypeRef *result)
 		st = SecItemAdd(attrs, result);
 	}
 	t_in_sec_item--;
-	if (st != errSecSuccess && st != errSecDuplicateItem && st != errSecItemNotFound) {
+	if (rw_kc_should_log_status(st)) {
 		rw_log_kc_icloud_fail("SecItemAdd", st, attrs, NULL);
 	}
 	return st;
@@ -12193,7 +12206,7 @@ hook_SecItemUpdate(CFDictionaryRef query, CFDictionaryRef attrs)
 {
 	if (!g_needs_kc_compat || t_in_sec_item > 0) {
 		OSStatus st = SecItemUpdate(query, attrs);
-		if (t_in_sec_item == 0 && st != errSecSuccess && st != errSecDuplicateItem && st != errSecItemNotFound) {
+		if (t_in_sec_item == 0 && rw_kc_should_log_status(st)) {
 			rw_log_kc_icloud_fail("SecItemUpdate", st, query != NULL ? query : attrs, NULL);
 		}
 		return st;
@@ -12208,8 +12221,27 @@ hook_SecItemUpdate(CFDictionaryRef query, CFDictionaryRef attrs)
 		st = SecItemUpdate(query, attrs);
 	}
 	t_in_sec_item--;
-	if (st != errSecSuccess && st != errSecDuplicateItem && st != errSecItemNotFound) {
+	if (rw_kc_should_log_status(st)) {
 		rw_log_kc_icloud_fail("SecItemUpdate", st, query != NULL ? query : attrs, NULL);
+	}
+	return st;
+}
+
+static OSStatus
+hook_SecItemCopyMatching(CFDictionaryRef query, CFTypeRef *result)
+{
+	if (!g_needs_kc_compat || t_in_sec_item > 0) {
+		OSStatus st = SecItemCopyMatching(query, result);
+		if (t_in_sec_item == 0 && rw_kc_should_log_status(st)) {
+			rw_log_kc_icloud_fail("SecItemCopyMatching", st, query, NULL);
+		}
+		return st;
+	}
+	t_in_sec_item++;
+	OSStatus st = SecItemCopyMatching(query, result);
+	t_in_sec_item--;
+	if (rw_kc_should_log_status(st)) {
+		rw_log_kc_icloud_fail("SecItemCopyMatching", st, query, NULL);
 	}
 	return st;
 }
@@ -12247,6 +12279,7 @@ hook_SecKeyCreateRandomKey(CFDictionaryRef params, CFErrorRef *error)
 
 RW_DYLD_INTERPOSE(hook_SecItemAdd, SecItemAdd);
 RW_DYLD_INTERPOSE(hook_SecItemUpdate, SecItemUpdate);
+RW_DYLD_INTERPOSE(hook_SecItemCopyMatching, SecItemCopyMatching);
 RW_DYLD_INTERPOSE(hook_SecKeyCreateRandomKey, SecKeyCreateRandomKey);
 
 static void
@@ -12262,16 +12295,17 @@ install_akd_kc_hooks(void)
 		return;
 	}
 	kc_done = true;
-	struct rebinding rebs[3] = {
+	struct rebinding rebs[4] = {
 		{ "SecItemAdd", (void *)hook_SecItemAdd, NULL },
 		{ "SecItemUpdate", (void *)hook_SecItemUpdate, NULL },
+		{ "SecItemCopyMatching", (void *)hook_SecItemCopyMatching, NULL },
 		{ "SecKeyCreateRandomKey", (void *)hook_SecKeyCreateRandomKey, NULL },
 	};
-	(void)rebind_symbols(rebs, 3);
+	(void)rebind_symbols(rebs, 4);
 	pthread_mutex_unlock(&g_kc_hook_mu);
-	rw_record_boot_hooks(RW_GRP_KC, 3);
+	rw_record_boot_hooks(RW_GRP_KC, 4);
 	if (g_store_verbose) {
-		rw_log("redwood_store[%s]: installed SecItemAdd/SecItemUpdate/SecKeyCreateRandomKey protection-class mapping\n", g_proc);
+		rw_log("redwood_store[%s]: installed SecItemAdd/SecItemUpdate/SecItemCopyMatching/SecKeyCreateRandomKey hooks\n", g_proc);
 	}
 }
 
@@ -18744,11 +18778,18 @@ rw_cf_notif_key(const char *sym_name, NSString *fallback)
 	return fallback;
 }
 
-static bool
-rw_prompt_cfg_2fa_code(uint64_t dsid, char *out6, size_t out_cap)
+typedef enum {
+	RW_2FA_PROMPT_CANCEL = 0,
+	RW_2FA_PROMPT_SUBMIT = 1,
+	RW_2FA_PROMPT_SEND_SMS = 2,
+} rw_2fa_prompt_res_t;
+
+static rw_2fa_prompt_res_t
+rw_prompt_cfg_2fa_action(uint64_t dsid, NSString *customMsg, bool bypassCooldown,
+    bool allowSmsBtn, char *out6, size_t out_cap)
 {
 	if (out6 == NULL || out_cap < 7u) {
-		return false;
+		return RW_2FA_PROMPT_CANCEL;
 	}
 	out6[0] = '\0';
 
@@ -18761,20 +18802,20 @@ rw_prompt_cfg_2fa_code(uint64_t dsid, char *out6, size_t out_cap)
 	rw_cf_notif_val_fn fn_val = (rw_cf_notif_val_fn)dlsym(RTLD_DEFAULT, "CFUserNotificationGetResponseValue");
 	if (fn_create == NULL || fn_recv == NULL || fn_val == NULL) {
 		rw_log("redwood_store[appstored]: NativeBuyFallback cfg_2fa_prompt unavailable (missing CFUserNotification symbols)\n");
-		return false;
+		return RW_2FA_PROMPT_CANCEL;
 	}
 
 	pthread_mutex_lock(&g_cfg_2fa_prompt_mu);
 	int64_t now_ms = rw_2fa_mono_ms();
-	if (g_cfg_2fa_last_prompt_ms > 0LL && now_ms >= g_cfg_2fa_last_prompt_ms &&
+	if (!bypassCooldown && g_cfg_2fa_last_prompt_ms > 0LL && now_ms >= g_cfg_2fa_last_prompt_ms &&
 	    (now_ms - g_cfg_2fa_last_prompt_ms) < 15000LL && g_cfg_2fa_last_dsid == dsid) {
 		pthread_mutex_unlock(&g_cfg_2fa_prompt_mu);
 		rw_log("redwood_store[appstored]: NativeBuyFallback cfg_2fa_prompt skipped (cooldown dsid=%llu)\n",
 		    (unsigned long long)dsid);
-		return false;
+		return RW_2FA_PROMPT_CANCEL;
 	}
 
-	bool ok = false;
+	rw_2fa_prompt_res_t res = RW_2FA_PROMPT_CANCEL;
 	SInt32 createErr = 0;
 	SInt32 recvSt = -1;
 	CFOptionFlags respFlags = 0u;
@@ -18785,30 +18826,40 @@ rw_prompt_cfg_2fa_code(uint64_t dsid, char *out6, size_t out_cap)
 		NSString *kMsg = rw_cf_notif_key("kCFUserNotificationAlertMessageKey", @"AlertMessage");
 		NSString *kDefBtn = rw_cf_notif_key("kCFUserNotificationDefaultButtonTitleKey", @"DefaultButtonTitle");
 		NSString *kAltBtn = rw_cf_notif_key("kCFUserNotificationAlternateButtonTitleKey", @"AlternateButtonTitle");
+		NSString *kOtherBtn = rw_cf_notif_key("kCFUserNotificationOtherButtonTitleKey", @"OtherButtonTitle");
 		NSString *kTxtTitles = rw_cf_notif_key("kCFUserNotificationTextFieldTitlesKey", @"TextFieldTitles");
 		NSString *kTxtVals = rw_cf_notif_key("kCFUserNotificationTextFieldValuesKey", @"TextFieldValues");
 
-		NSString *msg = [NSString stringWithFormat:@"请输入 6 位验证码以完成 App Store 验证 (DSID %llu)：",
-		    (unsigned long long)dsid];
-		NSDictionary *opts = @{
+		NSString *msg = (customMsg.length > 0u) ? customMsg
+		    : [NSString stringWithFormat:@"请输入 6 位验证码（无其他苹果设备可点“发送短信验证码”）(DSID %llu)：",
+		        (unsigned long long)dsid];
+		NSMutableDictionary *opts = [NSMutableDictionary dictionaryWithDictionary:@{
 			kHdr: @"Apple ID 双重认证",
 			kMsg: msg,
 			kDefBtn: @"确认",
 			kAltBtn: @"取消",
 			kTxtTitles: @[@"6 位验证码"],
 			kTxtVals: @[@""],
-		};
+		}];
+		if (allowSmsBtn) {
+			opts[kOtherBtn] = @"发送短信验证码";
+		}
 
 		CFTypeRef notif = fn_create(kCFAllocatorDefault, 90.0, 3u, &createErr, (__bridge CFDictionaryRef)opts);
 		if (notif != NULL) {
 			recvSt = fn_recv(notif, 90.0, &respFlags);
-			if (recvSt == 0 && (respFlags & 0x3u) == 0u) {
-				CFStringRef val = fn_val(notif, (__bridge CFStringRef)kTxtVals, 0);
-				if (val != NULL && CFGetTypeID(val) == CFStringGetTypeID()) {
-					const char *u8 = [(__bridge NSString *)val UTF8String];
-					if (rw_cfg_auth_normalize_2fa_code(u8, tmp6, sizeof(tmp6))) {
-						memcpy(out6, tmp6, 7u);
-						ok = true;
+			unsigned long btn = (unsigned long)(respFlags & 0x3u);
+			if (recvSt == 0) {
+				if (allowSmsBtn && btn == 2ul) {
+					res = RW_2FA_PROMPT_SEND_SMS;
+				} else if (btn == 0ul) {
+					CFStringRef val = fn_val(notif, (__bridge CFStringRef)kTxtVals, 0);
+					if (val != NULL && CFGetTypeID(val) == CFStringGetTypeID()) {
+						const char *u8 = [(__bridge NSString *)val UTF8String];
+						if (rw_cfg_auth_normalize_2fa_code(u8, tmp6, sizeof(tmp6))) {
+							memcpy(out6, tmp6, 7u);
+							res = RW_2FA_PROMPT_SUBMIT;
+						}
 					}
 				}
 			}
@@ -18821,9 +18872,9 @@ rw_prompt_cfg_2fa_code(uint64_t dsid, char *out6, size_t out_cap)
 	g_cfg_2fa_last_dsid = dsid;
 	pthread_mutex_unlock(&g_cfg_2fa_prompt_mu);
 
-	rw_log("redwood_store[appstored]: NativeBuyFallback cfg_2fa_prompt dsid=%llu cerr=%d recv=%d btn=%lu valid=%d\n",
-	    (unsigned long long)dsid, (int)createErr, (int)recvSt, (unsigned long)(respFlags & 0x3u), ok ? 1 : 0);
-	return ok;
+	rw_log("redwood_store[appstored]: NativeBuyFallback cfg_2fa_prompt dsid=%llu cerr=%d recv=%d btn=%lu act=%d\n",
+	    (unsigned long long)dsid, (int)createErr, (int)recvSt, (unsigned long)(respFlags & 0x3u), (int)res);
+	return res;
 }
 
 static long
@@ -19113,7 +19164,42 @@ rw_dd_maybe_rewrite_native_buy_dialog(id data, id task, NSURL *fallbackURL, bool
 	    cfgCs0Tok.length > 0u ? 1 : 0, cfgCs0Cookie.length > 0u ? 1 : 0);
 	if (cfgSessionHttp == 404L && [cfgSessionReason isEqualToString:@"needs_2fa"]) {
 		char code6[8] = "";
-		if (rw_prompt_cfg_2fa_code(dsid, code6, sizeof(code6))) {
+		NSString *smsPromptMsg = nil;
+		rw_2fa_prompt_res_t pact = RW_2FA_PROMPT_CANCEL;
+		for (int smsPass = 0; smsPass < 2; smsPass++) {
+			pact = rw_prompt_cfg_2fa_action(dsid, smsPromptMsg, smsPass > 0, smsPass == 0,
+			    code6, sizeof(code6));
+			if (pact != RW_2FA_PROMPT_SEND_SMS) {
+				break;
+			}
+			NSString *smsBodyStr = [NSString stringWithFormat:@"{\"dsid\":%llu}",
+			    (unsigned long long)dsid];
+			NSData *smsReq = [smsBodyStr dataUsingEncoding:NSUTF8StringEncoding];
+			long stSms = 0L;
+			NSData *smsResp = rw_anisette_loopback_req(@"POST", @"/store/cfg_auth_sms",
+			    @"application/json", smsReq, &stSms);
+			NSString *phoneDisplay = nil;
+			NSString *smsErr = nil;
+			id sobj = (smsResp.length > 0u)
+			    ? [NSJSONSerialization JSONObjectWithData:smsResp options:0 error:nil] : nil;
+			if ([sobj isKindOfClass:[NSDictionary class]]) {
+				id pv = ((NSDictionary *)sobj)[@"phone"];
+				id ev = ((NSDictionary *)sobj)[@"error"];
+				if ([pv isKindOfClass:[NSString class]]) phoneDisplay = (NSString *)pv;
+				if ([ev isKindOfClass:[NSString class]]) smsErr = (NSString *)ev;
+			}
+			rw_log("redwood_store[appstored]: NativeBuyFallback cfg_sms_req dsid=%llu http=%ld phone=%.32s err=%.32s\n",
+			    (unsigned long long)dsid, stSms,
+			    phoneDisplay.UTF8String ?: "none", smsErr.UTF8String ?: "none");
+			if (stSms == 200L) {
+				smsPromptMsg = [NSString stringWithFormat:@"已向 %@ 发送短信验证码，请输入 6 位数字：",
+				    phoneDisplay.length > 0u ? phoneDisplay : @"受信任手机号"];
+			} else {
+				smsPromptMsg = [NSString stringWithFormat:@"短信发送失败 (%@，HTTP %ld)，可输入其他受信任设备验证码或取消：",
+				    smsErr ?: @"error", stSms];
+			}
+		}
+		if (pact == RW_2FA_PROMPT_SUBMIT) {
 			char json2fa[128] = "";
 			int jn = snprintf(json2fa, sizeof(json2fa), "{\"dsid\":%llu,\"code\":\"%s\"}",
 			    (unsigned long long)dsid, code6);

@@ -866,6 +866,19 @@ static void test_bag_payload_extraction_and_urls() {
         "2FA normalizer rejects 7 digits");
   check(!rw_cfg_auth_normalize_2fa_code("12ab56", c2fa, sizeof(c2fa)),
         "2FA normalizer rejects non-digits");
+
+  check(rw_cfg_cookie_domain_matches("p42-buy.itunes.apple.com", ".itunes.apple.com", false),
+        "subdomain matches leading-dot cookie domain");
+  check(rw_cfg_cookie_domain_matches("p42-buy.itunes.apple.com", "p42-buy.itunes.apple.com", true),
+        "host-only cookie matches exact host");
+  check(!rw_cfg_cookie_domain_matches("p42-buy.itunes.apple.com", "buy.itunes.apple.com", true),
+        "host-only cookie rejects sibling subdomain");
+  check(!rw_cfg_cookie_domain_matches("evilapple.com", "apple.com", false),
+        "cookie domain match requires dot boundary");
+  check(rw_cfg_cookie_path_matches("/WebObjects/MZFinance.woa/wa/authenticate/", "/WebObjects/MZFinance.woa/wa/"),
+        "cookie path matches prefix ending with slash");
+  check(!rw_cfg_cookie_path_matches("/WebObjects/MZFinance.woa/wa2", "/WebObjects/MZFinance.woa/wa"),
+        "cookie path requires segment boundary");
 }
 
 int main() {

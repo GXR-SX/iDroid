@@ -1434,6 +1434,50 @@ rw_cfg_auth_normalize_2fa_code(const char *raw, char *out, size_t cap)
 	return true;
 }
 
+static inline bool
+rw_cfg_cookie_domain_matches(const char *host, const char *domain, bool host_only)
+{
+	if (host == NULL || host[0] == '\0' || domain == NULL || domain[0] == '\0') {
+		return false;
+	}
+	if (domain[0] == '.') {
+		domain++;
+	}
+	if (domain[0] == '\0') {
+		return false;
+	}
+	if (rw_store_str_eq_ci(host, domain)) {
+		return true;
+	}
+	if (host_only) {
+		return false;
+	}
+	size_t hlen = strlen(host);
+	size_t dlen = strlen(domain);
+	if (hlen <= dlen + 1u) {
+		return false;
+	}
+	return host[hlen - dlen - 1u] == '.' &&
+	       rw_store_str_eq_ci(host + (hlen - dlen), domain);
+}
+
+static inline bool
+rw_cfg_cookie_path_matches(const char *req_path, const char *cookie_path)
+{
+	if (cookie_path == NULL || cookie_path[0] == '\0') {
+		return true;
+	}
+	if (req_path == NULL || req_path[0] == '\0') {
+		return strcmp(cookie_path, "/") == 0;
+	}
+	size_t rlen = strlen(req_path);
+	size_t clen = strlen(cookie_path);
+	if (rlen < clen || strncmp(req_path, cookie_path, clen) != 0) {
+		return false;
+	}
+	return rlen == clen || cookie_path[clen - 1u] == '/' || req_path[clen] == '/';
+}
+
 #ifdef __cplusplus
 }
 #endif
