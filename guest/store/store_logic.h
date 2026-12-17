@@ -1478,6 +1478,45 @@ rw_cfg_cookie_path_matches(const char *req_path, const char *cookie_path)
 	return rlen == clen || cookie_path[clen - 1u] == '/' || req_path[clen] == '/';
 }
 
+static inline bool
+rw_cfg_session_restore_created_ms(
+    int64_t saved_epoch_sec,
+    int64_t now_epoch_sec,
+    int64_t now_mono_ms,
+    int64_t ttl_ms,
+    int64_t *out_created_ms)
+{
+	if (out_created_ms != NULL) {
+		*out_created_ms = 0LL;
+	}
+	if (saved_epoch_sec <= 0LL || now_epoch_sec <= 0LL || ttl_ms <= 0LL) {
+		return false;
+	}
+	int64_t age_sec = 0LL;
+	if (now_epoch_sec >= saved_epoch_sec) {
+		age_sec = now_epoch_sec - saved_epoch_sec;
+	} else {
+		/* Allow up to 1h minor backward clock adjustment without rejecting session. */
+		int64_t skew = saved_epoch_sec - now_epoch_sec;
+		if (skew > 3600LL) {
+			return false;
+		}
+		age_sec = 0LL;
+	}
+	int64_t max_age_sec = ttl_ms / 1000LL;
+	if (age_sec > max_age_sec) {
+		return false;
+	}
+	int64_t age_ms = age_sec * 1000LL;
+	if (age_ms >= ttl_ms) {
+		return false;
+	}
+	if (out_created_ms != NULL) {
+		*out_created_ms = now_mono_ms - age_ms;
+	}
+	return true;
+}
+
 #ifdef __cplusplus
 }
 #endif

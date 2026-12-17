@@ -8490,6 +8490,107 @@ rw_ps_copy_recent_authed_orig_xtok(int64_t max_age_ms)
 	return tok;
 }
 
+static char kRwTaskNativeBuyFallbackKey;
+static id rw_dd_maybe_rewrite_native_buy_dialog(id data, id task, NSURL *fallbackURL, bool want_mutable);
+static void rw_ams_result_apply_patch(id resObj, NSData *patchedData, id parsedObj);
+
+static void
+rw_dd_set_id_ivar_if_needed(id obj, SEL getter, SEL setter, const char *ivarName, id val)
+{
+	if (obj == nil || val == nil) {
+		return;
+	}
+	if (setter != NULL && [obj respondsToSelector:setter]) {
+		((void (*)(id, SEL, id))objc_msgSend)(obj, setter, val);
+	}
+	if (getter != NULL && [obj respondsToSelector:getter]) {
+		id cur = ((id (*)(id, SEL))objc_msgSend)(obj, getter);
+		if (cur != nil) {
+			return;
+		}
+	}
+	if (ivarName == NULL || ivarName[0] == '\0') {
+		return;
+	}
+	Ivar iv = class_getInstanceVariable(object_getClass(obj), ivarName);
+	if (iv == NULL) {
+		return;
+	}
+	const char *enc = ivar_getTypeEncoding(iv);
+	ptrdiff_t off = ivar_getOffset(iv);
+	if (enc != NULL && enc[0] == '@' && off >= (ptrdiff_t)sizeof(Class)) {
+		__strong id *slot = (__strong id *)(void *)((uint8_t *)(__bridge void *)obj + off);
+		*slot = val;
+	}
+}
+
+static id
+rw_dd_build_ams_url_result(id taskObj, id resp, NSURL *reqURL, NSData *winData, NSDictionary *winDict, NSError *phErr)
+{
+	Class resCls = objc_getClass("AMSURLResult");
+	if (resCls == Nil || winData == nil || winData.length == 0u || ![winDict isKindOfClass:[NSDictionary class]]) {
+		return nil;
+	}
+	id effResp = resp;
+	if (effResp == nil && reqURL != nil) {
+		effResp = [[NSHTTPURLResponse alloc] initWithURL:reqURL
+		                                      statusCode:200
+		                                     HTTPVersion:@"HTTP/1.1"
+		                                    headerFields:@{@"Content-Type": @"application/x-apple-plist"}];
+	}
+	id res = nil;
+	SEL initTaskSel = sel_registerName("initWithTask:object:");
+	SEL initTaskInfoSel = sel_registerName("initWithTaskInfo:object:");
+	if (taskObj != nil && [resCls instancesRespondToSelector:initTaskSel]) {
+		id allocObj = ((id (*)(id, SEL))objc_msgSend)((id)resCls, sel_registerName("alloc"));
+		if (allocObj != nil) {
+			res = ((id (*)(id, SEL, id, id))objc_msgSend)(allocObj, initTaskSel, taskObj, winDict);
+		}
+	} else if (taskObj != nil && [resCls instancesRespondToSelector:initTaskInfoSel]) {
+		Class tiCls = objc_getClass("AMSURLTaskInfo");
+		SEL forTaskSel = sel_registerName("taskInfoForTask:");
+		id ti = (tiCls != Nil && [tiCls respondsToSelector:forTaskSel])
+		    ? ((id (*)(id, SEL, id))objc_msgSend)((id)tiCls, forTaskSel, taskObj) : nil;
+		if (ti != nil) {
+			id allocObj = ((id (*)(id, SEL))objc_msgSend)((id)resCls, sel_registerName("alloc"));
+			if (allocObj != nil) {
+				res = ((id (*)(id, SEL, id, id))objc_msgSend)(allocObj, initTaskInfoSel, ti, winDict);
+			}
+		}
+	}
+	if (res == nil) {
+		res = [[resCls alloc] init];
+	}
+	if (res == nil) {
+		return nil;
+	}
+
+	NSString *logKey = nil;
+	if (taskObj != nil && [taskObj respondsToSelector:sel_registerName("properties")]) {
+		id props = ((id (*)(id, SEL))objc_msgSend)(taskObj, sel_registerName("properties"));
+		if (props != nil && [props respondsToSelector:sel_registerName("logKey")]) {
+			id lk = ((id (*)(id, SEL))objc_msgSend)(props, sel_registerName("logKey"));
+			if ([lk isKindOfClass:[NSString class]] && [(NSString *)lk length] > 0u) {
+				logKey = (NSString *)lk;
+			}
+		}
+	}
+	if (logKey == nil && phErr != nil) {
+		id lk = phErr.userInfo[@"AMSServerCorrelationKey"];
+		if ([lk isKindOfClass:[NSString class]] && [(NSString *)lk length] > 0u) {
+			logKey = (NSString *)lk;
+		}
+	}
+
+	rw_dd_set_id_ivar_if_needed(res, sel_registerName("task"), sel_registerName("setTask:"), "_task", taskObj);
+	rw_dd_set_id_ivar_if_needed(res, sel_registerName("response"), sel_registerName("setResponse:"), "_response", effResp);
+	rw_dd_set_id_ivar_if_needed(res, sel_registerName("data"), sel_registerName("setData:"), "_data", winData);
+	rw_dd_set_id_ivar_if_needed(res, sel_registerName("object"), sel_registerName("setObject:"), "_object", winDict);
+	rw_dd_set_id_ivar_if_needed(res, sel_registerName("logKey"), sel_registerName("setLogKey:"), "_logKey", logKey);
+	rw_ams_result_apply_patch(res, winData, winDict);
+	return res;
+}
+
 static void (*orig_sess_create)(id, SEL, id, unsigned long long, id, id, id);
 
 static void
@@ -8875,6 +8976,31 @@ rw_sess_create_exec_with_retry(
 			    (phErr != nil && phErr.domain.UTF8String != NULL) ? phErr.domain.UTF8String : "none",
 			    phErr != nil ? (long)phErr.code : 0L,
 			    phExtra);
+		}
+		if (is_appstored_buy && (result == nil || error != nil)) {
+			id winObj = (taskObj != nil)
+			    ? objc_getAssociatedObject(taskObj, &kRwTaskNativeBuyFallbackKey) : nil;
+			if (winObj == nil && rxData != nil && rxData.length > 0u) {
+				winObj = rw_dd_maybe_rewrite_native_buy_dialog(rxData, taskObj, reqURLCopy, false);
+			}
+			if ([winObj isKindOfClass:[NSData class]] && [(NSData *)winObj length] > 0u) {
+				NSData *winData = (NSData *)winObj;
+				id parsed = [NSPropertyListSerialization propertyListWithData:winData
+				                                                    options:0
+				                                                     format:NULL
+				                                                      error:nil];
+				if ([parsed isKindOfClass:[NSDictionary class]]) {
+					id winRes = rw_dd_build_ams_url_result(
+					    taskObj, resp, reqURLCopy, winData, (NSDictionary *)parsed,
+					    [error isKindOfClass:[NSError class]] ? (NSError *)error : nil);
+					if (winRes != nil) {
+						result = winRes;
+						error = nil;
+						rw_log("redwood_store[appstored]: BuyFinal fallback HIT -> synthesized AMSURLResult (len=%lu) cleared err\n",
+						    (unsigned long)winData.length);
+					}
+				}
+			}
 		}
 		origDone(result, error);
 	};
@@ -18721,8 +18847,6 @@ rw_dd_fetch_plaintext_asset(uint64_t itemId, uint64_t evid, uint64_t dsidHint,
 	}
 	return false;
 }
-
-static char kRwTaskNativeBuyFallbackKey;
 
 static bool
 rw_dd_plist_val_truthy(id val)

@@ -24,6 +24,7 @@
 #import <Foundation/Foundation.h>
 #include <dispatch/dispatch.h>
 #include <apple_auth/core.hpp>
+#include <apple_auth/session_crypto.hpp>
 #include <apple_auth/srp.hpp>
 #include <apple_auth/store_core.hpp>
 #include <mbedtls/platform_util.h>
@@ -65,9 +66,10 @@ extern char **environ;
 #include <unordered_map>
 #include <vector>
 
-#define RW_ANI_DEFAULT_PORT      6969u
-#define RW_ANI_DEFAULT_STATE_DIR "/private/var/hakios_sapd/adi"
-#define RW_ANI_PROFILE_NAME      "adi.pb"
+#define RW_ANI_DEFAULT_PORT        6969u
+#define RW_ANI_DEFAULT_STATE_DIR   "/private/var/hakios_sapd/adi"
+#define RW_ANI_PROFILE_NAME        "adi.pb"
+#define RW_ANI_CFG_SESSION_TTL_MS  (7LL * 24LL * 3600LL * 1000LL)
 #define RW_ANI_STORE_PROF_NAME   "adi.pb"
 #define RW_ANI_PROV_CLIENT_INFO  "<MacBookPro13,3> <Mac OS X;26.6;25F84> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
 #define RW_ANI_PROV_USER_AGENT   "akd/1.0 CFNetwork/811.5.4 Darwin/16.7.0"
@@ -1226,7 +1228,7 @@ rw_ani_fnv64_pair(const std::string &a, const std::string &b)
 	return h;
 }
 
-/* RAM-only Configurator cs=0 session (NEVER written to disk) */
+/* AES-256-GCM encrypted Configurator cs=0 session (persisted 0600 in state_dir) */
 struct CfgStoreSession {
 	uint64_t dsid = 0ULL;
 	std::string guid;
@@ -1235,8 +1237,11 @@ struct CfgStoreSession {
 	std::string password_token;
 	std::string cookie_header;
 	int64_t created_ms = 0LL;
+	int64_t created_epoch_sec = 0LL;
 
 	void wipe() {
+		created_ms = 0LL;
+		created_epoch_sec = 0LL;
 		if (!password_token.empty()) {
 			mbedtls_platform_zeroize(password_token.data(), password_token.size());
 			password_token.clear();
@@ -1555,10 +1560,193 @@ struct AnisetteState {
 	std::string meta_path(void) const { return state_dir + "/state.json"; }
 	std::string prof_path(void) const { return state_dir + "/profile.bin"; }
 	std::string store_prof_path(void) const { return state_dir + "/store_profile.bin"; }
+	std::string cfg_sess_key_path(void) const { return state_dir + "/cfg_sess.key"; }
+	std::string cfg_sess_path(void) const { return state_dir + "/cfg_sess.enc"; }
 	std::string md_prof_path(uint64_t dsid) const {
 		char buf[128];
 		snprintf(buf, sizeof(buf), "/md_%llu.bin", (unsigned long long)dsid);
 		return state_dir + std::string(buf);
+	}
+
+	bool ensure_cfg_sess_key_locked(apple_auth::Bytes &key_out) const {
+		key_out.clear();
+		(void)mkdir("/private/var/hakios_sapd", 0755);
+		(void)mkdir(state_dir.c_str(), 0700);
+		(void)chmod(state_dir.c_str(), 0700);
+		if (read_whole_file(cfg_sess_key_path(), key_out, 256u) &&
+		    key_out.size() == apple_auth::session_key_size) {
+			return true;
+		}
+		if (!key_out.empty()) {
+			mbedtls_platform_zeroize(key_out.data(), key_out.size());
+			key_out.clear();
+		}
+		key_out = apple_auth::generate_session_key();
+		if (key_out.size() != apple_auth::session_key_size ||
+		    !atomic_write_file(cfg_sess_key_path(), key_out.data(), key_out.size(), 0600)) {
+			if (!key_out.empty()) {
+				mbedtls_platform_zeroize(key_out.data(), key_out.size());
+				key_out.clear();
+			}
+			return false;
+		}
+		return true;
+	}
+
+	bool save_cfg_sessions_locked(void) const {
+		if (cfg_sessions.empty()) {
+			unlink(cfg_sess_path().c_str());
+			return true;
+		}
+		apple_auth::Bytes key;
+		if (!ensure_cfg_sess_key_locked(key)) {
+			return false;
+		}
+		int64_t now_ms = rw_ani_monotonic_ms();
+		int64_t now_epoch = (int64_t)time(NULL);
+		std::vector<uint8_t> plain;
+		@autoreleasepool {
+			NSMutableArray *arr = [NSMutableArray arrayWithCapacity:cfg_sessions.size()];
+			for (const auto &kv : cfg_sessions) {
+				const CfgStoreSession &s = kv.second;
+				if (s.dsid == 0ULL || s.password_token.empty() ||
+				    (now_ms - s.created_ms) >= RW_ANI_CFG_SESSION_TTL_MS) {
+					continue;
+				}
+				int64_t ep = s.created_epoch_sec > 0LL ? s.created_epoch_sec : now_epoch;
+				NSDictionary *entry = @{
+					@"dsid": @(s.dsid),
+					@"guid": rw_safe_nsstr(s.guid.c_str(), @""),
+					@"storefront": rw_safe_nsstr(s.storefront.c_str(), @""),
+					@"purchase_url": rw_safe_nsstr(s.purchase_url.c_str(), @""),
+					@"passwordToken": rw_safe_nsstr(s.password_token.c_str(), @""),
+					@"cookie": rw_safe_nsstr(s.cookie_header.c_str(), @""),
+					@"created_epoch_sec": @(ep),
+				};
+				[arr addObject:entry];
+			}
+			if (arr.count == 0u) {
+				mbedtls_platform_zeroize(key.data(), key.size());
+				unlink(cfg_sess_path().c_str());
+				return true;
+			}
+			NSDictionary *root = @{
+				@"v": @1,
+				@"latest_dsid": @(cfg_latest_dsid),
+				@"sessions": arr,
+			};
+			NSData *jd = [NSJSONSerialization dataWithJSONObject:root options:0 error:nil];
+			if (jd.length > 0u) {
+				const uint8_t *jb = (const uint8_t *)jd.bytes;
+				plain.assign(jb, jb + jd.length);
+			}
+		}
+		if (plain.empty()) {
+			mbedtls_platform_zeroize(key.data(), key.size());
+			return false;
+		}
+		bool ok = false;
+		try {
+			apple_auth::Bytes enc = apple_auth::encrypt_session(
+			    apple_auth::ByteView(plain.data(), plain.size()),
+			    apple_auth::ByteView(key.data(), key.size()));
+			if (!enc.empty()) {
+				ok = atomic_write_file(cfg_sess_path(), enc.data(), enc.size(), 0600);
+			}
+		} catch (const std::exception &e) {
+			fprintf(stderr, "[redwood_anisetted] save_cfg_sessions encrypt error: %s\n", e.what());
+			ok = false;
+		}
+		mbedtls_platform_zeroize(plain.data(), plain.size());
+		mbedtls_platform_zeroize(key.data(), key.size());
+		return ok;
+	}
+
+	void load_cfg_sessions_locked(void) {
+		apple_auth::Bytes key;
+		std::vector<uint8_t> enc;
+		if (!read_whole_file(cfg_sess_key_path(), key, 256u) ||
+		    key.size() != apple_auth::session_key_size ||
+		    !read_whole_file(cfg_sess_path(), enc, 524288u)) {
+			if (!key.empty()) mbedtls_platform_zeroize(key.data(), key.size());
+			return;
+		}
+		apple_auth::Bytes plain;
+		try {
+			plain = apple_auth::decrypt_session(
+			    apple_auth::ByteView(enc.data(), enc.size()),
+			    apple_auth::ByteView(key.data(), key.size()));
+		} catch (const std::exception &e) {
+			fprintf(stderr, "[redwood_anisetted] persisted cfg_sessions decrypt error (%s), unlinking\n", e.what());
+			unlink(cfg_sess_path().c_str());
+			mbedtls_platform_zeroize(key.data(), key.size());
+			return;
+		}
+		mbedtls_platform_zeroize(key.data(), key.size());
+		if (plain.empty()) {
+			fprintf(stderr, "[redwood_anisetted] persisted cfg_sessions invalid/tampered, unlinking\n");
+			unlink(cfg_sess_path().c_str());
+			return;
+		}
+		int64_t now_ms = rw_ani_monotonic_ms();
+		int64_t now_epoch = (int64_t)time(NULL);
+		size_t loaded_cnt = 0u;
+		bool any_expired = false;
+		@autoreleasepool {
+			NSData *jd = [NSData dataWithBytesNoCopy:plain.data() length:plain.size() freeWhenDone:NO];
+			id rootObj = [NSJSONSerialization JSONObjectWithData:jd options:0 error:nil];
+			if ([rootObj isKindOfClass:[NSDictionary class]]) {
+				NSDictionary *root = (NSDictionary *)rootObj;
+				NSArray *arr = [root[@"sessions"] isKindOfClass:[NSArray class]] ? root[@"sessions"] : nil;
+				uint64_t latest = [root[@"latest_dsid"] respondsToSelector:@selector(unsignedLongLongValue)]
+				    ? [root[@"latest_dsid"] unsignedLongLongValue] : 0ULL;
+				for (id item in arr) {
+					if (![item isKindOfClass:[NSDictionary class]]) continue;
+					NSDictionary *d = (NSDictionary *)item;
+					uint64_t ds = [d[@"dsid"] respondsToSelector:@selector(unsignedLongLongValue)]
+					    ? [d[@"dsid"] unsignedLongLongValue] : 0ULL;
+					NSString *ptok = [d[@"passwordToken"] isKindOfClass:[NSString class]] ? d[@"passwordToken"] : nil;
+					int64_t savedEp = [d[@"created_epoch_sec"] respondsToSelector:@selector(longLongValue)]
+					    ? [d[@"created_epoch_sec"] longLongValue] : 0LL;
+					int64_t restored_ms = 0LL;
+					if (ds == 0ULL || ptok.length == 0u || ptok.UTF8String == NULL) {
+						continue;
+					}
+					if (!rw_cfg_session_restore_created_ms(savedEp, now_epoch, now_ms,
+					        RW_ANI_CFG_SESSION_TTL_MS, &restored_ms)) {
+						any_expired = true;
+						continue;
+					}
+					CfgStoreSession s;
+					s.dsid = ds;
+					NSString *guid = [d[@"guid"] isKindOfClass:[NSString class]] ? d[@"guid"] : @"";
+					NSString *sf = [d[@"storefront"] isKindOfClass:[NSString class]] ? d[@"storefront"] : @"";
+					NSString *purl = [d[@"purchase_url"] isKindOfClass:[NSString class]] ? d[@"purchase_url"] : @"";
+					NSString *ck = [d[@"cookie"] isKindOfClass:[NSString class]] ? d[@"cookie"] : @"";
+					s.guid = (guid.UTF8String != NULL) ? guid.UTF8String : "";
+					s.storefront = (sf.UTF8String != NULL) ? sf.UTF8String : "";
+					s.purchase_url = (purl.UTF8String != NULL) ? purl.UTF8String : "";
+					s.password_token = ptok.UTF8String;
+					s.cookie_header = (ck.UTF8String != NULL) ? ck.UTF8String : "";
+					s.created_ms = restored_ms;
+					s.created_epoch_sec = savedEp;
+					cfg_sessions[ds] = std::move(s);
+					loaded_cnt++;
+				}
+				if (latest != 0ULL && cfg_sessions.find(latest) != cfg_sessions.end()) {
+					cfg_latest_dsid = latest;
+				} else if (!cfg_sessions.empty()) {
+					cfg_latest_dsid = cfg_sessions.begin()->first;
+				}
+			}
+		}
+		mbedtls_platform_zeroize(plain.data(), plain.size());
+		if (any_expired) {
+			(void)save_cfg_sessions_locked();
+		}
+		if (loaded_cnt > 0u) {
+			fprintf(stderr, "[redwood_anisetted] loaded %zu persisted encrypted cfg_session(s)\n", loaded_cnt);
+		}
 	}
 
 	void sweep_prov_locked(int64_t now) {
@@ -1602,6 +1790,7 @@ struct AnisetteState {
 	}
 
 	void load_from_disk_locked(void) {
+		load_cfg_sessions_locked();
 		std::vector<uint8_t> mb;
 		if (!read_whole_file(meta_path(), mb, 16384u)) {
 			return;
@@ -2258,6 +2447,7 @@ struct AnisetteState {
 			kv.second.wipe();
 		}
 		cfg_sessions.clear();
+		unlink(cfg_sess_path().c_str());
 		cfg_pending_2fa.wipe();
 		cfg_latest_dsid = 0ULL;
 		cfg_last_cred_fp = 0ULL;
@@ -2741,6 +2931,7 @@ struct AnisetteState {
 						sess.password_token = (ptok.UTF8String != NULL) ? ptok.UTF8String : "";
 						sess.cookie_header = (ckStr.UTF8String != NULL) ? ckStr.UTF8String : "";
 						sess.created_ms = rw_ani_monotonic_ms();
+						sess.created_epoch_sec = (int64_t)time(NULL);
 
 						pthread_mutex_lock(&mu);
 						if (cfg_sessions.size() >= 8u && cfg_sessions.find(ds) == cfg_sessions.end()) {
@@ -2760,6 +2951,7 @@ struct AnisetteState {
 						cfg_sessions[ds] = std::move(sess);
 						cfg_latest_dsid = ds;
 						cfg_pending_2fa.wipe();
+						bool persisted = save_cfg_sessions_locked();
 						ok_stored = true;
 						cfg_last_outcome = "ok";
 						cfg_last_cred_fp = job->cred_fp;
@@ -2769,8 +2961,8 @@ struct AnisetteState {
 						cfg_in_flight_dsid = 0ULL;
 						pthread_mutex_unlock(&mu);
 
-						rw_ani_diag_log("[redwood_anisetted] cfg_auth OK dsid=%llu host=%.48s cookies=[%.96s]\n",
-						    (unsigned long long)ds, host.UTF8String ?: "none",
+						rw_ani_diag_log("[redwood_anisetted] cfg_auth OK dsid=%llu persisted=%d host=%.48s cookies=[%.96s]\n",
+						    (unsigned long long)ds, persisted ? 1 : 0, host.UTF8String ?: "none",
 						    rootNames.empty() ? "none" : rootNames.c_str());
 					} else {
 						long ec = [rd[@"errorCode"] respondsToSelector:@selector(longValue)]
@@ -2911,7 +3103,7 @@ struct AnisetteState {
 		}
 		if (dsid_hint != 0ULL) {
 			auto sit = cfg_sessions.find(dsid_hint);
-			if (sit != cfg_sessions.end() && (now_ms - sit->second.created_ms) <= 14400000LL) {
+			if (sit != cfg_sessions.end() && (now_ms - sit->second.created_ms) < RW_ANI_CFG_SESSION_TTL_MS) {
 				pthread_mutex_unlock(&mu);
 				mbedtls_platform_zeroize(password.data(), password.size());
 				mbedtls_platform_zeroize(apple_id.data(), apple_id.size());
@@ -3372,6 +3564,7 @@ struct AnisetteState {
 		cfg_last_cred_ms = 0LL;
 		cfg_last_cred_ok = false;
 		cfg_last_outcome = "erased";
+		(void)save_cfg_sessions_locked();
 		pthread_mutex_unlock(&mu);
 	}
 
@@ -3382,9 +3575,13 @@ struct AnisetteState {
 		uint64_t lookup = (dsid_hint != 0ULL) ? dsid_hint : cfg_latest_dsid;
 		auto it = (lookup != 0ULL) ? cfg_sessions.find(lookup) : cfg_sessions.end();
 		if (it != cfg_sessions.end()) {
-			if ((now_ms - it->second.created_ms) > 14400000LL) {
+			if ((now_ms - it->second.created_ms) >= RW_ANI_CFG_SESSION_TTL_MS) {
 				it->second.wipe();
 				cfg_sessions.erase(it);
+				if (cfg_latest_dsid == lookup) {
+					cfg_latest_dsid = cfg_sessions.empty() ? 0ULL : cfg_sessions.begin()->first;
+				}
+				(void)save_cfg_sessions_locked();
 			} else {
 				const CfgStoreSession &s = it->second;
 				@autoreleasepool {

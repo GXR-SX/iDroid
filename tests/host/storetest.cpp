@@ -881,6 +881,23 @@ static void test_bag_payload_extraction_and_urls() {
         "cookie path requires segment boundary");
 }
 
+static void test_cfg_session_restore_ttl() {
+  const int64_t kTtlMs = 7LL * 24LL * 3600LL * 1000LL;
+  int64_t created_ms = 0LL;
+  check(rw_cfg_session_restore_created_ms(1700000000LL, 1700086400LL, 500000LL, kTtlMs, &created_ms) &&
+        created_ms == (500000LL - 86400LL * 1000LL),
+        "cfg session 1-day old restores monotonic age within 7-day TTL");
+  check(!rw_cfg_session_restore_created_ms(1700000000LL, 1700000000LL + 7LL * 86400LL, 500000LL, kTtlMs, &created_ms),
+        "cfg session at exact 7-day TTL boundary is expired");
+  check(!rw_cfg_session_restore_created_ms(0LL, 1700000000LL, 500000LL, kTtlMs, &created_ms),
+        "cfg session with missing epoch is rejected");
+  check(rw_cfg_session_restore_created_ms(1700001000LL, 1700000000LL, 500000LL, kTtlMs, &created_ms) &&
+        created_ms == 500000LL,
+        "cfg session tolerates small backward clock adjustment");
+  check(!rw_cfg_session_restore_created_ms(1700010000LL, 1700000000LL, 500000LL, kTtlMs, &created_ms),
+        "cfg session rejects large future clock skew");
+}
+
 int main() {
   test_register_success_cooldown();
   test_storefront_sync();
@@ -897,6 +914,7 @@ int main() {
   test_fp_xattr_and_native_buy_fallback();
   test_utf8_sanitizer_clean_headers_and_cfg_cs0();
   test_bag_payload_extraction_and_urls();
+  test_cfg_session_restore_ttl();
   if (failures) {
     fprintf(stderr, "storetest: %d failed\n", failures);
     return 1;
