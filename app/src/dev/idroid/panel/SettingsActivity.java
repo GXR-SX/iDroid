@@ -1778,26 +1778,28 @@ public final class SettingsActivity extends Activity {
         }
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
-        box.setPadding(dp(20), dp(8), dp(20), 0);
-        android.widget.EditText input = new android.widget.EditText(this);
+        box.setPadding(dp(4), dp(4), dp(4), 0);
+        int fieldPad = dp(14);
+        EditText input = new EditText(this);
         input.setHint(R.string.store_cred_selector_hint);
         input.setHintTextColor(GREY);
         input.setTextColor(WHITE);
         input.setTypeface(Typeface.MONOSPACE);
+        input.setBackgroundResource(R.drawable.dialog_input_bg);
+        input.setPadding(fieldPad, dp(12), fieldPad, dp(12));
         input.setSingleLine();
-        input.setInputType(android.text.InputType.TYPE_CLASS_TEXT
-                | android.text.InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD);
+        input.setInputType(InputType.TYPE_CLASS_TEXT
+                | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD);
         box.addView(input);
 
-        AlertDialog dialog = new AlertDialog.Builder(this, R.style.Idroid_Dialog)
+        Dialogs.Modal dialog = Dialogs.builder(this)
                 .setTitle(R.string.store_cred_selector_title)
                 .setMessage(R.string.store_cred_selector_message)
                 .setView(box)
                 .setNegativeButton(android.R.string.cancel, null)
                 .setPositiveButton(android.R.string.ok, null)
-                .create();
-        dialog.show();
-        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+                .show();
+        dialog.getButton(android.content.DialogInterface.BUTTON_POSITIVE).setOnClickListener(v -> {
             String sel = input.getText() == null ? "" : input.getText().toString().trim();
             if (!FP_SELECTOR_PATTERN.matcher(sel).matches()) {
                 input.setError(getString(R.string.store_cred_selector_invalid));
