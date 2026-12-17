@@ -821,6 +821,41 @@ static void test_utf8_sanitizer_clean_headers_and_cfg_cs0() {
         "MZFinance.* error keys are not redacted to <R>");
 }
 
+static void test_bag_payload_extraction_and_urls() {
+  const char *wrapped =
+      "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"no\"?>\n"
+      "<Document xmlns=\"http://www.apple.com/itms/\">\n<Protocol>\n"
+      "<plist version=\"1.0\"><dict><key>a</key><string>b</string></dict></plist>\n"
+      "</Protocol>\n</Document>\n";
+  size_t off = 0u, plen = 0u;
+  check(!rw_store_is_json_payload((const uint8_t *)wrapped, strlen(wrapped)),
+        "XML Document bag is not JSON");
+  check(rw_store_extract_plist_slice((const uint8_t *)wrapped, strlen(wrapped), &off, &plen),
+        "extract plist slice from Document/Protocol wrapper succeeds");
+  check(plen == strlen("<plist version=\"1.0\"><dict><key>a</key><string>b</string></dict></plist>"),
+        "extracted plist slice matches exact <plist>...</plist> bounds");
+  check(memcmp(wrapped + off, "<plist version=\"1.0\">", 21u) == 0 &&
+        memcmp(wrapped + off + plen - 8u, "</plist>", 8u) == 0,
+        "extracted slice starts at <plist and ends at </plist>");
+
+  const char *raw_plist = "  \n<plist version=\"1.0\"><dict/></plist>";
+  check(rw_store_extract_plist_slice((const uint8_t *)raw_plist, strlen(raw_plist), &off, &plen),
+        "extract raw plist succeeds");
+  check(off == 3u && plen == strlen("<plist version=\"1.0\"><dict/></plist>"),
+        "raw plist skips leading whitespace");
+
+  const char *json_bag = " \t\n{\"urlBag\":{}}";
+  check(rw_store_is_json_payload((const uint8_t *)json_bag, strlen(json_bag)),
+        "JSON payload detected after whitespace");
+
+  check(rw_store_url_is_apple_https("https://init.itunes.apple.com/bag.xml?guid=00"),
+        "apple.com HTTPS URL allowed for bag redirect");
+  check(!rw_store_url_is_apple_https("https://evil.com/bag.xml"),
+        "non-apple URL rejected for bag redirect");
+  check(!rw_store_url_is_apple_https("http://init.itunes.apple.com/bag.xml"),
+        "plaintext HTTP URL rejected");
+}
+
 int main() {
   test_register_success_cooldown();
   test_storefront_sync();
@@ -836,6 +871,7 @@ int main() {
   test_configurator_gate_and_redirect();
   test_fp_xattr_and_native_buy_fallback();
   test_utf8_sanitizer_clean_headers_and_cfg_cs0();
+  test_bag_payload_extraction_and_urls();
   if (failures) {
     fprintf(stderr, "storetest: %d failed\n", failures);
     return 1;

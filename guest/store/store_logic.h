@@ -1289,6 +1289,118 @@ rw_cfg_auth_is_2fa_required(long error_code, const char *failure_type, const cha
 	       strcmp(customer_msg, "MZFinance.BadLogin.Configurator_message") == 0;
 }
 
+static inline bool
+rw_store_is_json_payload(const uint8_t *data, size_t len)
+{
+	if (data == NULL || len == 0u) {
+		return false;
+	}
+	size_t i = 0u;
+	while (i < len && (data[i] == ' ' || data[i] == '\t' || data[i] == '\r' || data[i] == '\n')) {
+		i++;
+	}
+	return i < len && (data[i] == '{' || data[i] == '[');
+}
+
+static inline bool
+rw_store_extract_plist_slice(
+    const uint8_t *data,
+    size_t len,
+    size_t *off_out,
+    size_t *len_out)
+{
+	if (off_out != NULL) {
+		*off_out = 0u;
+	}
+	if (len_out != NULL) {
+		*len_out = 0u;
+	}
+	if (data == NULL || len == 0u) {
+		return false;
+	}
+	size_t i = 0u;
+	while (i < len && (data[i] == ' ' || data[i] == '\t' || data[i] == '\r' || data[i] == '\n')) {
+		i++;
+	}
+	if (i >= len) {
+		return false;
+	}
+	if (data[i] == '<') {
+		static const char k_open[] = "<plist";
+		static const char k_close[] = "</plist>";
+		size_t start = SIZE_MAX;
+		for (size_t pos = i; pos + 6u <= len; pos++) {
+			if (memcmp(data + pos, k_open, 6u) == 0 &&
+			    (pos + 6u == len || data[pos + 6u] == '>' || data[pos + 6u] == ' ' ||
+			     data[pos + 6u] == '\t' || data[pos + 6u] == '\r' || data[pos + 6u] == '\n')) {
+				start = pos;
+				break;
+			}
+		}
+		if (start != SIZE_MAX) {
+			size_t end_tag = SIZE_MAX;
+			for (size_t pos = start + 6u; pos + 8u <= len; pos++) {
+				if (memcmp(data + pos, k_close, 8u) == 0) {
+					end_tag = pos;
+				}
+			}
+			if (end_tag != SIZE_MAX) {
+				if (off_out != NULL) {
+					*off_out = start;
+				}
+				if (len_out != NULL) {
+					*len_out = (end_tag + 8u) - start;
+				}
+				return true;
+			}
+		}
+	}
+	if (off_out != NULL) {
+		*off_out = 0u;
+	}
+	if (len_out != NULL) {
+		*len_out = len;
+	}
+	return true;
+}
+
+static inline bool
+rw_store_url_is_apple_https(const char *url)
+{
+	if (url == NULL || !rw_store_has_prefix_ci(url, "https://")) {
+		return false;
+	}
+	size_t len = strlen(url);
+	if (len <= 10u || len > 2048u) {
+		return false;
+	}
+	for (size_t i = 0u; i < len; i++) {
+		unsigned char c = (unsigned char)url[i];
+		if (c <= 0x20u || c >= 0x7fu || c == '\\' || c == '#') {
+			return false;
+		}
+	}
+	const char *h0 = url + 8u;
+	const char *h1 = h0;
+	while (*h1 != '\0' && *h1 != '/' && *h1 != '?') {
+		unsigned char c = (unsigned char)*h1;
+		if (c == '@' || c == ':' || c == '%') {
+			return false;
+		}
+		h1++;
+	}
+	size_t hlen = (size_t)(h1 - h0);
+	if (hlen < 11u || hlen >= 128u) {
+		return false;
+	}
+	char host[128];
+	memcpy(host, h0, hlen);
+	host[hlen] = '\0';
+	static const char k_suf[] = ".apple.com";
+	size_t slen = sizeof(k_suf) - 1u;
+	return rw_store_str_eq_ci(host + (hlen - slen), k_suf);
+}
+
 #ifdef __cplusplus
 }
 #endif

@@ -3665,7 +3665,12 @@ rw_store_should_tee_appstore_diag(void)
 	return g_is_appstore || g_is_appstored || g_is_ams_ui_proc || g_is_authkit_ui ||
 	    g_is_fp_diag_only || g_is_accountsd || g_is_akd ||
 	    g_is_preferences || g_is_appleaccountd ||
+	    g_is_cloudd || g_is_cdpd ||
 	    strcmp(g_proc, "bird") == 0 ||
+	    strcmp(g_proc, "com.apple.sbd") == 0 ||
+	    strcmp(g_proc, "ProtectedCloudKeySyncing") == 0 ||
+	    strcmp(g_proc, "iCloudDriveFileProvider") == 0 ||
+	    strcmp(g_proc, "com.apple.CloudDocs.iCloudDriveFileProvider") == 0 ||
 	    strcmp(g_proc, "familycircled") == 0 ||
 	    strcmp(g_proc, "amsaccountsd") == 0 ||
 	    strcmp(g_proc, "amsengagementd") == 0 ||
@@ -9961,10 +9966,13 @@ hook_nserror_init(__attribute__((ns_consumed)) id self, SEL _cmd, id domain, NSI
 		bool emit = false;
 		if (ds != NULL) {
 			bool is_bird = (strcmp(g_proc, "bird") == 0);
+			bool is_pcs_daemon = g_is_cdpd ||
+			    strcmp(g_proc, "ProtectedCloudKeySyncing") == 0 ||
+			    strcmp(g_proc, "com.apple.sbd") == 0;
 			bool is_store_auth = (g_is_accountsd || g_is_appstore || g_is_appstored ||
 			    g_is_ams_ui_proc || g_is_authkit_ui ||
 			    strcmp(g_proc, "amsaccountsd") == 0 || strcmp(g_proc, "itunesstored") == 0);
-			if (g_is_fp_diag_only || is_bird || g_is_cloudd) {
+			if (g_is_fp_diag_only || is_bird || g_is_cloudd || is_pcs_daemon) {
 				bool ignore = (strcmp(ds, "NSPOSIXErrorDomain") == 0 && (code == 2 || code == 17)) ||
 				    (strcmp(ds, "NSCocoaErrorDomain") == 0 && (code == 4 || code == 260 || code == 516)) ||
 				    (strcmp(ds, "NSURLErrorDomain") == 0 && code == -999) ||
@@ -10063,7 +10071,10 @@ rw_install_nserror_diag_hooks(void)
 {
 	static bool done_err = false;
 	bool want = g_is_fp_diag_only || g_is_akd || g_is_preferences || g_is_appleaccountd ||
-	    g_is_cloudd || strcmp(g_proc, "bird") == 0 ||
+	    g_is_cloudd || g_is_cdpd ||
+	    strcmp(g_proc, "bird") == 0 ||
+	    strcmp(g_proc, "ProtectedCloudKeySyncing") == 0 ||
+	    strcmp(g_proc, "com.apple.sbd") == 0 ||
 	    g_is_accountsd || g_is_appstore || g_is_appstored || g_is_ams_ui_proc ||
 	    g_is_authkit_ui || strcmp(g_proc, "amsaccountsd") == 0 ||
 	    strcmp(g_proc, "itunesstored") == 0;
@@ -12045,23 +12056,40 @@ rw_adjust_kc_dict(CFDictionaryRef dict)
 	}
 	CFTypeRef ac = CFDictionaryGetValue(dict, kSecAttrAccessControl);
 	CFTypeRef acc = CFDictionaryGetValue(dict, kSecAttrAccessible);
-	if (ac != NULL) {
-		CFMutableDictionaryRef copy = CFDictionaryCreateMutableCopy(NULL, 0, dict);
-		if (copy != NULL) {
+	CFTypeRef priv = CFDictionaryGetValue(dict, kSecPrivateKeyAttrs);
+	CFTypeRef pub = CFDictionaryGetValue(dict, kSecPublicKeyAttrs);
+	CFDictionaryRef privAdj = (priv != NULL && CFGetTypeID(priv) == CFDictionaryGetTypeID())
+	    ? rw_adjust_kc_dict((CFDictionaryRef)priv) : NULL;
+	CFDictionaryRef pubAdj = (pub != NULL && CFGetTypeID(pub) == CFDictionaryGetTypeID())
+	    ? rw_adjust_kc_dict((CFDictionaryRef)pub) : NULL;
+	bool needTop = (ac != NULL) ||
+	    (acc != NULL && CFGetTypeID(acc) == CFStringGetTypeID() &&
+	     CFEqual(acc, kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly));
+	if (!needTop && privAdj == NULL && pubAdj == NULL) {
+		return NULL;
+	}
+	CFMutableDictionaryRef copy = CFDictionaryCreateMutableCopy(NULL, 0, dict);
+	if (copy != NULL) {
+		if (ac != NULL) {
 			CFDictionaryRemoveValue(copy, kSecAttrAccessControl);
 			CFDictionarySetValue(copy, kSecAttrAccessible, kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly);
-		}
-		return copy;
-	}
-	if (acc != NULL && CFGetTypeID(acc) == CFStringGetTypeID() &&
-	    CFEqual(acc, kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly)) {
-		CFMutableDictionaryRef copy = CFDictionaryCreateMutableCopy(NULL, 0, dict);
-		if (copy != NULL) {
+		} else if (needTop) {
 			CFDictionarySetValue(copy, kSecAttrAccessible, kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly);
 		}
-		return copy;
+		if (privAdj != NULL) {
+			CFDictionarySetValue(copy, kSecPrivateKeyAttrs, privAdj);
+		}
+		if (pubAdj != NULL) {
+			CFDictionarySetValue(copy, kSecPublicKeyAttrs, pubAdj);
+		}
 	}
-	return NULL;
+	if (privAdj != NULL) {
+		CFRelease(privAdj);
+	}
+	if (pubAdj != NULL) {
+		CFRelease(pubAdj);
+	}
+	return copy;
 }
 
 static OSStatus
@@ -12102,8 +12130,25 @@ hook_SecItemUpdate(CFDictionaryRef query, CFDictionaryRef attrs)
 	return st;
 }
 
+static SecKeyRef
+hook_SecKeyCreateRandomKey(CFDictionaryRef params, CFErrorRef *error)
+{
+	if (!g_needs_kc_compat || t_in_sec_item > 0) {
+		return SecKeyCreateRandomKey(params, error);
+	}
+	t_in_sec_item++;
+	CFDictionaryRef adj = rw_adjust_kc_dict(params);
+	SecKeyRef res = SecKeyCreateRandomKey(adj != NULL ? adj : params, error);
+	if (adj != NULL) {
+		CFRelease(adj);
+	}
+	t_in_sec_item--;
+	return res;
+}
+
 RW_DYLD_INTERPOSE(hook_SecItemAdd, SecItemAdd);
 RW_DYLD_INTERPOSE(hook_SecItemUpdate, SecItemUpdate);
+RW_DYLD_INTERPOSE(hook_SecKeyCreateRandomKey, SecKeyCreateRandomKey);
 
 static void
 install_akd_kc_hooks(void)
@@ -12118,15 +12163,16 @@ install_akd_kc_hooks(void)
 		return;
 	}
 	kc_done = true;
-	struct rebinding rebs[2] = {
+	struct rebinding rebs[3] = {
 		{ "SecItemAdd", (void *)hook_SecItemAdd, NULL },
 		{ "SecItemUpdate", (void *)hook_SecItemUpdate, NULL },
+		{ "SecKeyCreateRandomKey", (void *)hook_SecKeyCreateRandomKey, NULL },
 	};
-	(void)rebind_symbols(rebs, 2);
+	(void)rebind_symbols(rebs, 3);
 	pthread_mutex_unlock(&g_kc_hook_mu);
-	rw_record_boot_hooks(RW_GRP_KC, 2);
+	rw_record_boot_hooks(RW_GRP_KC, 3);
 	if (g_store_verbose) {
-		rw_log("redwood_store[%s]: installed SecItemAdd/SecItemUpdate protection-class mapping\n", g_proc);
+		rw_log("redwood_store[%s]: installed SecItemAdd/SecItemUpdate/SecKeyCreateRandomKey protection-class mapping\n", g_proc);
 	}
 }
 
@@ -18781,7 +18827,7 @@ rw_dd_maybe_rewrite_native_buy_dialog(id data, id task, NSURL *fallbackURL, bool
 		if (aniBase != nil && rw_anisette_is_loopback_url(aniBase.UTF8String)) {
 			NSString *cfgPath = [NSString stringWithFormat:@"/store/cfg_session?dsid=%llu",
 			    (unsigned long long)dsid];
-			for (int poll = 0; poll < 40; poll++) {
+			for (int poll = 0; poll < 60; poll++) {
 				long cst = 0L;
 				NSData *cresp = rw_anisette_loopback_req(@"GET", cfgPath, nil, nil, &cst);
 				cfgSessionHttp = cst;
@@ -22468,11 +22514,10 @@ redwood_store26_init(void)
 		return;
 	}
 	if (g_is_cdpd) {
+		rw_install_nserror_diag_hooks();
 		install_cdpd_hooks();
-		if (rw_store_should_log_boot_banner(false, false, g_store_verbose)) {
-			rw_format_boot_hooks(hooks_buf, sizeof(hooks_buf));
-			rw_log("redwood_store[cdpd]: loaded (cdpd_guard=1 hooks=%s)\n", hooks_buf);
-		}
+		rw_format_boot_hooks(hooks_buf, sizeof(hooks_buf));
+		rw_log("redwood_store[cdpd]: loaded (cdpd_guard=1 hooks=%s)\n", hooks_buf);
 		return;
 	}
 	if (g_is_icloud_kc_only) {
@@ -22487,12 +22532,17 @@ redwood_store26_init(void)
 			int sb_res = sb_fn != NULL ? sb_fn(getpid(), NULL, 0) : -1;
 			rw_log("redwood_store[bird]: loaded (kc=1 crash+nserror diag armed stack=24M sb=%d)\n", sb_res);
 		}
+		bool is_pcs_sync = (strcmp(g_proc, "ProtectedCloudKeySyncing") == 0 ||
+		    strcmp(g_proc, "com.apple.sbd") == 0);
 		if (g_is_cloudd) {
 			rw_install_nserror_diag_hooks();
 			install_cloudd_compat_hooks();
 			rw_cloudd_register_add_image_if_needed();
+		} else if (is_pcs_sync) {
+			rw_install_nserror_diag_hooks();
 		}
-		if (rw_store_should_log_boot_banner(false, false, g_store_verbose)) {
+		if (g_is_cloudd || is_pcs_sync ||
+		    rw_store_should_log_boot_banner(false, false, g_store_verbose)) {
 			rw_format_boot_hooks(hooks_buf, sizeof(hooks_buf));
 			rw_log("redwood_store[%s]: loaded (icloud_kc_only=1 kc=1 cloudd_compat=%d hooks=%s)\n",
 			    g_proc, g_is_cloudd ? 1 : 0, hooks_buf);

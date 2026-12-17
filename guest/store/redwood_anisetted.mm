@@ -2012,8 +2012,43 @@ struct AnisetteState {
 		fprintf(stderr, "[redwood_anisetted] erased Store AMD profile\n");
 	}
 
+	static NSDictionary *decode_store_dict_payload(NSData *rawData) {
+		if (!rawData.length) {
+			return nil;
+		}
+		const uint8_t *bytes = (const uint8_t *)rawData.bytes;
+		size_t len = (size_t)rawData.length;
+		if (rw_store_is_json_payload(bytes, len)) {
+			id j = [NSJSONSerialization JSONObjectWithData:rawData options:0 error:nil];
+			return [j isKindOfClass:[NSDictionary class]] ? (NSDictionary *)j : nil;
+		}
+		size_t off = 0u, plen = 0u;
+		if (rw_store_extract_plist_slice(bytes, len, &off, &plen) && plen > 0u &&
+		    (off != 0u || plen != len)) {
+			NSData *slice = [NSData dataWithBytesNoCopy:(void *)(bytes + off)
+			                                     length:(NSUInteger)plen
+			                               freeWhenDone:NO];
+			if (slice.length > 0u) {
+				id pl = [NSPropertyListSerialization propertyListWithData:slice
+				                                                    options:0
+				                                                     format:NULL
+				                                                      error:nil];
+				if ([pl isKindOfClass:[NSDictionary class]]) {
+					return (NSDictionary *)pl;
+				}
+			}
+		}
+		id pl = [NSPropertyListSerialization propertyListWithData:rawData
+		                                                    options:0
+		                                                     format:NULL
+		                                                      error:nil];
+		return [pl isKindOfClass:[NSDictionary class]] ? (NSDictionary *)pl : nil;
+	}
+
 	bool load_cfg_bag_urls(const std::string &guid_hex,
-	    std::string &auth_url_out, std::string &sap_cert_url_out, std::string &sap_setup_url_out) {
+	    std::string &auth_url_out, std::string &sap_cert_url_out, std::string &sap_setup_url_out,
+	    std::string &reason_out) {
+		reason_out.clear();
 		pthread_mutex_lock(&mu);
 		if (!cfg_bag_auth_url.empty() && !cfg_bag_sap_cert_url.empty() && !cfg_bag_sap_setup_url.empty()) {
 			auth_url_out = cfg_bag_auth_url;
@@ -2024,7 +2059,7 @@ struct AnisetteState {
 		}
 		pthread_mutex_unlock(&mu);
 
-		NSString *bagURL = [NSString stringWithFormat:@"https://init.itunes.apple.com/bag.xml?guid=%s",
+		NSString *curBagURL = [NSString stringWithFormat:@"https://init.itunes.apple.com/bag.xml?guid=%s",
 		    guid_hex.c_str()];
 		NSDictionary *hdrs = @{
 			@"User-Agent": @RW_AUTH_NATIVE_CONFIGURATOR_UA_STR,
@@ -2033,16 +2068,50 @@ struct AnisetteState {
 			@"Accept-Language": @"en",
 		};
 		long st = 0L;
-		NSData *bagData = https_apple_ex(@"GET", bagURL, hdrs, nil, &st, NULL);
-		if (st != 200L || !bagData.length) {
+		NSData *bagData = nil;
+		for (unsigned redir = 0u; redir <= 2u; redir++) {
+			NSDictionary *rh = nil;
+			bagData = https_apple_ex(@"GET", curBagURL, hdrs, nil, &st, &rh);
+			if ((st == 301L || st == 302L || st == 303L || st == 307L || st == 308L) && redir < 2u) {
+				NSString *loc = nil;
+				for (id k in rh) {
+					if ([k isKindOfClass:[NSString class]] &&
+					    [(NSString *)k caseInsensitiveCompare:@"Location"] == NSOrderedSame &&
+					    [rh[k] isKindOfClass:[NSString class]]) {
+						loc = (NSString *)rh[k];
+						break;
+					}
+				}
+				NSURL *curU = [NSURL URLWithString:curBagURL];
+				NSURL *nextU = (loc.length > 0u && curU != nil)
+				    ? [NSURL URLWithString:loc relativeToURL:curU].absoluteURL : nil;
+				if (nextU.absoluteString.UTF8String != NULL &&
+				    rw_store_url_is_apple_https(nextU.absoluteString.UTF8String)) {
+					curBagURL = nextU.absoluteString;
+					continue;
+				}
+			}
+			break;
+		}
+		if (st != 200L) {
+			char rbuf[40];
+			snprintf(rbuf, sizeof(rbuf), "bag_http_%ld", st);
+			reason_out = rbuf;
 			fprintf(stderr, "[redwood_anisetted] cfg bag lookup failed http=%ld\n", st);
 			return false;
 		}
-		id pl = [NSPropertyListSerialization propertyListWithData:bagData options:0 format:NULL error:nil];
-		if (![pl isKindOfClass:[NSDictionary class]]) {
+		if (!bagData.length) {
+			reason_out = "bag_empty";
+			fprintf(stderr, "[redwood_anisetted] cfg bag lookup empty body\n");
 			return false;
 		}
-		NSDictionary *root = (NSDictionary *)pl;
+		NSDictionary *root = decode_store_dict_payload(bagData);
+		if (root == nil) {
+			reason_out = "bag_parse_fail";
+			fprintf(stderr, "[redwood_anisetted] cfg bag parse failed len=%lu\n",
+			    (unsigned long)bagData.length);
+			return false;
+		}
 		if ([root[@"urlBag"] isKindOfClass:[NSDictionary class]]) {
 			root = (NSDictionary *)root[@"urlBag"];
 		}
@@ -2051,6 +2120,7 @@ struct AnisetteState {
 		NSString *certStr = [root[@"sign-sap-setup-cert"] isKindOfClass:[NSString class]]
 		    ? (NSString *)root[@"sign-sap-setup-cert"] : nil;
 		if (!authStr.length || !certStr.length || authStr.UTF8String == NULL || certStr.UTF8String == NULL) {
+			reason_out = "bag_missing_keys";
 			fprintf(stderr, "[redwood_anisetted] cfg bag missing authenticateAccount/sap cert\n");
 			return false;
 		}
@@ -2059,6 +2129,7 @@ struct AnisetteState {
 			auth_u.push_back('/');
 		}
 		if (!rw_auth_configurator_redirect_allowed(auth_u.c_str())) {
+			reason_out = "bag_bad_auth_host";
 			fprintf(stderr, "[redwood_anisetted] cfg bag disallowed authenticateAccount host\n");
 			return false;
 		}
@@ -2102,10 +2173,10 @@ struct AnisetteState {
 			pthread_mutex_unlock(&mu);
 
 			bool ok_stored = false;
-			std::string auth_url, sap_cert_url, sap_setup_url;
-			if (!load_cfg_bag_urls(guid_hex, auth_url, sap_cert_url, sap_setup_url)) {
+			std::string auth_url, sap_cert_url, sap_setup_url, bag_reason;
+			if (!load_cfg_bag_urls(guid_hex, auth_url, sap_cert_url, sap_setup_url, bag_reason)) {
 				pthread_mutex_lock(&mu);
-				cfg_last_outcome = "bag_fail";
+				cfg_last_outcome = bag_reason.empty() ? "bag_fail" : bag_reason;
 				cfg_in_flight = false;
 				cfg_in_flight_dsid = 0ULL;
 				pthread_mutex_unlock(&mu);
@@ -2124,12 +2195,10 @@ struct AnisetteState {
 			    commonHdrs, nil, &stCert, NULL, true);
 			NSData *certBytes = nil;
 			if (stCert == 200L && certPlistData.length > 0u) {
-				id cpl = [NSPropertyListSerialization propertyListWithData:certPlistData options:0 format:NULL error:nil];
-				if ([cpl isKindOfClass:[NSDictionary class]]) {
-					id cv = ((NSDictionary *)cpl)[@"sign-sap-setup-cert"];
-					if ([cv isKindOfClass:[NSData class]]) {
-						certBytes = (NSData *)cv;
-					}
+				NSDictionary *cpl = decode_store_dict_payload(certPlistData);
+				id cv = cpl[@"sign-sap-setup-cert"];
+				if ([cv isKindOfClass:[NSData class]]) {
+					certBytes = (NSData *)cv;
 				}
 			}
 			if (!certBytes.length) {
@@ -2162,12 +2231,10 @@ struct AnisetteState {
 				    setupHdrs, sapReqPlist, &stSetup, NULL);
 				NSData *replyBuf = nil;
 				if (stSetup == 200L && setupResp.length > 0u) {
-					id spl = [NSPropertyListSerialization propertyListWithData:setupResp options:0 format:NULL error:nil];
-					if ([spl isKindOfClass:[NSDictionary class]]) {
-						id rv = ((NSDictionary *)spl)[@"sign-sap-setup-buffer"];
-						if ([rv isKindOfClass:[NSData class]]) {
-							replyBuf = (NSData *)rv;
-						}
+					NSDictionary *spl = decode_store_dict_payload(setupResp);
+					id rv = spl[@"sign-sap-setup-buffer"];
+					if ([rv isKindOfClass:[NSData class]]) {
+						replyBuf = (NSData *)rv;
 					}
 				}
 				if (!replyBuf.length) {
@@ -2353,9 +2420,8 @@ struct AnisetteState {
 
 			std::string outcome_tag = "unknown_fail";
 			if (finalStatus == 200L && finalBody.length > 0u) {
-				id rpl = [NSPropertyListSerialization propertyListWithData:finalBody options:0 format:NULL error:nil];
-				if ([rpl isKindOfClass:[NSDictionary class]]) {
-					NSDictionary *rd = (NSDictionary *)rpl;
+				NSDictionary *rd = decode_store_dict_payload(finalBody);
+				if (rd != nil) {
 					long plistSt = -1L;
 					if ([rd[@"status"] respondsToSelector:@selector(longValue)]) {
 						plistSt = [rd[@"status"] longValue];
