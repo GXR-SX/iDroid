@@ -1098,8 +1098,9 @@ rw_apple_no_redir_session(void)
 }
 
 static NSData *
-https_apple_ex2(NSString *method, NSString *urlStr, NSDictionary *hdrs, NSData *body,
-    long *statusOut, NSDictionary *__autoreleasing *respHdrsOut, bool allow_mzstatic)
+https_apple_ex3(NSString *method, NSString *urlStr, NSDictionary *hdrs, NSData *body,
+    long *statusOut, NSDictionary *__autoreleasing *respHdrsOut, bool allow_mzstatic,
+    bool fresh_session)
 {
 	if (statusOut) *statusOut = 0;
 	if (respHdrsOut) *respHdrsOut = nil;
@@ -1129,13 +1130,35 @@ https_apple_ex2(NSString *method, NSString *urlStr, NSDictionary *hdrs, NSData *
 		}
 	}
 
+	NSURLSession *oneSess = nil;
+	NSURLSession *sess = nil;
+	if (fresh_session) {
+		NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+		cfg.timeoutIntervalForRequest = 10.0;
+		cfg.timeoutIntervalForResource = 20.0;
+		cfg.requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
+		cfg.HTTPShouldUsePipelining = NO;
+		cfg.HTTPShouldSetCookies = NO;
+		cfg.HTTPCookieStorage = nil;
+		cfg.URLCache = nil;
+		cfg.HTTPMaximumConnectionsPerHost = 1;
+		RWAniNoRedirectDelegate *oneDel = [[RWAniNoRedirectDelegate alloc] init];
+		oneSess = [NSURLSession sessionWithConfiguration:cfg delegate:oneDel delegateQueue:nil];
+		sess = oneSess;
+	} else {
+		sess = rw_apple_no_redir_session();
+	}
+	if (sess == nil) {
+		return nil;
+	}
+
 	__block NSData *respData = nil;
 	__block long respStatus = 0;
 	__block NSDictionary *respHdrs = nil;
 	__block bool timedOut = false;
 	__block NSError *respErr = nil;
 	dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-	NSURLSessionDataTask *task = [rw_apple_no_redir_session() dataTaskWithRequest:req
+	NSURLSessionDataTask *task = [sess dataTaskWithRequest:req
 	    completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
 		long st = 0;
 		NSDictionary *rh = nil;
@@ -1155,7 +1178,12 @@ https_apple_ex2(NSString *method, NSString *urlStr, NSDictionary *hdrs, NSData *
 		pthread_mutex_unlock(&g_apple_http_mu);
 		dispatch_semaphore_signal(sem);
 	}];
-	if (task == nil) return nil;
+	if (task == nil) {
+		if (oneSess != nil) {
+			[oneSess invalidateAndCancel];
+		}
+		return nil;
+	}
 	[task resume];
 
 	int64_t deadline = rw_ani_monotonic_ms() + 22000LL;
@@ -1190,9 +1218,15 @@ https_apple_ex2(NSString *method, NSString *urlStr, NSDictionary *hdrs, NSData *
 
 	if (wait_rc != 0) {
 		[task cancel];
+		if (oneSess != nil) {
+			[oneSess invalidateAndCancel];
+		}
 		fprintf(stderr, "[redwood_anisetted] HTTPS %s %s %s\n",
 		    method.UTF8String, host.UTF8String, g_stop ? "cancelled" : "timed out");
 		return nil;
+	}
+	if (oneSess != nil) {
+		[oneSess finishTasksAndInvalidate];
 	}
 	if (outErr != nil && outStatus == 0) {
 		fprintf(stderr, "[redwood_anisetted] HTTPS %s %s error: %s\n",
@@ -1202,6 +1236,13 @@ https_apple_ex2(NSString *method, NSString *urlStr, NSDictionary *hdrs, NSData *
 	if (statusOut) *statusOut = outStatus;
 	if (respHdrsOut) *respHdrsOut = outHdrs;
 	return outData;
+}
+
+static NSData *
+https_apple_ex2(NSString *method, NSString *urlStr, NSDictionary *hdrs, NSData *body,
+    long *statusOut, NSDictionary *__autoreleasing *respHdrsOut, bool allow_mzstatic)
+{
+	return https_apple_ex3(method, urlStr, hdrs, body, statusOut, respHdrsOut, allow_mzstatic, false);
 }
 
 static NSData *
@@ -1523,6 +1564,57 @@ struct PendingCfg2FA {
 	}
 };
 
+struct GsaPushJob {
+	uint64_t dsid_hint = 0ULL;
+	std::string apple_id;
+	std::string password;
+
+	~GsaPushJob() {
+		if (!password.empty()) {
+			mbedtls_platform_zeroize(password.data(), password.size());
+			password.clear();
+		}
+		if (!apple_id.empty()) {
+			mbedtls_platform_zeroize(apple_id.data(), apple_id.size());
+			apple_id.clear();
+		}
+	}
+};
+
+struct Gsa2FASrpResult {
+	std::string id_tok;
+	std::string trusted_url;
+	std::string secondary_url;
+	std::string au;
+	long hsc = 0L;
+	long sess_status = 0L;
+	bool already_sent = false;
+	std::string err;
+	int http_status = 503;
+
+	void wipe() {
+		if (!id_tok.empty()) {
+			mbedtls_platform_zeroize(id_tok.data(), id_tok.size());
+			id_tok.clear();
+		}
+		trusted_url.clear();
+		secondary_url.clear();
+		au.clear();
+		hsc = 0L;
+		sess_status = 0L;
+		already_sent = false;
+		err.clear();
+		http_status = 503;
+	}
+
+	~Gsa2FASrpResult() {
+		if (!id_tok.empty()) {
+			mbedtls_platform_zeroize(id_tok.data(), id_tok.size());
+			id_tok.clear();
+		}
+	}
+};
+
 /* ============================================================================
  * Persistent Clean-Room ADI State Manager
  * ============================================================================ */
@@ -1547,6 +1639,9 @@ struct AnisetteState {
 	bool cfg_in_flight = false;
 	uint64_t cfg_in_flight_dsid = 0ULL;
 	int64_t cfg_in_flight_since_ms = 0LL;
+	bool cfg_push_in_flight = false;
+	int64_t cfg_last_push_ms = 0LL;
+	uint64_t cfg_last_push_cred_fp = 0ULL;
 	uint64_t cfg_last_cred_fp = 0ULL;
 	int64_t cfg_last_cred_ms = 0LL;
 	bool cfg_last_cred_ok = false;
@@ -2594,6 +2689,315 @@ struct AnisetteState {
 		return true;
 	}
 
+	static dispatch_queue_t cfg_push_queue(void) {
+		static dispatch_queue_t q = nil;
+		static dispatch_once_t onceToken;
+		dispatch_once(&onceToken, ^{
+			q = dispatch_queue_create("dev.idroid.redwood.cfg_push", DISPATCH_QUEUE_SERIAL);
+		});
+		return q;
+	}
+
+	static NSMutableDictionary<NSString *, NSString *> *rw_gsa_make_base_hdrs(
+	    const std::string &mid, const std::string &otp, const std::string &rinfo,
+	    const std::string &lu, const std::string &dev_id) {
+		NSString *nowStr = rw_safe_nsstr(iso_utc_now().c_str(), @"");
+		return [NSMutableDictionary dictionaryWithDictionary:@{
+			@"X-Apple-I-MD": rw_safe_nsstr(otp.c_str(), @""),
+			@"X-Apple-I-MD-M": rw_safe_nsstr(mid.c_str(), @""),
+			@"X-Apple-I-MD-LU": rw_safe_nsstr(lu.c_str(), @""),
+			@"X-Apple-I-MD-RINFO": rw_safe_nsstr(rinfo.c_str(), @RW_ANI_DEFAULT_RINFO),
+			@"X-Mme-Device-Id": rw_safe_nsstr(dev_id.c_str(), @""),
+			@"X-MMe-Client-Info": @RW_ANI_PROV_CLIENT_INFO,
+			@"X-Apple-I-Client-Time": nowStr,
+			@"X-Apple-I-TimeZone": @"UTC",
+			@"X-Apple-Locale": @"en_US",
+		}];
+	}
+
+	bool gsa_run_srp_for_2fa(std::string &aid, std::string &pw,
+	    const std::string &mid, const std::string &otp, const std::string &rinfo,
+	    const std::string &lu, const std::string &dev_id, const char *log_tag,
+	    Gsa2FASrpResult &out) {
+		out.wipe();
+		const char *tag = (log_tag != NULL && log_tag[0] != '\0') ? log_tag : "cfg_gsa_2fa";
+
+		auto wipe_creds = [&]() {
+			if (!pw.empty()) {
+				mbedtls_platform_zeroize(pw.data(), pw.size());
+				pw.clear();
+			}
+			if (!aid.empty()) {
+				mbedtls_platform_zeroize(aid.data(), aid.size());
+				aid.clear();
+			}
+		};
+
+		@autoreleasepool {
+			auto makePlistHdrs = [&]() -> NSMutableDictionary<NSString *, NSString *> * {
+				NSMutableDictionary<NSString *, NSString *> *h = rw_gsa_make_base_hdrs(
+				    mid, otp, rinfo, lu, dev_id);
+				h[@"Content-Type"] = @"text/x-xml-plist";
+				h[@"Accept"] = @"*/*";
+				h[@"User-Agent"] = @"iCloud/7.4";
+				return h;
+			};
+
+			auto makeCpd = [&](NSDictionary *h) -> NSDictionary * {
+				return @{
+					@"bootstrap": @YES,
+					@"icscrec": @YES,
+					@"loc": @"en_US",
+					@"pbe": @NO,
+					@"prkgen": @YES,
+					@"svct": @"iCloud",
+					@"X-Apple-I-MD": h[@"X-Apple-I-MD"] ?: @"",
+					@"X-Apple-I-MD-M": h[@"X-Apple-I-MD-M"] ?: @"",
+					@"X-Apple-I-MD-LU": h[@"X-Apple-I-MD-LU"] ?: @"",
+					@"X-Apple-I-MD-RINFO": h[@"X-Apple-I-MD-RINFO"] ?: @"",
+					@"X-Mme-Device-Id": h[@"X-Mme-Device-Id"] ?: @"",
+					@"X-MMe-Client-Info": h[@"X-MMe-Client-Info"] ?: @"",
+					@"X-Apple-I-Client-Time": h[@"X-Apple-I-Client-Time"] ?: @"",
+					@"X-Apple-I-TimeZone": @"UTC",
+					@"X-Apple-Locale": @"en_US",
+				};
+			};
+
+			long st = 0L;
+			NSData *lkpData = https_apple_ex(@"GET", @"https://gsa.apple.com/grandslam/GsService2/lookup",
+			    makePlistHdrs(), nil, &st, NULL);
+			NSDictionary *lkpPl = (st == 200L && lkpData.length > 0u) ? decode_store_dict_payload(lkpData) : nil;
+			NSDictionary *urls = [lkpPl[@"urls"] isKindOfClass:[NSDictionary class]] ? (NSDictionary *)lkpPl[@"urls"] : nil;
+			NSString *gsURL = [urls[@"gsService"] isKindOfClass:[NSString class]] ? (NSString *)urls[@"gsService"] : nil;
+			NSString *trustedURL = [urls[@"trustedDeviceSecondaryAuth"] isKindOfClass:[NSString class]]
+			    ? (NSString *)urls[@"trustedDeviceSecondaryAuth"] : nil;
+			NSString *secURL = [urls[@"secondaryAuth"] isKindOfClass:[NSString class]]
+			    ? (NSString *)urls[@"secondaryAuth"] : nil;
+			if (!gsURL.length) {
+				rw_ani_diag_log("[redwood_anisetted] %s lookup failed http=%ld\n", tag, st);
+				wipe_creds();
+				out.err = "gsa_lookup_failed";
+				out.http_status = 503;
+				return false;
+			}
+			if (trustedURL.UTF8String != NULL) {
+				out.trusted_url = trustedURL.UTF8String;
+			}
+			if (secURL.UTF8String != NULL) {
+				out.secondary_url = secURL.UTF8String;
+			}
+
+			NSString *aidNs = [[NSString alloc] initWithBytes:aid.data() length:aid.size() encoding:NSUTF8StringEncoding];
+			if (!aidNs.length) {
+				wipe_creds();
+				out.err = "invalid_credentials";
+				out.http_status = 400;
+				return false;
+			}
+
+			apple_auth::SrpHandshake srp;
+			auto a2k = srp.public_key();
+			NSMutableDictionary *initHdrs = makePlistHdrs();
+			NSDictionary *initBodyDict = @{
+				@"Header": @{ @"Version": @"1.0.1" },
+				@"Request": @{
+					@"A2k": [NSData dataWithBytes:a2k.data() length:a2k.size()],
+					@"o": @"init",
+					@"ps": @[ @"s2k", @"s2k_fo" ],
+					@"u": aidNs,
+					@"cpd": makeCpd(initHdrs),
+				},
+			};
+			NSData *initXml = [NSPropertyListSerialization dataWithPropertyList:initBodyDict
+			                                                           format:NSPropertyListXMLFormat_v1_0
+			                                                          options:0 error:nil];
+			NSData *initResp = https_apple_ex(@"POST", gsURL, initHdrs, initXml, &st, NULL);
+			NSDictionary *initPl = (st == 200L && initResp.length > 0u) ? decode_store_dict_payload(initResp) : nil;
+			NSDictionary *initR = [initPl[@"Response"] isKindOfClass:[NSDictionary class]] ? (NSDictionary *)initPl[@"Response"] : nil;
+			NSDictionary *initS = [initR[@"Status"] isKindOfClass:[NSDictionary class]] ? (NSDictionary *)initR[@"Status"] : nil;
+			long initEc = [initS[@"ec"] respondsToSelector:@selector(longValue)] ? [initS[@"ec"] longValue] : -1L;
+			NSData *saltD = [initR[@"s"] isKindOfClass:[NSData class]] ? (NSData *)initR[@"s"] : nil;
+			NSData *srvB = [initR[@"B"] isKindOfClass:[NSData class]] ? (NSData *)initR[@"B"] : nil;
+			NSString *spStr = [initR[@"sp"] isKindOfClass:[NSString class]] ? (NSString *)initR[@"sp"] : nil;
+			NSString *cStr = [initR[@"c"] isKindOfClass:[NSString class]] ? (NSString *)initR[@"c"] : nil;
+			long iters = [initR[@"i"] respondsToSelector:@selector(longValue)] ? [initR[@"i"] longValue] : 0L;
+			if (st != 200L || initEc != 0L || !saltD.length || !srvB.length ||
+			    !spStr.length || spStr.UTF8String == NULL || !cStr.length || iters <= 0L) {
+				rw_ani_diag_log("[redwood_anisetted] %s gsa init failed http=%ld ec=%ld\n", tag, st, initEc);
+				wipe_creds();
+				out.err = "gsa_init_failed";
+				out.http_status = 503;
+				return false;
+			}
+
+			try {
+				auto proof = srp.complete(aid, pw,
+				    apple_auth::ByteView((const uint8_t *)saltD.bytes, saltD.length),
+				    apple_auth::ByteView((const uint8_t *)srvB.bytes, srvB.length),
+				    (int)iters, spStr.UTF8String);
+				mbedtls_platform_zeroize(pw.data(), pw.size());
+				pw.clear();
+
+				NSMutableDictionary *cmpHdrs = makePlistHdrs();
+				NSDictionary *cmpBodyDict = @{
+					@"Header": @{ @"Version": @"1.0.1" },
+					@"Request": @{
+						@"M1": [NSData dataWithBytes:proof.m1.data() length:proof.m1.size()],
+						@"c": cStr,
+						@"o": @"complete",
+						@"u": aidNs,
+						@"cpd": makeCpd(cmpHdrs),
+					},
+				};
+				mbedtls_platform_zeroize(aid.data(), aid.size());
+				aid.clear();
+
+				NSData *cmpXml = [NSPropertyListSerialization dataWithPropertyList:cmpBodyDict
+				                                                          format:NSPropertyListXMLFormat_v1_0
+				                                                         options:0 error:nil];
+				NSData *cmpResp = https_apple_ex(@"POST", gsURL, cmpHdrs, cmpXml, &st, NULL);
+				NSDictionary *cmpPl = (st == 200L && cmpResp.length > 0u) ? decode_store_dict_payload(cmpResp) : nil;
+				NSDictionary *cmpR = [cmpPl[@"Response"] isKindOfClass:[NSDictionary class]] ? (NSDictionary *)cmpPl[@"Response"] : nil;
+				NSDictionary *cmpS = [cmpR[@"Status"] isKindOfClass:[NSDictionary class]] ? (NSDictionary *)cmpR[@"Status"] : nil;
+				long cmpEc = [cmpS[@"ec"] respondsToSelector:@selector(longValue)] ? [cmpS[@"ec"] longValue] : -1L;
+				NSString *auStr = [cmpS[@"au"] isKindOfClass:[NSString class]] ? (NSString *)cmpS[@"au"] : nil;
+				long cmpHsc = [cmpS[@"hsc"] respondsToSelector:@selector(longValue)] ? [cmpS[@"hsc"] longValue] : 0L;
+				NSData *m2D = [cmpR[@"M2"] isKindOfClass:[NSData class]] ? (NSData *)cmpR[@"M2"] : nil;
+				NSData *spdD = [cmpR[@"spd"] isKindOfClass:[NSData class]] ? (NSData *)cmpR[@"spd"] : nil;
+				if (st != 200L || cmpEc != 0L || !m2D.length || !spdD.length) {
+					rw_ani_diag_log("[redwood_anisetted] %s gsa complete failed http=%ld ec=%ld\n", tag, st, cmpEc);
+					out.err = "gsa_complete_failed";
+					out.http_status = 503;
+					return false;
+				}
+				auto clear = proof.decrypt_session(
+				    apple_auth::ByteView((const uint8_t *)m2D.bytes, m2D.length),
+				    apple_auth::ByteView((const uint8_t *)spdD.bytes, spdD.length));
+				NSMutableData *wrapped = [NSMutableData dataWithBytes:clear.data() length:clear.size()];
+				mbedtls_platform_zeroize(clear.data(), clear.size());
+				NSString *rawClear = [[NSString alloc] initWithData:wrapped encoding:NSUTF8StringEncoding];
+				NSDictionary *sessPl = nil;
+				if (rawClear != nil) {
+					NSString *trimmed = [rawClear stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+					if ([trimmed hasPrefix:@"<dict>"]) {
+						NSString *full = [NSString stringWithFormat:@"<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\">%@</plist>", trimmed];
+						sessPl = decode_store_dict_payload([full dataUsingEncoding:NSUTF8StringEncoding]);
+					} else {
+						sessPl = decode_store_dict_payload(wrapped);
+					}
+				}
+				mbedtls_platform_zeroize(wrapped.mutableBytes, wrapped.length);
+				NSString *adsid = [sessPl[@"adsid"] isKindOfClass:[NSString class]] ? (NSString *)sessPl[@"adsid"] : nil;
+				NSString *gsTok = [sessPl[@"GsIdmsToken"] isKindOfClass:[NSString class]] ? (NSString *)sessPl[@"GsIdmsToken"] : nil;
+				if (!adsid.length || !gsTok.length || adsid.UTF8String == NULL || gsTok.UTF8String == NULL) {
+					rw_ani_diag_log("[redwood_anisetted] %s missing adsid/GsIdmsToken\n", tag);
+					out.err = "gsa_missing_identity_token";
+					out.http_status = 503;
+					return false;
+				}
+				long sessStatus = [sessPl[@"status-code"] respondsToSelector:@selector(longValue)]
+				    ? [sessPl[@"status-code"] longValue] : 0L;
+				std::string rawPair = std::string(adsid.UTF8String) + ":" + std::string(gsTok.UTF8String);
+				CfgWipeStr wipe_pair{rawPair};
+				out.id_tok = apple_auth::base64(apple_auth::ByteView((const uint8_t *)rawPair.data(), rawPair.size()));
+				out.au = (auStr.UTF8String != NULL) ? auStr.UTF8String : "";
+				out.hsc = cmpHsc;
+				out.sess_status = sessStatus;
+				out.already_sent = rw_gsa_trusted_device_already_sent(
+				    out.au.c_str(), out.sess_status, out.hsc);
+				out.http_status = 200;
+				return true;
+			} catch (const std::exception &e) {
+				wipe_creds();
+				rw_ani_diag_log("[redwood_anisetted] %s srp exc: %s\n", tag, e.what());
+				out.err = "gsa_srp_failed";
+				out.http_status = 503;
+				return false;
+			}
+		}
+	}
+
+	int gsa_trigger_trusted_device_push(std::string &aid, std::string &pw,
+	    uint64_t eff_dsid, bool &out_already_sent, std::string &out_err) {
+		out_already_sent = false;
+		out_err.clear();
+		if (aid.empty() || pw.empty()) {
+			out_err = "missing_credentials";
+			return 404;
+		}
+		std::string mid, otp, rinfo, lu, dev_id;
+		pthread_mutex_lock(&mu);
+		bool prov_ok = provision_locked(false);
+		if (prov_ok && profile) {
+			try {
+				mid = profile->machine_id_header();
+				otp = profile->otp_header(apple_auth::time_counter(time(NULL)));
+				rinfo = routing_info.empty() ? RW_ANI_DEFAULT_RINFO : routing_info;
+				lu = local_user_hash;
+				dev_id = device_id;
+			} catch (const std::exception &) {
+				prov_ok = false;
+			}
+		}
+		pthread_mutex_unlock(&mu);
+
+		if (!prov_ok || mid.empty() || otp.empty() || lu.empty() || dev_id.empty()) {
+			if (!pw.empty()) mbedtls_platform_zeroize(pw.data(), pw.size());
+			if (!aid.empty()) mbedtls_platform_zeroize(aid.data(), aid.size());
+			rw_ani_diag_log("[redwood_anisetted] cfg_auth_push failed: adi_unprovisioned\n");
+			out_err = "adi_unprovisioned";
+			return 503;
+		}
+
+		Gsa2FASrpResult srp_res;
+		if (!gsa_run_srp_for_2fa(aid, pw, mid, otp, rinfo, lu, dev_id, "cfg_auth_push", srp_res)) {
+			out_err = srp_res.err.empty() ? "gsa_srp_failed" : srp_res.err;
+			return srp_res.http_status > 0 ? srp_res.http_status : 503;
+		}
+
+		out_already_sent = srp_res.already_sent;
+		long trigSt = 0L;
+		if (!srp_res.already_sent) {
+			if (srp_res.trusted_url.empty()) {
+				rw_ani_diag_log("[redwood_anisetted] cfg_auth_push missing trustedDeviceSecondaryAuth url\n");
+				out_err = "missing_trusted_url";
+				return 503;
+			}
+			std::string otp_now = otp;
+			pthread_mutex_lock(&mu);
+			if (profile) {
+				try {
+					otp_now = profile->otp_header(apple_auth::time_counter(time(NULL)));
+				} catch (const std::exception &) {
+				}
+			}
+			pthread_mutex_unlock(&mu);
+			@autoreleasepool {
+				NSMutableDictionary<NSString *, NSString *> *trigHdrs = rw_gsa_make_base_hdrs(
+				    mid, otp_now, rinfo, lu, dev_id);
+				trigHdrs[@"X-Apple-Identity-Token"] = rw_safe_nsstr(srp_res.id_tok.c_str(), @"");
+				trigHdrs[@"X-Apple-App-Info"] = @"com.apple.gs.xcode.auth";
+				trigHdrs[@"User-Agent"] = @"Xcode";
+				trigHdrs[@"X-Xcode-Version"] = @"27.2 (27B52)";
+				trigHdrs[@"Accept"] = @"text/x-xml-plist";
+				(void)https_apple_ex(@"GET", rw_safe_nsstr(srp_res.trusted_url.c_str(), @""),
+				    trigHdrs, nil, &trigSt, NULL);
+			}
+			if (trigSt < 200L || trigSt >= 300L) {
+				rw_ani_diag_log("[redwood_anisetted] cfg_auth_push trustedDeviceSecondaryAuth failed http=%ld\n",
+				    trigSt);
+				out_err = "push_trigger_failed";
+				return 503;
+			}
+		}
+
+		rw_ani_diag_log("[redwood_anisetted] cfg_auth_push OK dsid_hint=%llu already=%d http=%ld au=%.32s hsc=%ld sst=%ld\n",
+		    (unsigned long long)eff_dsid, srp_res.already_sent ? 1 : 0, trigSt,
+		    srp_res.au.empty() ? "none" : srp_res.au.c_str(),
+		    srp_res.hsc, srp_res.sess_status);
+		return 200;
+	}
+
 	void run_cfg_auth_job(CfgAuthJob *raw_job) {
 		std::unique_ptr<CfgAuthJob> job(raw_job);
 		if (!job || g_stop) {
@@ -2717,7 +3121,6 @@ struct AnisetteState {
 			}
 
 			NSMutableData *xmlMut = nil;
-			NSString *sigB64 = nil;
 			@autoreleasepool {
 				NSString *idNs = [[NSString alloc] initWithBytes:job->apple_id.data()
 				                                          length:job->apple_id.size()
@@ -2772,22 +3175,6 @@ struct AnisetteState {
 				pthread_mutex_unlock(&mu);
 				return;
 			}
-			try {
-				auto sigBytes = sap->sign(apple_auth::ByteView(
-				    (const uint8_t *)xmlMut.bytes, (size_t)xmlMut.length));
-				std::string b64 = apple_auth::base64(sigBytes);
-				sigB64 = rw_safe_nsstr(b64.c_str(), @"");
-			} catch (const std::exception &e) {
-				mbedtls_platform_zeroize(xmlMut.mutableBytes, xmlMut.length);
-				fprintf(stderr, "[redwood_anisetted] cfg_auth sap sign exception: %s\n", e.what());
-				pthread_mutex_lock(&mu);
-				cfg_pending_2fa.wipe();
-				cfg_last_outcome = "sap_sign_exc";
-				cfg_in_flight = false;
-				cfg_in_flight_dsid = 0ULL;
-				pthread_mutex_unlock(&mu);
-				return;
-			}
 
 			NSString *reqSf = (!job->storefront_hint.empty() && rw_storefront_is_valid(job->storefront_hint.c_str()))
 			    ? rw_safe_nsstr(job->storefront_hint.c_str(), @"143478-2,13")
@@ -2797,35 +3184,50 @@ struct AnisetteState {
 			    rw_auth_configurator_redirect_allowed(job->resume_auth_url.c_str()))
 			    ? rw_safe_nsstr(job->resume_auth_url.c_str(), @"")
 			    : rw_safe_nsstr(auth_url.c_str(), @"");
-			if (!is_attempt1 && curURL.UTF8String != NULL) {
-				for (const auto &ck : jar) {
-					if (ck.name == "itspod" && !ck.value.empty()) {
-						char podBuf[1024];
-						if (rw_cfg_auth_apply_itspod_host(curURL.UTF8String, ck.value.c_str(),
-						        podBuf, sizeof(podBuf)) &&
-						    rw_auth_configurator_redirect_allowed(podBuf)) {
-							curURL = [NSString stringWithUTF8String:podBuf];
-						}
-						break;
-					}
-				}
-			}
 			NSData *finalBody = nil;
 			NSDictionary *finalRespHdrs = nil;
 			long finalStatus = 0L;
 			NSString *finalURL = curURL;
 
 			for (unsigned redir = 0u, decoy = 0u, hop = 0u; redir <= 4u && hop < 16u; hop++) {
+				NSString *sigB64 = nil;
+				try {
+					auto sigBytes = sap->sign(apple_auth::ByteView(
+					    (const uint8_t *)xmlMut.bytes, (size_t)xmlMut.length));
+					std::string b64 = apple_auth::base64(sigBytes);
+					sigB64 = rw_safe_nsstr(b64.c_str(), @"");
+				} catch (const std::exception &e) {
+					mbedtls_platform_zeroize(xmlMut.mutableBytes, xmlMut.length);
+					xmlMut = nil;
+					for (auto &ck : jar) {
+						ck.wipe();
+					}
+					jar.clear();
+					fprintf(stderr, "[redwood_anisetted] cfg_auth sap sign exception: %s\n", e.what());
+					pthread_mutex_lock(&mu);
+					cfg_pending_2fa.wipe();
+					cfg_last_outcome = "sap_sign_exc";
+					cfg_in_flight = false;
+					cfg_in_flight_dsid = 0ULL;
+					pthread_mutex_unlock(&mu);
+					return;
+				}
 				NSURL *curNSURL = [NSURL URLWithString:curURL];
+				const char *hopSfC = rw_cfg_auth_select_hop_storefront(
+				    reqSf.UTF8String, decoy);
+				NSString *hopSf = rw_safe_nsstr(hopSfC, @"143478-2,13");
 				NSMutableDictionary<NSString *, NSString *> *hdrs = [NSMutableDictionary dictionaryWithDictionary:@{
 					@"User-Agent": @RW_AUTH_NATIVE_CONFIGURATOR_UA_STR,
 					@"Content-Type": @"application/x-www-form-urlencoded; charset=utf-8",
 					@"X-Apple-Client-Application": @RW_AUTH_NATIVE_CONFIGURATOR_APP_STR,
 					@"Accept-Language": @"en",
-					@"X-Apple-Store-Front": reqSf,
+					@"X-Apple-Store-Front": hopSf,
 					@"X-Apple-Tz": @"0",
 					@"X-Apple-ActionSignature": sigB64,
 				}];
+				if (decoy > 0u) {
+					hdrs[@"Connection"] = @"close";
+				}
 				std::string sentCkNames;
 				NSString *ckHdr = rw_cfg_cookie_header(jar, curNSURL, &sentCkNames);
 				if (ckHdr.length > 0u) {
@@ -2833,7 +3235,7 @@ struct AnisetteState {
 				}
 				long st = 0L;
 				NSDictionary *rh = nil;
-				NSData *resp = https_apple_ex(@"POST", curURL, hdrs, xmlMut, &st, &rh);
+				NSData *resp = https_apple_ex3(@"POST", curURL, hdrs, xmlMut, &st, &rh, false, true);
 				rw_cfg_cookies_update(jar, rh, curNSURL);
 				NSString *respInst = nil;
 				NSString *loc = nil;
@@ -2847,16 +3249,16 @@ struct AnisetteState {
 				}
 				bool hasLoc = (loc.length > 0u);
 				NSURL *locU = hasLoc ? [NSURL URLWithString:loc relativeToURL:curNSURL].absoluteURL : nil;
-				rw_ani_diag_log("[redwood_anisetted] cfg_hop att=%d hop=%u host=%.48s path=%.48s sf=%.16s http=%ld ri=%d loc_host=%.48s ck_sent=[%.96s] jar=%zu len=%lu\n",
-				    is_attempt1 ? 1 : 2, hop,
+				rw_ani_diag_log("[redwood_anisetted] cfg_hop att=%d hop=%u decoy=%u host=%.48s path=%.48s sf=%.16s http=%ld ri=%d loc_host=%.48s ck_sent=[%.96s] jar=%zu len=%lu\n",
+				    is_attempt1 ? 1 : 2, hop, decoy,
 				    curNSURL.host.UTF8String ?: "none", curNSURL.path.UTF8String ?: "/",
-				    reqSf.UTF8String ?: "none", st, respInst.length > 0u ? 1 : 0,
+				    hopSf.UTF8String ?: "none", st, respInst.length > 0u ? 1 : 0,
 				    locU.host.UTF8String ?: "none",
 				    sentCkNames.empty() ? "none" : sentCkNames.c_str(),
 				    jar.size(), (unsigned long)resp.length);
 				if (decoy < 8u && rw_auth_configurator_is_shield_decoy(st, respInst.length > 0u, hasLoc)) {
 					decoy++;
-					usleep((useconds_t)((decoy <= 3u) ? 250000 : 400000));
+					usleep((useconds_t)((decoy <= 2u) ? 300000 : ((decoy <= 5u) ? 500000 : 750000)));
 					continue;
 				}
 				if ((st == 302L || st == 307L) && hasLoc && redir < 4u) {
@@ -2995,18 +3397,46 @@ struct AnisetteState {
 						outcome_tag = obuf;
 						if (need2fa && is_attempt1 && !aid_keep.empty() && !pw_keep.empty()) {
 							std::string resume_u = (finalURL.UTF8String != NULL) ? finalURL.UTF8String : auth_url;
+							int64_t now2fa_ms = rw_ani_monotonic_ms();
+							GsaPushJob *pjob = nullptr;
 							pthread_mutex_lock(&mu);
 							cfg_pending_2fa.wipe();
 							cfg_pending_2fa.active = true;
 							cfg_pending_2fa.dsid_hint = job->dsid_hint;
-							cfg_pending_2fa.apple_id = std::move(aid_keep);
-							cfg_pending_2fa.password = std::move(pw_keep);
 							cfg_pending_2fa.storefront_hint = job->storefront_hint;
 							cfg_pending_2fa.auth_url = std::move(resume_u);
 							cfg_pending_2fa.cookies = std::move(jar);
 							cfg_pending_2fa.sap = std::move(sap);
-							cfg_pending_2fa.created_ms = rw_ani_monotonic_ms();
+							cfg_pending_2fa.created_ms = now2fa_ms;
+							if (!cfg_push_in_flight &&
+							    (cfg_last_push_cred_fp != job->cred_fp ||
+							     (now2fa_ms - cfg_last_push_ms) > 30000LL)) {
+								pjob = new GsaPushJob();
+								pjob->dsid_hint = job->dsid_hint;
+								pjob->apple_id = aid_keep;
+								pjob->password = pw_keep;
+								cfg_push_in_flight = true;
+								cfg_last_push_ms = now2fa_ms;
+								cfg_last_push_cred_fp = job->cred_fp;
+							}
+							cfg_pending_2fa.apple_id = std::move(aid_keep);
+							cfg_pending_2fa.password = std::move(pw_keep);
 							pthread_mutex_unlock(&mu);
+							if (pjob != nullptr) {
+								dispatch_async(cfg_push_queue(), ^{
+									std::unique_ptr<GsaPushJob> guard(pjob);
+									if (!g_stop) {
+										bool already = false;
+										std::string perr;
+										(void)this->gsa_trigger_trusted_device_push(
+										    guard->apple_id, guard->password, guard->dsid_hint,
+										    already, perr);
+									}
+									pthread_mutex_lock(&this->mu);
+									this->cfg_push_in_flight = false;
+									pthread_mutex_unlock(&this->mu);
+								});
+							}
 						}
 						rw_ani_diag_log("[redwood_anisetted] cfg_auth %s att=%d dsid_hint=%llu st=%ld ec=%ld ft=%.24s cm=%.48s\n",
 						    need2fa ? "needs_2fa" : "rejected", is_attempt1 ? 1 : 2,
@@ -3237,8 +3667,7 @@ struct AnisetteState {
 		return 202;
 	}
 
-	int submit_cfg_auth_sms_json(std::vector<uint8_t> &req_body, std::string &out_json) {
-		out_json.clear();
+	static uint64_t rw_cfg_parse_dsid_and_wipe(std::vector<uint8_t> &req_body) {
 		uint64_t dsid_hint = 0ULL;
 		if (!req_body.empty()) {
 			if (req_body.size() <= 4096u) {
@@ -3257,6 +3686,65 @@ struct AnisetteState {
 			}
 			mbedtls_platform_zeroize(req_body.data(), req_body.size());
 		}
+		return dsid_hint;
+	}
+
+	int submit_cfg_auth_push_json(std::vector<uint8_t> &req_body, std::string &out_json) {
+		out_json.clear();
+		uint64_t dsid_hint = rw_cfg_parse_dsid_and_wipe(req_body);
+
+		std::string aid, pw;
+		CfgWipeStr wipe_aid{aid}, wipe_pw{pw};
+		int64_t now_ms = rw_ani_monotonic_ms();
+		pthread_mutex_lock(&mu);
+		if (!cfg_pending_2fa.active || (now_ms - cfg_pending_2fa.created_ms) > 180000LL ||
+		    (dsid_hint != 0ULL && cfg_pending_2fa.dsid_hint != 0ULL && cfg_pending_2fa.dsid_hint != dsid_hint)) {
+			pthread_mutex_unlock(&mu);
+			out_json = "{\"error\":\"no_pending_2fa\"}";
+			return 404;
+		}
+		aid = cfg_pending_2fa.apple_id;
+		pw = cfg_pending_2fa.password;
+		uint64_t eff_dsid = (dsid_hint != 0ULL) ? dsid_hint : cfg_pending_2fa.dsid_hint;
+		cfg_pending_2fa.created_ms = now_ms;
+		pthread_mutex_unlock(&mu);
+
+		bool already_sent = false;
+		std::string err;
+		int st = gsa_trigger_trusted_device_push(aid, pw, eff_dsid, already_sent, err);
+		if (st != 200) {
+			@autoreleasepool {
+				const char *ec = err.empty() ? "push_failed" : err.c_str();
+				NSData *ej = [NSJSONSerialization dataWithJSONObject:@{
+					@"error": rw_safe_nsstr(ec, @"push_failed"),
+				} options:0 error:nil];
+				if (ej.length > 0u) {
+					out_json.assign((const char *)ej.bytes, ej.length);
+				} else {
+					out_json = "{\"error\":\"push_failed\"}";
+				}
+			}
+			return st;
+		}
+
+		@autoreleasepool {
+			NSDictionary *respDict = @{
+				@"status": @"pushed",
+				@"already_sent": already_sent ? @YES : @NO,
+			};
+			NSData *rj = [NSJSONSerialization dataWithJSONObject:respDict options:0 error:nil];
+			if (rj.length > 0u) {
+				out_json.assign((const char *)rj.bytes, rj.length);
+			} else {
+				out_json = "{\"status\":\"pushed\"}";
+			}
+		}
+		return 200;
+	}
+
+	int submit_cfg_auth_sms_json(std::vector<uint8_t> &req_body, std::string &out_json) {
+		out_json.clear();
+		uint64_t dsid_hint = rw_cfg_parse_dsid_and_wipe(req_body);
 
 		std::string aid, pw, mid, otp, rinfo, lu, dev_id;
 		CfgWipeStr wipe_aid{aid}, wipe_pw{pw};
@@ -3296,180 +3784,35 @@ struct AnisetteState {
 			return 503;
 		}
 
+		Gsa2FASrpResult srp_res;
+		if (!gsa_run_srp_for_2fa(aid, pw, mid, otp, rinfo, lu, dev_id, "cfg_auth_sms", srp_res)) {
+			const char *ec = srp_res.err.empty() ? "gsa_srp_failed" : srp_res.err.c_str();
+			out_json = std::string("{\"error\":\"") + ec + "\"}";
+			return srp_res.http_status > 0 ? srp_res.http_status : 503;
+		}
+		if (srp_res.secondary_url.empty()) {
+			rw_ani_diag_log("[redwood_anisetted] cfg_auth_sms missing secondaryAuth url\n");
+			out_json = "{\"error\":\"gsa_lookup_failed\"}";
+			return 503;
+		}
+
 		@autoreleasepool {
-			auto makeGsaHdrs = [&](bool isSms, NSString *idTok) -> NSMutableDictionary<NSString *, NSString *> * {
-				NSString *nowStr = rw_safe_nsstr(iso_utc_now().c_str(), @"");
-				NSMutableDictionary<NSString *, NSString *> *h = [NSMutableDictionary dictionaryWithDictionary:@{
-					@"X-Apple-I-MD": rw_safe_nsstr(otp.c_str(), @""),
-					@"X-Apple-I-MD-M": rw_safe_nsstr(mid.c_str(), @""),
-					@"X-Apple-I-MD-LU": rw_safe_nsstr(lu.c_str(), @""),
-					@"X-Apple-I-MD-RINFO": rw_safe_nsstr(rinfo.c_str(), @RW_ANI_DEFAULT_RINFO),
-					@"X-Mme-Device-Id": rw_safe_nsstr(dev_id.c_str(), @""),
-					@"X-MMe-Client-Info": @RW_ANI_PROV_CLIENT_INFO,
-					@"X-Apple-I-Client-Time": nowStr,
-					@"X-Apple-I-TimeZone": @"UTC",
-					@"X-Apple-Locale": @"en_US",
-				}];
-				if (!isSms) {
-					h[@"Content-Type"] = @"text/x-xml-plist";
-					h[@"Accept"] = @"*/*";
-					h[@"User-Agent"] = @"iCloud/7.4";
-				} else {
-					h[@"X-Apple-Identity-Token"] = idTok ?: @"";
-					h[@"X-Apple-App-Info"] = @"com.apple.gs.xcode.auth";
-					h[@"User-Agent"] = @"Xcode";
-					h[@"X-Xcode-Version"] = @"27.2 (27B52)";
-					h[@"Content-Type"] = @"application/json";
-					h[@"Accept"] = @"application/json";
-				}
+			auto makeSmsHdrs = [&](NSString *idTok) -> NSMutableDictionary<NSString *, NSString *> * {
+				NSMutableDictionary<NSString *, NSString *> *h = rw_gsa_make_base_hdrs(
+				    mid, otp, rinfo, lu, dev_id);
+				h[@"X-Apple-Identity-Token"] = idTok ?: @"";
+				h[@"X-Apple-App-Info"] = @"com.apple.gs.xcode.auth";
+				h[@"User-Agent"] = @"Xcode";
+				h[@"X-Xcode-Version"] = @"27.2 (27B52)";
+				h[@"Content-Type"] = @"application/json";
+				h[@"Accept"] = @"application/json";
 				return h;
 			};
 
-			auto makeCpd = [&](NSDictionary *h) -> NSDictionary * {
-				return @{
-					@"bootstrap": @YES,
-					@"icscrec": @YES,
-					@"loc": @"en_US",
-					@"pbe": @NO,
-					@"prkgen": @YES,
-					@"svct": @"iCloud",
-					@"X-Apple-I-MD": h[@"X-Apple-I-MD"] ?: @"",
-					@"X-Apple-I-MD-M": h[@"X-Apple-I-MD-M"] ?: @"",
-					@"X-Apple-I-MD-LU": h[@"X-Apple-I-MD-LU"] ?: @"",
-					@"X-Apple-I-MD-RINFO": h[@"X-Apple-I-MD-RINFO"] ?: @"",
-					@"X-Mme-Device-Id": h[@"X-Mme-Device-Id"] ?: @"",
-					@"X-MMe-Client-Info": h[@"X-MMe-Client-Info"] ?: @"",
-					@"X-Apple-I-Client-Time": h[@"X-Apple-I-Client-Time"] ?: @"",
-					@"X-Apple-I-TimeZone": @"UTC",
-					@"X-Apple-Locale": @"en_US",
-				};
-			};
-
+			NSString *secURL = rw_safe_nsstr(srp_res.secondary_url.c_str(), @"");
+			NSString *idTokNs = rw_safe_nsstr(srp_res.id_tok.c_str(), @"");
 			long st = 0L;
-			NSData *lkpData = https_apple_ex(@"GET", @"https://gsa.apple.com/grandslam/GsService2/lookup",
-			    makeGsaHdrs(false, nil), nil, &st, NULL);
-			NSDictionary *lkpPl = (st == 200L && lkpData.length > 0u) ? decode_store_dict_payload(lkpData) : nil;
-			NSDictionary *urls = [lkpPl[@"urls"] isKindOfClass:[NSDictionary class]] ? (NSDictionary *)lkpPl[@"urls"] : nil;
-			NSString *gsURL = [urls[@"gsService"] isKindOfClass:[NSString class]] ? (NSString *)urls[@"gsService"] : nil;
-			NSString *secURL = [urls[@"secondaryAuth"] isKindOfClass:[NSString class]] ? (NSString *)urls[@"secondaryAuth"] : nil;
-			if (!gsURL.length || !secURL.length) {
-				rw_ani_diag_log("[redwood_anisetted] cfg_auth_sms lookup failed http=%ld\n", st);
-				out_json = "{\"error\":\"gsa_lookup_failed\"}";
-				return 503;
-			}
-
-			NSString *aidNs = [[NSString alloc] initWithBytes:aid.data() length:aid.size() encoding:NSUTF8StringEncoding];
-			if (!aidNs.length) {
-				out_json = "{\"error\":\"invalid_credentials\"}";
-				return 400;
-			}
-
-			apple_auth::SrpHandshake srp;
-			auto a2k = srp.public_key();
-			NSMutableDictionary *initHdrs = makeGsaHdrs(false, nil);
-			NSDictionary *initBodyDict = @{
-				@"Header": @{ @"Version": @"1.0.1" },
-				@"Request": @{
-					@"A2k": [NSData dataWithBytes:a2k.data() length:a2k.size()],
-					@"o": @"init",
-					@"ps": @[ @"s2k", @"s2k_fo" ],
-					@"u": aidNs,
-					@"cpd": makeCpd(initHdrs),
-				},
-			};
-			NSData *initXml = [NSPropertyListSerialization dataWithPropertyList:initBodyDict
-			                                                           format:NSPropertyListXMLFormat_v1_0
-			                                                          options:0 error:nil];
-			NSData *initResp = https_apple_ex(@"POST", gsURL, initHdrs, initXml, &st, NULL);
-			NSDictionary *initPl = (st == 200L && initResp.length > 0u) ? decode_store_dict_payload(initResp) : nil;
-			NSDictionary *initR = [initPl[@"Response"] isKindOfClass:[NSDictionary class]] ? (NSDictionary *)initPl[@"Response"] : nil;
-			NSDictionary *initS = [initR[@"Status"] isKindOfClass:[NSDictionary class]] ? (NSDictionary *)initR[@"Status"] : nil;
-			long initEc = [initS[@"ec"] respondsToSelector:@selector(longValue)] ? [initS[@"ec"] longValue] : -1L;
-			NSData *saltD = [initR[@"s"] isKindOfClass:[NSData class]] ? (NSData *)initR[@"s"] : nil;
-			NSData *srvB = [initR[@"B"] isKindOfClass:[NSData class]] ? (NSData *)initR[@"B"] : nil;
-			NSString *spStr = [initR[@"sp"] isKindOfClass:[NSString class]] ? (NSString *)initR[@"sp"] : nil;
-			NSString *cStr = [initR[@"c"] isKindOfClass:[NSString class]] ? (NSString *)initR[@"c"] : nil;
-			long iters = [initR[@"i"] respondsToSelector:@selector(longValue)] ? [initR[@"i"] longValue] : 0L;
-			if (st != 200L || initEc != 0L || !saltD.length || !srvB.length || !spStr.length || !cStr.length || iters <= 0L) {
-				rw_ani_diag_log("[redwood_anisetted] cfg_auth_sms gsa init failed http=%ld ec=%ld\n", st, initEc);
-				out_json = "{\"error\":\"gsa_init_failed\"}";
-				return 503;
-			}
-
-			std::string idTokStr;
-			CfgWipeStr wipe_idTok{idTokStr};
-			try {
-				auto proof = srp.complete(aid, pw,
-				    apple_auth::ByteView((const uint8_t *)saltD.bytes, saltD.length),
-				    apple_auth::ByteView((const uint8_t *)srvB.bytes, srvB.length),
-				    (int)iters, spStr.UTF8String);
-				mbedtls_platform_zeroize(pw.data(), pw.size());
-				pw.clear();
-
-				NSMutableDictionary *cmpHdrs = makeGsaHdrs(false, nil);
-				NSDictionary *cmpBodyDict = @{
-					@"Header": @{ @"Version": @"1.0.1" },
-					@"Request": @{
-						@"M1": [NSData dataWithBytes:proof.m1.data() length:proof.m1.size()],
-						@"c": cStr,
-						@"o": @"complete",
-						@"u": aidNs,
-						@"cpd": makeCpd(cmpHdrs),
-					},
-				};
-				mbedtls_platform_zeroize(aid.data(), aid.size());
-				aid.clear();
-
-				NSData *cmpXml = [NSPropertyListSerialization dataWithPropertyList:cmpBodyDict
-				                                                          format:NSPropertyListXMLFormat_v1_0
-				                                                         options:0 error:nil];
-				NSData *cmpResp = https_apple_ex(@"POST", gsURL, cmpHdrs, cmpXml, &st, NULL);
-				NSDictionary *cmpPl = (st == 200L && cmpResp.length > 0u) ? decode_store_dict_payload(cmpResp) : nil;
-				NSDictionary *cmpR = [cmpPl[@"Response"] isKindOfClass:[NSDictionary class]] ? (NSDictionary *)cmpPl[@"Response"] : nil;
-				NSDictionary *cmpS = [cmpR[@"Status"] isKindOfClass:[NSDictionary class]] ? (NSDictionary *)cmpR[@"Status"] : nil;
-				long cmpEc = [cmpS[@"ec"] respondsToSelector:@selector(longValue)] ? [cmpS[@"ec"] longValue] : -1L;
-				NSData *m2D = [cmpR[@"M2"] isKindOfClass:[NSData class]] ? (NSData *)cmpR[@"M2"] : nil;
-				NSData *spdD = [cmpR[@"spd"] isKindOfClass:[NSData class]] ? (NSData *)cmpR[@"spd"] : nil;
-				if (st != 200L || cmpEc != 0L || !m2D.length || !spdD.length) {
-					rw_ani_diag_log("[redwood_anisetted] cfg_auth_sms gsa complete failed http=%ld ec=%ld\n", st, cmpEc);
-					out_json = "{\"error\":\"gsa_complete_failed\"}";
-					return 503;
-				}
-				auto clear = proof.decrypt_session(
-				    apple_auth::ByteView((const uint8_t *)m2D.bytes, m2D.length),
-				    apple_auth::ByteView((const uint8_t *)spdD.bytes, spdD.length));
-				NSMutableData *wrapped = [NSMutableData dataWithBytes:clear.data() length:clear.size()];
-				mbedtls_platform_zeroize(clear.data(), clear.size());
-				NSString *rawClear = [[NSString alloc] initWithData:wrapped encoding:NSUTF8StringEncoding];
-				NSDictionary *sessPl = nil;
-				if (rawClear != nil) {
-					NSString *trimmed = [rawClear stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-					if ([trimmed hasPrefix:@"<dict>"]) {
-						NSString *full = [NSString stringWithFormat:@"<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\">%@</plist>", trimmed];
-						sessPl = decode_store_dict_payload([full dataUsingEncoding:NSUTF8StringEncoding]);
-					} else {
-						sessPl = decode_store_dict_payload(wrapped);
-					}
-				}
-				mbedtls_platform_zeroize(wrapped.mutableBytes, wrapped.length);
-				NSString *adsid = [sessPl[@"adsid"] isKindOfClass:[NSString class]] ? (NSString *)sessPl[@"adsid"] : nil;
-				NSString *gsTok = [sessPl[@"GsIdmsToken"] isKindOfClass:[NSString class]] ? (NSString *)sessPl[@"GsIdmsToken"] : nil;
-				if (!adsid.length || !gsTok.length || adsid.UTF8String == NULL || gsTok.UTF8String == NULL) {
-					rw_ani_diag_log("[redwood_anisetted] cfg_auth_sms missing adsid/GsIdmsToken\n");
-					out_json = "{\"error\":\"gsa_missing_identity_token\"}";
-					return 503;
-				}
-				std::string rawPair = std::string(adsid.UTF8String) + ":" + std::string(gsTok.UTF8String);
-				CfgWipeStr wipe_pair{rawPair};
-				idTokStr = apple_auth::base64(apple_auth::ByteView((const uint8_t *)rawPair.data(), rawPair.size()));
-			} catch (const std::exception &e) {
-				rw_ani_diag_log("[redwood_anisetted] cfg_auth_sms srp exc: %s\n", e.what());
-				out_json = "{\"error\":\"gsa_srp_failed\"}";
-				return 503;
-			}
-
-			NSString *idTokNs = rw_safe_nsstr(idTokStr.c_str(), @"");
-			NSData *secResp = https_apple_ex(@"GET", secURL, makeGsaHdrs(true, idTokNs), nil, &st, NULL);
+			NSData *secResp = https_apple_ex(@"GET", secURL, makeSmsHdrs(idTokNs), nil, &st, NULL);
 			if ((st != 200L && st != 201L && st != 202L) || !secResp.length) {
 				rw_ani_diag_log("[redwood_anisetted] cfg_auth_sms secondaryAuth GET http=%ld\n", st);
 				out_json = "{\"error\":\"sms_config_failed\"}";
@@ -3529,7 +3872,7 @@ struct AnisetteState {
 				};
 				NSData *putBody = [NSJSONSerialization dataWithJSONObject:putDict options:0 error:nil];
 				long putSt = 0L;
-				(void)https_apple_ex(@"PUT", putURL, makeGsaHdrs(true, idTokNs), putBody, &putSt, NULL);
+				(void)https_apple_ex(@"PUT", putURL, makeSmsHdrs(idTokNs), putBody, &putSt, NULL);
 				if (putSt < 200L || putSt >= 300L) {
 					rw_ani_diag_log("[redwood_anisetted] cfg_auth_sms PUT verify/phone failed http=%ld\n", putSt);
 					out_json = "{\"error\":\"sms_send_failed\"}";
@@ -3573,6 +3916,8 @@ struct AnisetteState {
 			cfg_latest_dsid = 0ULL;
 		}
 		cfg_pending_2fa.wipe();
+		cfg_last_push_cred_fp = 0ULL;
+		cfg_last_push_ms = 0LL;
 		cfg_last_cred_fp = 0ULL;
 		cfg_last_cred_ms = 0LL;
 		cfg_last_cred_ok = false;
@@ -4750,6 +5095,21 @@ handle_client(int cfd)
 			}
 			std::string body;
 			int st = g_state.submit_cfg_auth_sms_json(req_body, body);
+			send_http_json(cfd, st, http_reason(st), body);
+			close(cfd);
+			return;
+		}
+		if (path_is_endpoint(path, "/store/cfg_auth_push")) {
+			if (strcmp(method, "POST") != 0) {
+				if (!req_body.empty()) {
+					mbedtls_platform_zeroize(req_body.data(), req_body.size());
+				}
+				send_http_json(cfd, 405, "Method Not Allowed", "{\"error\":\"method_not_allowed\"}");
+				close(cfd);
+				return;
+			}
+			std::string body;
+			int st = g_state.submit_cfg_auth_push_json(req_body, body);
 			send_http_json(cfd, st, http_reason(st), body);
 			close(cfd);
 			return;

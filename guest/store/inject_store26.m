@@ -18910,12 +18910,12 @@ rw_cf_notif_key(const char *sym_name, NSString *fallback)
 typedef enum {
 	RW_2FA_PROMPT_CANCEL = 0,
 	RW_2FA_PROMPT_SUBMIT = 1,
-	RW_2FA_PROMPT_SEND_SMS = 2,
+	RW_2FA_PROMPT_PUSH_TRUSTED = 2,
 } rw_2fa_prompt_res_t;
 
 static rw_2fa_prompt_res_t
 rw_prompt_cfg_2fa_action(uint64_t dsid, NSString *customMsg, bool bypassCooldown,
-    bool allowSmsBtn, char *out6, size_t out_cap)
+    bool allowPushBtn, char *out6, size_t out_cap)
 {
 	if (out6 == NULL || out_cap < 7u) {
 		return RW_2FA_PROMPT_CANCEL;
@@ -18960,8 +18960,7 @@ rw_prompt_cfg_2fa_action(uint64_t dsid, NSString *customMsg, bool bypassCooldown
 		NSString *kTxtVals = rw_cf_notif_key("kCFUserNotificationTextFieldValuesKey", @"TextFieldValues");
 
 		NSString *msg = (customMsg.length > 0u) ? customMsg
-		    : [NSString stringWithFormat:@"请输入 6 位验证码（无其他苹果设备可点“发送短信验证码”）(DSID %llu)：",
-		        (unsigned long long)dsid];
+		    : @"已向你的受信任苹果设备推送登录验证（若未收到，可点「重新推送到其他设备」或在另一台苹果设备「设置 → Apple 账户 → 登录与安全性 → 获取验证码」查看），请输入 6 位验证码：";
 		NSMutableDictionary *opts = [NSMutableDictionary dictionaryWithDictionary:@{
 			kHdr: @"Apple ID 双重认证",
 			kMsg: msg,
@@ -18970,8 +18969,8 @@ rw_prompt_cfg_2fa_action(uint64_t dsid, NSString *customMsg, bool bypassCooldown
 			kTxtTitles: @[@"6 位验证码"],
 			kTxtVals: @[@""],
 		}];
-		if (allowSmsBtn) {
-			opts[kOtherBtn] = @"发送短信验证码";
+		if (allowPushBtn) {
+			opts[kOtherBtn] = @"重新推送到其他设备";
 		}
 
 		CFTypeRef notif = fn_create(kCFAllocatorDefault, 90.0, 3u, &createErr, (__bridge CFDictionaryRef)opts);
@@ -18979,8 +18978,8 @@ rw_prompt_cfg_2fa_action(uint64_t dsid, NSString *customMsg, bool bypassCooldown
 			recvSt = fn_recv(notif, 90.0, &respFlags);
 			unsigned long btn = (unsigned long)(respFlags & 0x3u);
 			if (recvSt == 0) {
-				if (allowSmsBtn && btn == 2ul) {
-					res = RW_2FA_PROMPT_SEND_SMS;
+				if (allowPushBtn && btn == 2ul) {
+					res = RW_2FA_PROMPT_PUSH_TRUSTED;
 				} else if (btn == 0ul) {
 					CFStringRef val = fn_val(notif, (__bridge CFStringRef)kTxtVals, 0);
 					if (val != NULL && CFGetTypeID(val) == CFStringGetTypeID()) {
@@ -19293,39 +19292,38 @@ rw_dd_maybe_rewrite_native_buy_dialog(id data, id task, NSURL *fallbackURL, bool
 	    cfgCs0Tok.length > 0u ? 1 : 0, cfgCs0Cookie.length > 0u ? 1 : 0);
 	if (cfgSessionHttp == 404L && [cfgSessionReason isEqualToString:@"needs_2fa"]) {
 		char code6[8] = "";
-		NSString *smsPromptMsg = nil;
+		NSString *promptMsg = nil;
 		rw_2fa_prompt_res_t pact = RW_2FA_PROMPT_CANCEL;
-		for (int smsPass = 0; smsPass < 2; smsPass++) {
-			pact = rw_prompt_cfg_2fa_action(dsid, smsPromptMsg, smsPass > 0, smsPass == 0,
+		for (int pushPass = 0; pushPass < 2; pushPass++) {
+			pact = rw_prompt_cfg_2fa_action(dsid, promptMsg, pushPass > 0, pushPass == 0,
 			    code6, sizeof(code6));
-			if (pact != RW_2FA_PROMPT_SEND_SMS) {
+			if (pact != RW_2FA_PROMPT_PUSH_TRUSTED) {
 				break;
 			}
-			NSString *smsBodyStr = [NSString stringWithFormat:@"{\"dsid\":%llu}",
+			NSString *pushBodyStr = [NSString stringWithFormat:@"{\"dsid\":%llu}",
 			    (unsigned long long)dsid];
-			NSData *smsReq = [smsBodyStr dataUsingEncoding:NSUTF8StringEncoding];
-			long stSms = 0L;
-			NSData *smsResp = rw_anisette_loopback_req(@"POST", @"/store/cfg_auth_sms",
-			    @"application/json", smsReq, &stSms);
-			NSString *phoneDisplay = nil;
-			NSString *smsErr = nil;
-			id sobj = (smsResp.length > 0u)
-			    ? [NSJSONSerialization JSONObjectWithData:smsResp options:0 error:nil] : nil;
-			if ([sobj isKindOfClass:[NSDictionary class]]) {
-				id pv = ((NSDictionary *)sobj)[@"phone"];
-				id ev = ((NSDictionary *)sobj)[@"error"];
-				if ([pv isKindOfClass:[NSString class]]) phoneDisplay = (NSString *)pv;
-				if ([ev isKindOfClass:[NSString class]]) smsErr = (NSString *)ev;
+			NSData *pushReq = [pushBodyStr dataUsingEncoding:NSUTF8StringEncoding];
+			long stPush = 0L;
+			NSData *pushResp = rw_anisette_loopback_req(@"POST", @"/store/cfg_auth_push",
+			    @"application/json", pushReq, &stPush);
+			bool alreadySent = false;
+			NSString *pushErr = nil;
+			id pobj = (pushResp.length > 0u)
+			    ? [NSJSONSerialization JSONObjectWithData:pushResp options:0 error:nil] : nil;
+			if ([pobj isKindOfClass:[NSDictionary class]]) {
+				id av = ((NSDictionary *)pobj)[@"already_sent"];
+				id ev = ((NSDictionary *)pobj)[@"error"];
+				if ([av respondsToSelector:@selector(boolValue)]) alreadySent = [av boolValue];
+				if ([ev isKindOfClass:[NSString class]]) pushErr = (NSString *)ev;
 			}
-			rw_log("redwood_store[appstored]: NativeBuyFallback cfg_sms_req dsid=%llu http=%ld phone=%.32s err=%.32s\n",
-			    (unsigned long long)dsid, stSms,
-			    phoneDisplay.UTF8String ?: "none", smsErr.UTF8String ?: "none");
-			if (stSms == 200L) {
-				smsPromptMsg = [NSString stringWithFormat:@"已向 %@ 发送短信验证码，请输入 6 位数字：",
-				    phoneDisplay.length > 0u ? phoneDisplay : @"受信任手机号"];
+			rw_log("redwood_store[appstored]: NativeBuyFallback cfg_push_req dsid=%llu http=%ld already=%d err=%.32s\n",
+			    (unsigned long long)dsid, stPush, alreadySent ? 1 : 0,
+			    pushErr.UTF8String ?: "none");
+			if (stPush == 200L) {
+				promptMsg = @"已重新向你的受信任苹果设备推送登录验证，请在其他苹果设备上点「允许」并输入 6 位验证码（或打开「设置 → Apple 账户 → 登录与安全性 → 获取验证码」）：";
 			} else {
-				smsPromptMsg = [NSString stringWithFormat:@"短信发送失败 (%@，HTTP %ld)，可输入其他受信任设备验证码或取消：",
-				    smsErr ?: @"error", stSms];
+				promptMsg = [NSString stringWithFormat:@"推送失败 (%@，HTTP %ld)，请在其他苹果设备「设置 → Apple 账户 → 登录与安全性 → 获取验证码」手动查看并输入 6 位验证码：",
+				    pushErr ?: @"error", stPush];
 			}
 		}
 		if (pact == RW_2FA_PROMPT_SUBMIT) {
