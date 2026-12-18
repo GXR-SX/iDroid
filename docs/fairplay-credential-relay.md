@@ -41,6 +41,8 @@ reusable permanently for the same Apple ID selector.
 | 11 | `e2e_arm64e_wait` exits before `go.flag` arrives | Default 300s `alarm(300)` expires, losing the ephemeral `gctx` session key in RAM | Bump timeout to `600s` (`--timeout 600`) and delete stale `go.flag` before re-running |
 | 12 | PowerShell `ps -u $(id -u)` fails / `fp_run` finds nothing | PowerShell evaluates `$(...)` locally, and `ikernel` renames the host process to `e2e_arm64e_wait` | Use `adb shell 'run-as dev.idroid.panel ps -o pid,args -u u0_a334' \| Select-String e2e` |
 | 13 | Windows `tar.exe: G=Default: Couldn't visit directory` | Non-system `tar.exe` on `PATH` or missing input files | Verify files exist first and invoke `& "$env:SystemRoot\System32\tar.exe"` |
+| 14 | `FPImportDiversityBag rc=-42405` & `FPImportKeybag rc=-42408` (Mach reply `-42053`) | `fairplayd` checks `com.apple.private.fpsd.client` via `SecTaskCopyValueForEntitlement`, which fails on ad-hoc `e2e_arm64e_wait` | Interpose `SecTaskCopyValueForEntitlement` in `libinproc_fpd.dylib` and return `CFRetain(kCFBooleanTrue)` for `com.apple.private.fpsd.client` |
+| 15 | `x86_64 Music.app` returns `buf_len=196` (< 212 B `arm64e kbsync`); `calloc` alone crashes at `FPDispose` | Upstream `vm_catch_swap.py` skips swap when `buf_len < 212`, and `Music` frees `[rbp-0x40]` at `0x5e8c23` | `calloc(1, 512)`, swap `212 B`, then restore `orig_kbs_ptr` at `music_base + 0x5e8c23` (`fairplay-relay-swap.sh` does this) |
 
 ## Reusable Workflow
 

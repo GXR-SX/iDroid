@@ -382,13 +382,27 @@ DYLD_INTERPOSE(my_xpc_set_tq, raw_xpc_set_tq)
 DYLD_INTERPOSE(my_xpc_resume, raw_xpc_resume)
 DYLD_INTERPOSE(my_xpc_activate, raw_xpc_activate)
 DYLD_INTERPOSE(my_xpc_cancel, raw_xpc_cancel)
+
+typedef struct __SecTask *SecTaskRef;
+extern CFTypeRef raw_SecTaskCopyValueForEntitlement(SecTaskRef task, CFStringRef entitlement, CFErrorRef *error)
+    __asm__("_SecTaskCopyValueForEntitlement");
+static CFTypeRef my_SecTaskCopyValueForEntitlement(SecTaskRef task, CFStringRef entitlement, CFErrorRef *error) {
+    char key[256] = {0};
+    if (entitlement) CFStringGetCString(entitlement, key, sizeof(key), kCFStringEncodingUTF8);
+    if (strcmp(key, "com.apple.private.fpsd.client") == 0) {
+        if (error) *error = NULL;
+        return CFRetain(kCFBooleanTrue);
+    }
+    return raw_SecTaskCopyValueForEntitlement(task, entitlement, error);
+}
+DYLD_INTERPOSE(my_SecTaskCopyValueForEntitlement, raw_SecTaskCopyValueForEntitlement)
 EOF
 fi
 "$CC_BIN" -arch arm64e -isysroot "$SDK_DIR" -miphoneos-version-min=17.0 \
   -dynamiclib -Os -fblocks -Wall -Wextra \
   -install_name /tmp/fp_test/libinproc_fpd.dylib \
   -framework CoreFoundation -framework IOKit \
-  -Wl,-U,_xpc_connection_create_mach_service -Wl,-U,_xpc_connection_create \
+  -Wl,-U,_xpc_connection_create_mach_service -Wl,-U,_xpc_connection_create -Wl,-U,_SecTaskCopyValueForEntitlement \
   -o "$OUT_DIR/libinproc_fpd.dylib" "$INPROC_C"
 codesign -f -s - "$OUT_DIR/libinproc_fpd.dylib"
 

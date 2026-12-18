@@ -64,9 +64,96 @@ MY_GID="$(id -g)"
 sudo rm -rf "$OUT_DIR"
 mkdir -p "$OUT_DIR"
 
+PATCHED_SWAP="/tmp/vm_catch_swap_patched.py"
+SWAP_PY="$SWAP_PY" PATCHED_SWAP="$PATCHED_SWAP" python3 - <<'PY'
+import os
+from pathlib import Path
+
+src = Path(os.environ["SWAP_PY"])
+s = src.read_text()
+
+s = s.replace(
+    "    addr_kb_chk = music_base + 0x3b9163\n",
+    "    addr_kb_chk = music_base + 0x3b9163\n    addr_kbs_restore = music_base + 0x5e8c23\n",
+    1,
+)
+s = s.replace(
+    "    got_keybag = False\n",
+    "    got_keybag = False\n    swapped = False\n    orig_kbs_ptr = 0\n    bp_restore = None\n",
+    1,
+)
+
+old_kbs = """                                    if rc == 0 and buf_ptr and buf_len >= len(swap_kb):
+                                        werr = lldb.SBError()
+                                        proc.WriteMemory(buf_ptr, swap_kb, werr)
+                                        proc.WriteMemory(rbp - 0x34, struct.pack("<I", len(swap_kb)), werr)
+                                        log(args.pid, f"SWAPPED kbsync len={len(swap_kb)} ok={werr.Success()}")
+                                        if bp_kbs:
+                                            tgt.BreakpointDelete(bp_kbs)
+                                            bp_kbs = None
+                                            set_hwbp(dbg, tgt, addr_kb_chk, "Music.kb_chk", args.pid)"""
+
+new_kbs = """                                    log(args.pid, f"HIT kbsync_ret rc={rc:#x} buf_ptr={buf_ptr:#x} buf_len={buf_len} swap_len={len(swap_kb)}")
+                                    if rc == 0 and buf_ptr:
+                                        werr = lldb.SBError()
+                                        dst_ptr = buf_ptr
+                                        need_restore = False
+                                        if buf_len < len(swap_kb):
+                                            eo = lldb.SBExpressionOptions()
+                                            eo.SetIgnoreBreakpoints(True)
+                                            eo.SetTrapExceptions(False)
+                                            ev_ptr = fr.EvaluateExpression("(void*)calloc(1, 512)", eo)
+                                            new_ptr = ev_ptr.GetValueAsUnsigned() if ev_ptr.IsValid() else 0
+                                            log(args.pid, f"ALLOC larger buf new_ptr={new_ptr:#x} err={ev_ptr.GetError()}")
+                                            if new_ptr:
+                                                orig_kbs_ptr = buf_ptr
+                                                dst_ptr = new_ptr
+                                                need_restore = True
+                                                proc.WriteMemory(rbp - 0x40, struct.pack("<Q", dst_ptr), werr)
+                                            else:
+                                                dst_ptr = 0
+                                        if dst_ptr:
+                                            werr1 = lldb.SBError()
+                                            werr2 = lldb.SBError()
+                                            proc.WriteMemory(dst_ptr, swap_kb, werr1)
+                                            proc.WriteMemory(rbp - 0x34, struct.pack("<I", len(swap_kb)), werr2)
+                                            ok_sw = bool(werr1.Success() and werr2.Success())
+                                            swapped = ok_sw
+                                            log(args.pid, f"SWAPPED kbsync dst={dst_ptr:#x} len={len(swap_kb)} ok={ok_sw} need_restore={need_restore}")
+                                            if ok_sw and bp_kbs:
+                                                tgt.BreakpointDelete(bp_kbs)
+                                                bp_kbs = None
+                                                if need_restore:
+                                                    bp_restore = set_hwbp(dbg, tgt, addr_kbs_restore, "Music.kbs_restore", args.pid)
+                                                else:
+                                                    set_hwbp(dbg, tgt, addr_kb_chk, "Music.kb_chk", args.pid)
+                            elif pc == addr_kbs_restore:
+                                rbp = fr.FindRegister("rbp").GetValueAsUnsigned()
+                                werr = lldb.SBError()
+                                proc.WriteMemory(rbp - 0x40, struct.pack("<Q", orig_kbs_ptr), werr)
+                                log(args.pid, f"RESTORED orig_kbs_ptr={orig_kbs_ptr:#x} ok={werr.Success()}")
+                                if bp_restore:
+                                    tgt.BreakpointDelete(bp_restore)
+                                    bp_restore = None
+                                set_hwbp(dbg, tgt, addr_kb_chk, "Music.kb_chk", args.pid)"""
+
+assert old_kbs in s, "kbs block not found in vm_catch_swap.py"
+s = s.replace(old_kbs, new_kbs, 1)
+
+old_done = "                                got_keybag = True"
+new_done = """                                if swapped:
+                                    got_keybag = True
+                                else:
+                                    log(args.pid, "WARNING: keybag arrived WITHOUT kbsync swap - staying attached!")"""
+assert old_done in s, "done block not found in vm_catch_swap.py"
+s = s.replace(old_done, new_done, 1)
+
+Path(os.environ["PATCHED_SWAP"]).write_text(s)
+PY
+
 echo "Attaching to Music PID=$MUSIC_PID (timeout=${TIMEOUT_SEC}s)..."
 echo "Once RUNNING (4 HWBPs active) appears, click Account -> Authorizations -> Authorize This Computer..."
-sudo /usr/bin/python3 "$SWAP_PY" "$MUSIC_PID" \
+sudo /usr/bin/python3 "$PATCHED_SWAP" "$MUSIC_PID" \
   --kbsync "$KBSYNC" \
   --out-dir "$OUT_DIR" \
   --timeout "$TIMEOUT_SEC"
