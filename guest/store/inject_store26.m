@@ -19524,7 +19524,7 @@ rw_dd_maybe_rewrite_native_buy_dialog(id data, id task, NSURL *fallbackURL, bool
 			@"price": @"0",
 			@"pricingParameters": ppStr,
 			@"productType": @"C",
-			@"salableAdamId": @(itemId),
+			@"salableAdamId": [NSString stringWithFormat:@"%llu", (unsigned long long)itemId],
 			@"kbsync": kbStr ?: kbsyncB64,
 			@"serialNumber": srlStr ?: serialB64,
 		}];
