@@ -70,6 +70,7 @@ extern char **environ;
 #define RW_ANI_DEFAULT_STATE_DIR   "/private/var/hakios_sapd/adi"
 #define RW_ANI_PROFILE_NAME        "adi.pb"
 #define RW_ANI_CFG_SESSION_TTL_MS  (7LL * 24LL * 3600LL * 1000LL)
+#define RW_ANI_CFG_IN_FLIGHT_MAX_MS 35000LL
 #define RW_ANI_STORE_PROF_NAME   "adi.pb"
 #define RW_ANI_PROV_CLIENT_INFO  "<MacBookPro13,3> <Mac OS X;26.6;25F84> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
 #define RW_ANI_PROV_USER_AGENT   "akd/1.0 CFNetwork/811.5.4 Darwin/16.7.0"
@@ -1564,23 +1565,6 @@ struct PendingCfg2FA {
 	}
 };
 
-struct GsaPushJob {
-	uint64_t dsid_hint = 0ULL;
-	std::string apple_id;
-	std::string password;
-
-	~GsaPushJob() {
-		if (!password.empty()) {
-			mbedtls_platform_zeroize(password.data(), password.size());
-			password.clear();
-		}
-		if (!apple_id.empty()) {
-			mbedtls_platform_zeroize(apple_id.data(), apple_id.size());
-			apple_id.clear();
-		}
-	}
-};
-
 struct Gsa2FASrpResult {
 	std::string id_tok;
 	std::string trusted_url;
@@ -1639,9 +1623,6 @@ struct AnisetteState {
 	bool cfg_in_flight = false;
 	uint64_t cfg_in_flight_dsid = 0ULL;
 	int64_t cfg_in_flight_since_ms = 0LL;
-	bool cfg_push_in_flight = false;
-	int64_t cfg_last_push_ms = 0LL;
-	uint64_t cfg_last_push_cred_fp = 0ULL;
 	uint64_t cfg_last_cred_fp = 0ULL;
 	int64_t cfg_last_cred_ms = 0LL;
 	bool cfg_last_cred_ok = false;
@@ -2689,14 +2670,6 @@ struct AnisetteState {
 		return true;
 	}
 
-	static dispatch_queue_t cfg_push_queue(void) {
-		static dispatch_queue_t q = nil;
-		static dispatch_once_t onceToken;
-		dispatch_once(&onceToken, ^{
-			q = dispatch_queue_create("dev.idroid.redwood.cfg_push", DISPATCH_QUEUE_SERIAL);
-		});
-		return q;
-	}
 
 	static NSMutableDictionary<NSString *, NSString *> *rw_gsa_make_base_hdrs(
 	    const std::string &mid, const std::string &otp, const std::string &rinfo,
@@ -3024,7 +2997,10 @@ struct AnisetteState {
 
 			bool ok_stored = false;
 			std::string auth_url, sap_cert_url, sap_setup_url, bag_reason;
-			if (!load_cfg_bag_urls(guid_hex, auth_url, sap_cert_url, sap_setup_url, bag_reason)) {
+			bool has_resume_ctx = (job->sap != nullptr && !job->resume_auth_url.empty() &&
+			    rw_auth_configurator_redirect_allowed(job->resume_auth_url.c_str()));
+			if (!has_resume_ctx &&
+			    !load_cfg_bag_urls(guid_hex, auth_url, sap_cert_url, sap_setup_url, bag_reason)) {
 				pthread_mutex_lock(&mu);
 				cfg_last_outcome = bag_reason.empty() ? "bag_fail" : bag_reason;
 				cfg_in_flight = false;
@@ -3398,7 +3374,6 @@ struct AnisetteState {
 						if (need2fa && is_attempt1 && !aid_keep.empty() && !pw_keep.empty()) {
 							std::string resume_u = (finalURL.UTF8String != NULL) ? finalURL.UTF8String : auth_url;
 							int64_t now2fa_ms = rw_ani_monotonic_ms();
-							GsaPushJob *pjob = nullptr;
 							pthread_mutex_lock(&mu);
 							cfg_pending_2fa.wipe();
 							cfg_pending_2fa.active = true;
@@ -3408,35 +3383,9 @@ struct AnisetteState {
 							cfg_pending_2fa.cookies = std::move(jar);
 							cfg_pending_2fa.sap = std::move(sap);
 							cfg_pending_2fa.created_ms = now2fa_ms;
-							if (!cfg_push_in_flight &&
-							    (cfg_last_push_cred_fp != job->cred_fp ||
-							     (now2fa_ms - cfg_last_push_ms) > 30000LL)) {
-								pjob = new GsaPushJob();
-								pjob->dsid_hint = job->dsid_hint;
-								pjob->apple_id = aid_keep;
-								pjob->password = pw_keep;
-								cfg_push_in_flight = true;
-								cfg_last_push_ms = now2fa_ms;
-								cfg_last_push_cred_fp = job->cred_fp;
-							}
 							cfg_pending_2fa.apple_id = std::move(aid_keep);
 							cfg_pending_2fa.password = std::move(pw_keep);
 							pthread_mutex_unlock(&mu);
-							if (pjob != nullptr) {
-								dispatch_async(cfg_push_queue(), ^{
-									std::unique_ptr<GsaPushJob> guard(pjob);
-									if (!g_stop) {
-										bool already = false;
-										std::string perr;
-										(void)this->gsa_trigger_trusted_device_push(
-										    guard->apple_id, guard->password, guard->dsid_hint,
-										    already, perr);
-									}
-									pthread_mutex_lock(&this->mu);
-									this->cfg_push_in_flight = false;
-									pthread_mutex_unlock(&this->mu);
-								});
-							}
 						}
 						rw_ani_diag_log("[redwood_anisetted] cfg_auth %s att=%d dsid_hint=%llu st=%ld ec=%ld ft=%.24s cm=%.48s\n",
 						    need2fa ? "needs_2fa" : "rejected", is_attempt1 ? 1 : 2,
@@ -3537,7 +3486,7 @@ struct AnisetteState {
 		uint64_t fp = rw_ani_fnv64_pair(apple_id, password);
 		int64_t now_ms = rw_ani_monotonic_ms();
 		pthread_mutex_lock(&mu);
-		if (cfg_in_flight && (now_ms - cfg_in_flight_since_ms) < 20000LL) {
+		if (cfg_in_flight && (now_ms - cfg_in_flight_since_ms) < RW_ANI_CFG_IN_FLIGHT_MAX_MS) {
 			pthread_mutex_unlock(&mu);
 			mbedtls_platform_zeroize(password.data(), password.size());
 			mbedtls_platform_zeroize(apple_id.data(), apple_id.size());
@@ -3628,7 +3577,7 @@ struct AnisetteState {
 
 		int64_t now_ms = rw_ani_monotonic_ms();
 		pthread_mutex_lock(&mu);
-		if (cfg_in_flight && (now_ms - cfg_in_flight_since_ms) < 20000LL) {
+		if (cfg_in_flight && (now_ms - cfg_in_flight_since_ms) < RW_ANI_CFG_IN_FLIGHT_MAX_MS) {
 			pthread_mutex_unlock(&mu);
 			mbedtls_platform_zeroize(code6, sizeof(code6));
 			out_json = "{\"status\":\"pending\"}";
@@ -3916,8 +3865,6 @@ struct AnisetteState {
 			cfg_latest_dsid = 0ULL;
 		}
 		cfg_pending_2fa.wipe();
-		cfg_last_push_cred_fp = 0ULL;
-		cfg_last_push_ms = 0LL;
 		cfg_last_cred_fp = 0ULL;
 		cfg_last_cred_ms = 0LL;
 		cfg_last_cred_ok = false;
@@ -3965,7 +3912,7 @@ struct AnisetteState {
 			}
 		}
 		std::string reason_copy = cfg_last_outcome.empty() ? "none" : cfg_last_outcome;
-		bool pending = (cfg_in_flight && (now_ms - cfg_in_flight_since_ms) < 20000LL &&
+		bool pending = (cfg_in_flight && (now_ms - cfg_in_flight_since_ms) < RW_ANI_CFG_IN_FLIGHT_MAX_MS &&
 		    (dsid_hint == 0ULL || cfg_in_flight_dsid == 0ULL || cfg_in_flight_dsid == dsid_hint));
 		pthread_mutex_unlock(&mu);
 		@autoreleasepool {

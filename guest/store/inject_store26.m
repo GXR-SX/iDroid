@@ -19285,7 +19285,7 @@ rw_dd_maybe_rewrite_native_buy_dialog(id data, id task, NSURL *fallbackURL, bool
 	NSString *cfgCs0BuyURL = nil;
 	NSString *cfgCs0Sf = nil;
 	NSString *cfgSessionReason = @"none";
-	long cfgSessionHttp = rw_poll_cfg_session(dsid, 60, &cfgSessionReason,
+	long cfgSessionHttp = rw_poll_cfg_session(dsid, 120, &cfgSessionReason,
 	    &cfgCs0Tok, &cfgCs0Cookie, &cfgCs0Guid, &cfgCs0BuyURL, &cfgCs0Sf);
 	rw_log("redwood_store[appstored]: NativeBuyFallback cfg_session dsid=%llu http=%ld reason=%.48s has_tok=%d ck=%d\n",
 	    (unsigned long long)dsid, cfgSessionHttp, cfgSessionReason.UTF8String ?: "none",
@@ -19341,7 +19341,7 @@ rw_dd_maybe_rewrite_native_buy_dialog(id data, id task, NSURL *fallbackURL, bool
 				rw_log("redwood_store[appstored]: NativeBuyFallback cfg_2fa_submit dsid=%llu http=%ld\n",
 				    (unsigned long long)dsid, st2fa);
 				if (st2fa == 202L || st2fa == 200L) {
-					cfgSessionHttp = rw_poll_cfg_session(dsid, 60, &cfgSessionReason,
+					cfgSessionHttp = rw_poll_cfg_session(dsid, 200, &cfgSessionReason,
 					    &cfgCs0Tok, &cfgCs0Cookie, &cfgCs0Guid, &cfgCs0BuyURL, &cfgCs0Sf);
 					rw_log("redwood_store[appstored]: NativeBuyFallback cfg_session_after_2fa dsid=%llu http=%ld reason=%.48s has_tok=%d ck=%d\n",
 					    (unsigned long long)dsid, cfgSessionHttp, cfgSessionReason.UTF8String ?: "none",
@@ -19511,8 +19511,9 @@ rw_dd_maybe_rewrite_native_buy_dialog(id data, id task, NSURL *fallbackURL, bool
 	NSMutableDictionary * (^buildCleanFinBody)(NSString *, NSString *, NSString *, const char *) =
 	    ^NSMutableDictionary *(NSString *gStr, NSString *kbStr, NSString *srlStr, const char *ppC) {
 		NSString *ppStr = [NSString stringWithUTF8String:ppC];
+		const char *extVrsC = rw_dd_clean_buy_app_ext_vrs_id(ppC, evidStr.UTF8String);
 		return [NSMutableDictionary dictionaryWithDictionary:@{
-			@"appExtVrsId": evidStr ?: @"0",
+			@"appExtVrsId": [NSString stringWithUTF8String:extVrsC],
 			@"hasAskedToFulfillPreorder": @"true",
 			@"buyWithoutAuthorization": @"true",
 			@"hasDoneAgeCheck": @"true",
@@ -19557,13 +19558,35 @@ rw_dd_maybe_rewrite_native_buy_dialog(id data, id task, NSURL *fallbackURL, bool
 		return h;
 	};
 
-	NSData * (^fetchSongsAfterLicense)(NSDictionary<NSString *, NSString *> *, NSString *, NSString *, NSString *, const char *) =
-	    ^NSData *(NSDictionary<NSString *, NSString *> *cleanHdrs, NSString *gUse, NSString *kbUse, NSString *srlUse, const char *tag) {
+	NSMutableDictionary<NSString *, NSString *> * (^buildCleanDdHeaders)(NSString *, NSString *) =
+	    ^NSMutableDictionary<NSString *, NSString *> *(NSString *ck, NSString *sf) {
+		NSMutableDictionary<NSString *, NSString *> *h = [NSMutableDictionary dictionaryWithCapacity:10];
+		rw_dd_set_header_ci(h, @"User-Agent", @RW_AUTH_NATIVE_CONFIGURATOR_UA_STR);
+		rw_dd_set_header_ci(h, @"Accept", @"*/*");
+		rw_dd_set_header_ci(h, @"Accept-Language", @"en-US");
+		rw_dd_set_header_ci(h, @"Content-Type", @"application/x-www-form-urlencoded; charset=utf-8");
+		rw_dd_set_header_ci(h, @"X-Dsid", dsidStr);
+		rw_dd_set_header_ci(h, @"iCloud-DSID", dsidStr);
+		rw_dd_set_header_ci(h, @"X-Apple-Store-Front", (sf.length > 0u) ? sf : storefront);
+		if (ck.length > 0u) {
+			rw_dd_set_header_ci(h, @"Cookie", ck);
+		}
+		for (NSString *k in [h allKeys]) {
+			if (k.UTF8String != NULL && rw_dd_is_forbidden_ent_download_header(k.UTF8String)) {
+				[h removeObjectForKey:k];
+			}
+		}
+		return h;
+	};
+
+	NSData * (^fetchSongsAfterLicense)(NSDictionary<NSString *, NSString *> *, NSString *, NSString *, NSString *, NSString *, NSString *, const char *) =
+	    ^NSData *(NSDictionary<NSString *, NSString *> *cleanHdrs, NSString *ddCk, NSString *ddSf, NSString *gUse, NSString *kbUse, NSString *srlUse, const char *tag) {
 		rw_log("redwood_store[appstored]: NativeBuyFallback license_acquired (%s) item=%llu -> fetching songList\n",
 		    tag, (unsigned long long)itemId);
+		NSString *ddGuid = gUse ?: effGuid;
 		NSMutableDictionary *bDd = [NSMutableDictionary dictionaryWithDictionary:@{
 			@"creditDisplay": @"",
-			@"guid": gUse ?: effGuid,
+			@"guid": ddGuid,
 			@"salableAdamId": [NSString stringWithFormat:@"%llu", (unsigned long long)itemId],
 			@"serialNumber": srlUse ?: serialB64,
 			@"kbsync": kbUse ?: kbsyncB64,
@@ -19571,8 +19594,13 @@ rw_dd_maybe_rewrite_native_buy_dialog(id data, id task, NSURL *fallbackURL, bool
 		if (evidStr != nil) {
 			bDd[@"externalVersionId"] = evidStr;
 		}
+		char ddUrlBuf[256] = "";
+		NSString *ddURL = rw_dd_build_ent_download_url(ddGuid.UTF8String, ddUrlBuf, sizeof(ddUrlBuf))
+		    ? [NSString stringWithUTF8String:ddUrlBuf]
+		    : @RW_DD_DOWNLOAD_DISPATCH_URL;
+		NSMutableDictionary<NSString *, NSString *> *ddHdrs = buildCleanDdHeaders(ddCk, ddSf);
 		long stDd = 0L;
-		NSData *rDd = rw_dd_post_plist_signed(@RW_DD_DOWNLOAD_DISPATCH_URL, cleanHdrs, bDd, false,
+		NSData *rDd = rw_dd_post_plist_signed(ddURL, ddHdrs, bDd, false,
 		    RW_DD_SIGN_NONE, nil, NULL, &stDd);
 		rw_dd_diag_t dDd;
 		(void)rw_dd_parse_asset_plist(rDd, "NativeBuyFallback_DD",
@@ -19620,7 +19648,7 @@ rw_dd_maybe_rewrite_native_buy_dialog(id data, id task, NSURL *fallbackURL, bool
 		return nil;
 	};
 
-	/* Try 0: clean apple-auth acquire_free with in-memory Configurator cs=0 session (when available) */
+	/* Try 0: DownloadDispatch direct (if already licensed), else clean apple-auth acquire_free with Configurator cs=0 session */
 	if (winResp == nil && cfgCs0Tok.length > 0u) {
 		NSString *cs0Guid = (cfgCs0Guid.length == 12u) ? cfgCs0Guid : effGuid;
 		NSString *cs0Kb = kbsyncB64;
@@ -19647,34 +19675,68 @@ rw_dd_maybe_rewrite_native_buy_dialog(id data, id task, NSURL *fallbackURL, bool
 		}
 		NSString *cs0Ck = (cfgCs0Cookie.length > 0u) ? cfgCs0Cookie : effCookie;
 		NSString *cs0URL = (cfgCs0BuyURL.length > 0u) ? cfgCs0BuyURL : finURLNoGuid;
-		NSMutableDictionary<NSString *, NSString *> *hCs0 = buildCleanFinHeaders(
-		    false, cfgCs0Tok, cs0Ck, cfgCs0Sf);
-		NSMutableDictionary *bCs0 = buildCleanFinBody(cs0Guid, cs0Kb, cs0Serial, ppList[0]);
-		long stCs0 = 0L;
-		NSData *rCs0 = rw_dd_post_plist_signed(cs0URL, hCs0, bCs0, false,
-		    RW_DD_SIGN_NONE, nil, NULL, &stCs0);
-		rw_dd_diag_t diagCs0;
-		(void)rw_dd_parse_asset_plist(rCs0, "NativeBuyFallback",
-		    NULL, NULL, NULL, NULL, NULL, NULL, &diagCs0);
-		uint32_t cs0TokH = rw_diag_fnv24(cfgCs0Tok.UTF8String, strlen(cfgCs0Tok.UTF8String));
-		rw_log("redwood_store[appstored]: NativeBuyFallback try=0 ep=MZFinance_cfgCs0 pp=%s pod=%s item=%llu http=%ld st=%ld fail=%.20s jdt=%.24s songs=%zu dp=%zu xtok=cfg_cs0(%06x) guid=%zu(%06x) kb=%06x evid=%llu amd=0 md=0 imd=0 ck=%d keys=%.80s msg=\"%.96s\"\n",
-		    ppList[0], podTag, (unsigned long long)itemId,
-		    stCs0, diagCs0.plist_status, diagCs0.fail, diagCs0.jingle_doc_type,
-		    diagCs0.songs_count, diagCs0.dp_len, (unsigned)cs0TokH,
+		NSString *cs0SfUse = (cfgCs0Sf.length > 0u) ? cfgCs0Sf : storefront;
+
+		NSMutableDictionary<NSString *, NSString *> *hDd0 = buildCleanDdHeaders(cs0Ck, cs0SfUse);
+		char ddUrlBuf0[256] = "";
+		NSString *ddURL0 = rw_dd_build_ent_download_url(cs0Guid.UTF8String, ddUrlBuf0, sizeof(ddUrlBuf0))
+		    ? [NSString stringWithUTF8String:ddUrlBuf0]
+		    : @RW_DD_DOWNLOAD_DISPATCH_URL;
+		NSMutableDictionary *bDd0 = [NSMutableDictionary dictionaryWithDictionary:@{
+			@"creditDisplay": @"",
+			@"guid": cs0Guid,
+			@"salableAdamId": [NSString stringWithFormat:@"%llu", (unsigned long long)itemId],
+			@"serialNumber": cs0Serial,
+			@"kbsync": cs0Kb,
+		}];
+		if (evidStr != nil) {
+			bDd0[@"externalVersionId"] = evidStr;
+		}
+		long stDd0 = 0L;
+		NSData *rDd0 = rw_dd_post_plist_signed(ddURL0, hDd0, bDd0, false,
+		    RW_DD_SIGN_NONE, nil, NULL, &stDd0);
+		rw_dd_diag_t diagDd0;
+		(void)rw_dd_parse_asset_plist(rDd0, "NativeBuyFallback_DD_direct",
+		    NULL, NULL, NULL, NULL, NULL, NULL, &diagDd0);
+		rw_log("redwood_store[appstored]: NativeBuyFallback try=0.dd ep=DownloadDispatch_direct pod=%s item=%llu http=%ld st=%ld fail=%.20s songs=%zu dp=%zu guid=%zu(%06x) kb=%06x evid=%llu ck=%d keys=%.80s msg=\"%.96s\"\n",
+		    podTag, (unsigned long long)itemId,
+		    stDd0, diagDd0.plist_status, diagDd0.fail, diagDd0.songs_count, diagDd0.dp_len,
 		    cs0GuidLen, (unsigned)cs0GuidH, (unsigned)cs0KbH, (unsigned long long)evidU64,
-		    cs0Ck.length > 0u ? 1 : 0, diagCs0.keys, diagCs0.msg);
-		if (rw_dd_fallback_buy_succeeded(stCs0, diagCs0.songs_count, diagCs0.plist_status)) {
-			winResp = rCs0;
-		} else if (rw_dd_fallback_license_acquired(stCs0, diagCs0.plist_status, diagCs0.jingle_doc_type)) {
-			winResp = fetchSongsAfterLicense(hCs0, cs0Guid, cs0Kb, cs0Serial, "cfg_cs0");
-		} else if (diagCs0.plist_status == 2002L || diagCs0.plist_status == 2042L ||
-		    strcmp(diagCs0.fail, "2002") == 0 || strcmp(diagCs0.fail, "2042") == 0) {
-			long stErase = 0L;
-			NSString *erasePath = [NSString stringWithFormat:@"/store/cfg_erase?dsid=%llu",
-			    (unsigned long long)dsid];
-			(void)rw_anisette_loopback_req(@"POST", erasePath, nil, nil, &stErase);
-			rw_log("redwood_store[appstored]: NativeBuyFallback cfg_session erased stale session dsid=%llu st=%ld http=%ld\n",
-			    (unsigned long long)dsid, diagCs0.plist_status, stErase);
+		    cs0Ck.length > 0u ? 1 : 0, diagDd0.keys, diagDd0.msg);
+		if (rw_dd_fallback_buy_succeeded(stDd0, diagDd0.songs_count, diagDd0.plist_status)) {
+			winResp = rDd0;
+		}
+
+		if (winResp == nil) {
+			NSMutableDictionary<NSString *, NSString *> *hCs0 = buildCleanFinHeaders(
+			    false, cfgCs0Tok, cs0Ck, cs0SfUse);
+			NSMutableDictionary *bCs0 = buildCleanFinBody(cs0Guid, cs0Kb, cs0Serial, ppList[0]);
+			long stCs0 = 0L;
+			NSData *rCs0 = rw_dd_post_plist_signed(cs0URL, hCs0, bCs0, false,
+			    RW_DD_SIGN_NONE, nil, NULL, &stCs0);
+			rw_dd_diag_t diagCs0;
+			(void)rw_dd_parse_asset_plist(rCs0, "NativeBuyFallback",
+			    NULL, NULL, NULL, NULL, NULL, NULL, &diagCs0);
+			uint32_t cs0TokH = rw_diag_fnv24(cfgCs0Tok.UTF8String, strlen(cfgCs0Tok.UTF8String));
+			rw_log("redwood_store[appstored]: NativeBuyFallback try=0 ep=MZFinance_cfgCs0 pp=%s pod=%s item=%llu http=%ld st=%ld fail=%.20s jdt=%.24s songs=%zu dp=%zu xtok=cfg_cs0(%06x) guid=%zu(%06x) kb=%06x evid=%llu amd=0 md=0 imd=0 ck=%d keys=%.80s msg=\"%.96s\"\n",
+			    ppList[0], podTag, (unsigned long long)itemId,
+			    stCs0, diagCs0.plist_status, diagCs0.fail, diagCs0.jingle_doc_type,
+			    diagCs0.songs_count, diagCs0.dp_len, (unsigned)cs0TokH,
+			    cs0GuidLen, (unsigned)cs0GuidH, (unsigned)cs0KbH, (unsigned long long)evidU64,
+			    cs0Ck.length > 0u ? 1 : 0, diagCs0.keys, diagCs0.msg);
+			if (rw_dd_fallback_buy_succeeded(stCs0, diagCs0.songs_count, diagCs0.plist_status)) {
+				winResp = rCs0;
+			} else if (rw_dd_fallback_license_acquired(stCs0, diagCs0.plist_status, diagCs0.jingle_doc_type)) {
+				winResp = fetchSongsAfterLicense(hCs0, cs0Ck, cs0SfUse, cs0Guid, cs0Kb, cs0Serial, "cfg_cs0");
+			} else if (diagCs0.plist_status == 2002L || diagCs0.plist_status == 2042L ||
+			    strcmp(diagCs0.fail, "2002") == 0 || strcmp(diagCs0.fail, "2042") == 0) {
+				long stErase = 0L;
+				NSString *erasePath = [NSString stringWithFormat:@"/store/cfg_erase?dsid=%llu",
+				    (unsigned long long)dsid];
+				(void)rw_anisette_loopback_req(@"POST", erasePath, nil, nil, &stErase);
+				rw_log("redwood_store[appstored]: NativeBuyFallback cfg_session erased stale session dsid=%llu st=%ld http=%ld\n",
+				    (unsigned long long)dsid, diagCs0.plist_status, stErase);
+			}
 		}
 	}
 
@@ -19706,7 +19768,7 @@ rw_dd_maybe_rewrite_native_buy_dialog(id data, id task, NSURL *fallbackURL, bool
 		if (rw_dd_fallback_buy_succeeded(stC, diagC.songs_count, diagC.plist_status)) {
 			winResp = rC;
 		} else if (rw_dd_fallback_license_acquired(stC, diagC.plist_status, diagC.jingle_doc_type)) {
-			winResp = fetchSongsAfterLicense(hClean, effGuid, kbsyncB64, serialB64, ts);
+			winResp = fetchSongsAfterLicense(hClean, effCookie, storefront, effGuid, kbsyncB64, serialB64, ts);
 		}
 	}
 
@@ -19732,7 +19794,7 @@ rw_dd_maybe_rewrite_native_buy_dialog(id data, id task, NSURL *fallbackURL, bool
 		if (rw_dd_fallback_buy_succeeded(stM, diagM.songs_count, diagM.plist_status)) {
 			winResp = rM;
 		} else if (rw_dd_fallback_license_acquired(stM, diagM.plist_status, diagM.jingle_doc_type)) {
-			winResp = fetchSongsAfterLicense(hMac, effGuid, kbsyncB64, serialB64, "mac");
+			winResp = fetchSongsAfterLicense(hMac, effCookie, storefront, effGuid, kbsyncB64, serialB64, "mac");
 		}
 	}
 

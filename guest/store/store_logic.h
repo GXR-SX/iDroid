@@ -1541,6 +1541,64 @@ rw_cfg_auth_select_hop_storefront(
 	return req_sf;
 }
 
+static inline bool
+rw_dd_build_ent_download_url(
+    const char *guid,
+    char *out,
+    size_t cap)
+{
+	if (out != NULL && cap > 0u) {
+		out[0] = '\0';
+	}
+	if (guid == NULL || out == NULL || cap == 0u) {
+		return false;
+	}
+	size_t len = strlen(guid);
+	if (len < 12u || len > 40u) {
+		return false;
+	}
+	for (size_t i = 0u; i < len; i++) {
+		unsigned char ch = (unsigned char)guid[i];
+		bool is_hex = (ch >= '0' && ch <= '9') ||
+		              (ch >= 'a' && ch <= 'f') ||
+		              (ch >= 'A' && ch <= 'F');
+		if (!is_hex) {
+			return false;
+		}
+	}
+	int n = snprintf(out, cap,
+	    "https://downloaddispatch.itunes.apple.com/WebObjects/DownloadDispatch.woa/wa/ent/download?guid=%s",
+	    guid);
+	if (n <= 0 || (size_t)n >= cap) {
+		out[0] = '\0';
+		return false;
+	}
+	return true;
+}
+
+static inline bool
+rw_dd_is_forbidden_ent_download_header(
+    const char *name)
+{
+	if (rw_dd_is_forbidden_clean_header(name)) {
+		return true;
+	}
+	return rw_store_str_eq_ci(name, "X-Token") ||
+	       rw_store_str_eq_ci(name, "X-Apple-Client-Application") ||
+	       rw_store_str_eq_ci(name, "X-Apple-Tz");
+}
+
+static inline const char *
+rw_dd_clean_buy_app_ext_vrs_id(
+    const char *pricing_params,
+    const char *evid)
+{
+	if (pricing_params != NULL && strcmp(pricing_params, "STDQ") == 0) {
+		return "0";
+	}
+	return (evid != NULL && evid[0] != '\0') ? evid : "0";
+}
+
 #ifdef __cplusplus
 }
 #endif

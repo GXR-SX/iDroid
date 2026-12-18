@@ -924,6 +924,57 @@ static void test_cfg_session_restore_ttl() {
         "hop storefront defaults to Configurator storefront when NULL");
   check(strcmp(rw_cfg_auth_select_hop_storefront("", 0u), "143478-2,13") == 0,
         "hop storefront defaults to Configurator storefront when empty");
+
+  char dd_url[256] = "";
+  check(rw_dd_build_ent_download_url("001122aabbcc", dd_url, sizeof(dd_url)) &&
+            strcmp(dd_url, "https://downloaddispatch.itunes.apple.com/WebObjects/DownloadDispatch.woa/wa/ent/download?guid=001122aabbcc") == 0,
+        "ent/download URL appends 12-hex guid query param");
+  check(rw_dd_build_ent_download_url("001122AABBCC", dd_url, sizeof(dd_url)) &&
+            strcmp(dd_url, "https://downloaddispatch.itunes.apple.com/WebObjects/DownloadDispatch.woa/wa/ent/download?guid=001122AABBCC") == 0,
+        "ent/download URL accepts uppercase hex guid");
+  check(!rw_dd_build_ent_download_url(nullptr, dd_url, sizeof(dd_url)) && dd_url[0] == '\0',
+        "ent/download URL rejects NULL guid");
+  check(!rw_dd_build_ent_download_url("001122", dd_url, sizeof(dd_url)) && dd_url[0] == '\0',
+        "ent/download URL rejects short guid");
+  check(!rw_dd_build_ent_download_url("001122ggbbcc", dd_url, sizeof(dd_url)) && dd_url[0] == '\0',
+        "ent/download URL rejects non-hex guid");
+  char tiny_dd_url[32] = "dirty";
+  check(!rw_dd_build_ent_download_url("001122aabbcc", tiny_dd_url, sizeof(tiny_dd_url)) && tiny_dd_url[0] == '\0',
+        "ent/download URL rejects truncated buffer");
+
+  check(rw_dd_is_forbidden_ent_download_header("X-Token"),
+        "ent/download forbids X-Token");
+  check(rw_dd_is_forbidden_ent_download_header("x-apple-client-application"),
+        "ent/download forbids X-Apple-Client-Application");
+  check(rw_dd_is_forbidden_ent_download_header("X-Apple-Tz"),
+        "ent/download forbids X-Apple-Tz");
+  check(rw_dd_is_forbidden_ent_download_header("X-Apple-AMD"),
+        "ent/download forbids X-Apple-AMD");
+  check(rw_dd_is_forbidden_ent_download_header("X-Apple-I-MD"),
+        "ent/download forbids X-Apple-I-MD");
+  check(rw_dd_is_forbidden_ent_download_header("X-Guid"),
+        "ent/download forbids X-Guid");
+  check(rw_dd_is_forbidden_ent_download_header("X-Apple-ActionSignature"),
+        "ent/download forbids ActionSignature");
+  check(!rw_dd_is_forbidden_ent_download_header("Cookie"),
+        "ent/download allows Cookie");
+  check(!rw_dd_is_forbidden_ent_download_header("X-Dsid"),
+        "ent/download allows X-Dsid");
+  check(!rw_dd_is_forbidden_ent_download_header("iCloud-DSID"),
+        "ent/download allows iCloud-DSID");
+  check(!rw_dd_is_forbidden_ent_download_header("X-Apple-Store-Front"),
+        "ent/download allows X-Apple-Store-Front");
+  check(!rw_dd_is_forbidden_ent_download_header("User-Agent"),
+        "ent/download allows User-Agent");
+  check(!rw_dd_is_forbidden_ent_download_header("Accept-Language"),
+        "ent/download allows Accept-Language");
+
+  check(strcmp(rw_dd_clean_buy_app_ext_vrs_id("STDQ", "897817051"), "0") == 0,
+        "STDQ clean buy forces appExtVrsId=0");
+  check(strcmp(rw_dd_clean_buy_app_ext_vrs_id("STDRDL", "897817051"), "897817051") == 0,
+        "STDRDL clean buy preserves evid when provided");
+  check(strcmp(rw_dd_clean_buy_app_ext_vrs_id("STDRDL", nullptr), "0") == 0,
+        "STDRDL clean buy defaults appExtVrsId to 0 when NULL");
 }
 
 int main() {
