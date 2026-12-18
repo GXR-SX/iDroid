@@ -25,10 +25,10 @@ Signed-off-by: Dgs <47767754+dgscyg@users.noreply.github.com>
  5 files changed, 47 insertions(+), 19 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/encoder.rs b/crates/metal2vulkan-runtime/src/encoder.rs
-index 9758b4f9402af9e72035019035c1a4826e455a70..de171d0b895e13a8269ec4474a231d4b48a6c761 100644
+index 6acdaa0f8785c5913b6c3b8868e409b585cc4e47..e2565211073ec135c89a07095ffe781a17fd1586 100644
 --- a/crates/metal2vulkan-runtime/src/encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/encoder.rs
-@@ -1699,11 +1699,22 @@ impl ComputeCommandEncoder {
+@@ -1719,11 +1719,22 @@ impl ComputeCommandEncoder {
                  }
              }
              if !building.shadow_clean_empty() {
@@ -57,10 +57,10 @@ index 9758b4f9402af9e72035019035c1a4826e455a70..de171d0b895e13a8269ec4474a231d4b
                  }
              }
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index e5a3b1785086c4b5e555802b652a57532177446b..dea67d030e68eee020c8a95ad5fa2f2ef408197c 100644
+index 23f491a6310d9a239946d45d1e18028503d12356..c9d743eef526df9f3aaae0e30360a961026b666d 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
-@@ -1478,7 +1478,8 @@ fn begin(
+@@ -1481,7 +1481,8 @@ fn begin(
      // image or a load of its own draws before them, or where it counts visibility results: a draw
      // whose vertex stages read what such a barrier left out ends the rendering, which no query
      // crosses.
@@ -71,22 +71,22 @@ index e5a3b1785086c4b5e555802b652a57532177446b..dea67d030e68eee020c8a95ad5fa2f2e
      // Set 2, which the load reads, bound before anything is marked or moved: nothing after fails.
      if planes_in {
 diff --git a/crates/metal2vulkan-runtime/src/render_pass.rs b/crates/metal2vulkan-runtime/src/render_pass.rs
-index 92256fcb157161d5eeffc639dca91153ddbd62f8..89eb3f12acce9c7f66b769da38464e955789da4f 100644
+index 209076ed67414fc20172aecdcb80de6ca22e16a3..e460249dede66a4c9ebe0a1d428786992f22f8cb 100644
 --- a/crates/metal2vulkan-runtime/src/render_pass.rs
 +++ b/crates/metal2vulkan-runtime/src/render_pass.rs
-@@ -1006,6 +1006,7 @@ pub(crate) fn can_defer_own_inputs(core: &Core, pass: &Pass, desc: &RenderPassDe
+@@ -1050,6 +1050,7 @@ pub(crate) fn can_defer_own_inputs(core: &Core, pass: &Pass, desc: &RenderPassDe
          && !pass.resolving
          && pass.colors.iter().flatten().count() >= 1
          && desc.visibility_result_buffer.is_none()
 +        && pass.discard.colors == 0
  }
  
- /// What a pass's begins name, on `core`'s device without the feedback loop.
+ /// What a pass's begins name, on `core`'s device using render pass input attachments.
 diff --git a/crates/metal2vulkan-runtime/src/tests/render_pass.rs b/crates/metal2vulkan-runtime/src/tests/render_pass.rs
-index d3ce696ac1e71436229d0fa19c670da165ab14e0..bc07217bc4bebe85aa55464b5e0b558fd8a9e4b6 100644
+index 86315c5ff476a52021743e06c68da76d23b53173..b2ac9cd575dc0d64bce0de9fb5ba1c2e1d210d7a 100644
 --- a/crates/metal2vulkan-runtime/src/tests/render_pass.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/render_pass.rs
-@@ -889,9 +889,9 @@ mod on_device {
+@@ -956,9 +956,9 @@ mod on_device {
                  );
              }
  
@@ -99,7 +99,7 @@ index d3ce696ac1e71436229d0fa19c670da165ab14e0..bc07217bc4bebe85aa55464b5e0b558f
              let mut scratch_td = crate::TextureDescriptor::new(
                  crate::TextureType::Type2D,
                  PixelFormat::RGBA8Unorm,
-@@ -929,10 +929,10 @@ mod on_device {
+@@ -996,10 +996,10 @@ mod on_device {
              draw(enc.set_vertex_buffer(Some(&positions), 0, 0));
              draw(enc.set_vertex_buffer(Some(&colors), 0, 1));
              draw(enc.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
@@ -114,10 +114,10 @@ index d3ce696ac1e71436229d0fa19c670da165ab14e0..bc07217bc4bebe85aa55464b5e0b558f
              }
              assert!(
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..fd61751a82b193f6029c835c9e87f1872881874e 100644
+index 69a98f1098a39600e8403da92ef0e63f56ef7ffc..0a644c1972dc4fad45f901b851a7cfb35b74777a 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
-@@ -2962,6 +2962,10 @@ pub(crate) struct Plan {
+@@ -3040,6 +3040,10 @@ pub(crate) struct Plan {
      /// so at the texture's extent ([`Plan::second_plane`]), so a render pass object of the own
      /// inputs form takes it as its own input attachment too (`crate::render_pass`).
      plane_inputs: bool,
@@ -128,7 +128,7 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..fd61751a82b193f6029c835c9e87f187
  }
  
  impl Plan {
-@@ -3038,6 +3042,7 @@ impl Plan {
+@@ -3120,6 +3124,7 @@ impl Plan {
              linear_inputs: false,
              plane_loop: false,
              plane_inputs: false,
@@ -136,7 +136,7 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..fd61751a82b193f6029c835c9e87f187
              view_formats: self.view_formats.clone(),
              ..*self
          }
-@@ -3056,6 +3061,7 @@ impl Plan {
+@@ -3138,6 +3143,7 @@ impl Plan {
              linear_inputs: false,
              plane_loop: false,
              plane_inputs: false,
@@ -144,7 +144,7 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..fd61751a82b193f6029c835c9e87f187
              ..self.unextended()
          }
      }
-@@ -3067,7 +3073,8 @@ impl Plan {
+@@ -3149,7 +3155,8 @@ impl Plan {
      /// those its swizzle reads alpha into, the translator's `lower::texture::extended_unorm`);
      /// where a pass renders it, of the color attachment usage; at home in the attachment feedback
      /// layout, of its usage, under `plane_loop`, else in the general layout, with the input
@@ -154,7 +154,7 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..fd61751a82b193f6029c835c9e87f187
      /// attachment layout where they do not; cleared in its move home, and no other view or use.
      fn second_plane(&self, format: vk::Format, components: vk::ComponentMapping) -> Plan {
          let render = self.usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT);
-@@ -3095,11 +3102,11 @@ impl Plan {
+@@ -3179,11 +3186,11 @@ impl Plan {
              storage: false,
              alias: None,
              storage_reads: false,
@@ -171,7 +171,7 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..fd61751a82b193f6029c835c9e87f187
              },
              extended: false,
              attachment_word: None,
-@@ -3116,6 +3123,7 @@ impl Plan {
+@@ -3200,6 +3207,7 @@ impl Plan {
              linear_inputs: false,
              plane_loop: false,
              plane_inputs: false,
@@ -179,7 +179,7 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..fd61751a82b193f6029c835c9e87f187
              ..*self
          }
      }
-@@ -3256,6 +3264,7 @@ impl Plan {
+@@ -3342,6 +3350,7 @@ impl Plan {
              linear_inputs,
              plane_loop,
              plane_inputs,
@@ -187,7 +187,7 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..fd61751a82b193f6029c835c9e87f187
          } = self;
          let mapping = |m: &vk::ComponentMapping| [m.r, m.g, m.b, m.a];
          let sampled_of = |s: &Option<(vk::ComponentMapping, vk::ImageAspectFlags)>| {
-@@ -3292,6 +3301,7 @@ impl Plan {
+@@ -3378,6 +3387,7 @@ impl Plan {
              ("linear_inputs", *linear_inputs == asked.linear_inputs),
              ("plane_loop", *plane_loop == asked.plane_loop),
              ("plane_inputs", *plane_inputs == asked.plane_inputs),
@@ -195,7 +195,7 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..fd61751a82b193f6029c835c9e87f187
          ];
          let differ: Vec<&str> = (fields.iter())
              .filter(|(_, same)| !same)
-@@ -4346,7 +4356,9 @@ fn planned(
+@@ -4468,7 +4478,9 @@ fn planned(
          && takes(&ask(&with(image_usage | input)));
      if inputs {
          image_usage |= input;
@@ -206,9 +206,9 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..fd61751a82b193f6029c835c9e87f187
      }
      // Under unified image layouts every image is at home in the general layout (`Core::home`).
      plan.home = core.home(plan.home);
-@@ -4385,7 +4397,9 @@ fn planned(
+@@ -4507,7 +4519,9 @@ fn planned(
      // (`Plan::plane_inputs`), so an own-inputs render pass can read it in place via `subpassLoad`.
-     if !core.feedback_loop && plan.usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT) {
+     if core.render_pass_inputs && plan.usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT) {
          plan.plane_inputs = true;
 +        plan.plane_read_general = !core.adreno_two_subpasses;
          plan.plane_inputs = plan.second_of(d).is_some_and(plane_fits);
@@ -216,7 +216,7 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..fd61751a82b193f6029c835c9e87f187
      }
      if !plan.read && !attachment_reads {
          plan.sampled = None;
-@@ -4780,6 +4794,7 @@ fn form(
+@@ -4920,6 +4934,7 @@ fn form(
          linear_inputs: false,
          plane_loop: false,
          plane_inputs: false,
