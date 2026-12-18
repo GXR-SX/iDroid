@@ -19728,14 +19728,13 @@ rw_dd_maybe_rewrite_native_buy_dialog(id data, id task, NSURL *fallbackURL, bool
 				winResp = rCs0;
 			} else if (rw_dd_fallback_license_acquired(stCs0, diagCs0.plist_status, diagCs0.jingle_doc_type)) {
 				winResp = fetchSongsAfterLicense(hCs0, cs0Ck, cs0SfUse, cs0Guid, cs0Kb, cs0Serial, "cfg_cs0");
-			} else if (diagCs0.plist_status == 2002L || diagCs0.plist_status == 2042L ||
-			    strcmp(diagCs0.fail, "2002") == 0 || strcmp(diagCs0.fail, "2042") == 0) {
+			} else if (rw_dd_cfg_session_is_stale(stCs0, diagCs0.plist_status, diagCs0.fail, diagCs0.keys)) {
 				long stErase = 0L;
 				NSString *erasePath = [NSString stringWithFormat:@"/store/cfg_erase?dsid=%llu",
 				    (unsigned long long)dsid];
 				(void)rw_anisette_loopback_req(@"POST", erasePath, nil, nil, &stErase);
-				rw_log("redwood_store[appstored]: NativeBuyFallback cfg_session erased stale session dsid=%llu st=%ld http=%ld\n",
-				    (unsigned long long)dsid, diagCs0.plist_status, stErase);
+				rw_log("redwood_store[appstored]: NativeBuyFallback cfg_session erased stale session dsid=%llu req_http=%ld st=%ld fail=%.20s erase_http=%ld\n",
+				    (unsigned long long)dsid, stCs0, diagCs0.plist_status, diagCs0.fail, stErase);
 			}
 		}
 	}

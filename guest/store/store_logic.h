@@ -1489,8 +1489,18 @@ rw_cfg_session_restore_created_ms(
 	if (out_created_ms != NULL) {
 		*out_created_ms = 0LL;
 	}
-	if (saved_epoch_sec <= 0LL || now_epoch_sec <= 0LL || ttl_ms <= 0LL) {
+	if (saved_epoch_sec <= 0LL || now_epoch_sec <= 0LL || ttl_ms < 0LL) {
 		return false;
+	}
+	if (ttl_ms == 0LL) {
+		int64_t age_sec = (now_epoch_sec >= saved_epoch_sec) ? (now_epoch_sec - saved_epoch_sec) : 0LL;
+		if (age_sec > 100000000000LL) {
+			age_sec = 100000000000LL;
+		}
+		if (out_created_ms != NULL) {
+			*out_created_ms = now_mono_ms - (age_sec * 1000LL);
+		}
+		return true;
 	}
 	int64_t age_sec = 0LL;
 	if (now_epoch_sec >= saved_epoch_sec) {
@@ -1515,6 +1525,18 @@ rw_cfg_session_restore_created_ms(
 		*out_created_ms = now_mono_ms - age_ms;
 	}
 	return true;
+}
+
+static inline bool
+rw_cfg_session_is_expired(
+    int64_t now_mono_ms,
+    int64_t created_ms,
+    int64_t ttl_ms)
+{
+	if (ttl_ms <= 0LL) {
+		return false;
+	}
+	return (now_mono_ms - created_ms) >= ttl_ms;
 }
 
 static inline bool
@@ -1597,6 +1619,37 @@ rw_dd_clean_buy_app_ext_vrs_id(
 		return "0";
 	}
 	return (evid != NULL && evid[0] != '\0') ? evid : "0";
+}
+
+static inline bool
+rw_dd_cfg_session_is_stale(
+    long http_status,
+    long plist_status,
+    const char *fail_str,
+    const char *keys_str)
+{
+	if (http_status == 401L || http_status == 403L) {
+		return true;
+	}
+	if (plist_status == 9610L ||
+	    (fail_str != NULL && strcmp(fail_str, "9610") == 0)) {
+		return false;
+	}
+	if (plist_status == 2002L || plist_status == 2034L ||
+	    plist_status == 2042L || plist_status == -5000L) {
+		return true;
+	}
+	if (fail_str != NULL &&
+	    (strcmp(fail_str, "2002") == 0 || strcmp(fail_str, "2034") == 0 ||
+	     strcmp(fail_str, "2042") == 0 || strcmp(fail_str, "-5000") == 0)) {
+		return true;
+	}
+	if (http_status == 200L && keys_str != NULL &&
+	    strstr(keys_str, "dialog") != NULL &&
+	    strstr(keys_str, "cancel-purchase-batch") != NULL) {
+		return true;
+	}
+	return false;
 }
 
 #ifdef __cplusplus

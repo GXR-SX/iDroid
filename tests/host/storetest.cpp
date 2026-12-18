@@ -897,6 +897,29 @@ static void test_cfg_session_restore_ttl() {
   check(!rw_cfg_session_restore_created_ms(1700010000LL, 1700000000LL, 500000LL, kTtlMs, &created_ms),
         "cfg session rejects large future clock skew");
 
+  check(rw_cfg_session_restore_created_ms(1700000000LL, 1700000000LL + 30LL * 86400LL, 500000LL, 0LL, &created_ms) &&
+        created_ms == (500000LL - 30LL * 86400LL * 1000LL),
+        "cfg session with ttl_ms=0 keeps 30-day old session");
+  check(rw_cfg_session_restore_created_ms(1700000000LL, 1700000000LL + 365LL * 86400LL, 500000LL, 0LL, &created_ms) &&
+        created_ms == (500000LL - 365LL * 86400LL * 1000LL),
+        "cfg session with ttl_ms=0 keeps 365-day old session");
+  check(rw_cfg_session_restore_created_ms(1700010000LL, 1700000000LL, 500000LL, 0LL, &created_ms) &&
+        created_ms == 500000LL,
+        "cfg session with ttl_ms=0 tolerates backward clock skew");
+  check(!rw_cfg_session_restore_created_ms(0LL, 1700000000LL, 500000LL, 0LL, &created_ms),
+        "cfg session with ttl_ms=0 still rejects missing epoch");
+  check(!rw_cfg_session_restore_created_ms(1700000000LL, 1700086400LL, 500000LL, -1LL, &created_ms),
+        "cfg session rejects negative ttl_ms");
+
+  check(!rw_cfg_session_is_expired(500000LL + 365LL * 86400LL * 1000LL, 500000LL, 0LL),
+        "rw_cfg_session_is_expired returns false after 365 days when ttl_ms=0");
+  check(!rw_cfg_session_is_expired(500000LL + kTtlMs - 1LL, 500000LL, kTtlMs),
+        "rw_cfg_session_is_expired returns false before finite TTL boundary");
+  check(rw_cfg_session_is_expired(500000LL + kTtlMs, 500000LL, kTtlMs),
+        "rw_cfg_session_is_expired returns true at finite TTL boundary");
+  check(rw_cfg_session_is_expired(500000LL + kTtlMs + 1000LL, 500000LL, kTtlMs),
+        "rw_cfg_session_is_expired returns true past finite TTL boundary");
+
   check(rw_gsa_trusted_device_already_sent("", 409L, 0L),
         "trusted-device push already sent when au empty and session status 409");
   check(rw_gsa_trusted_device_already_sent(nullptr, 409L, 0L),
@@ -975,6 +998,41 @@ static void test_cfg_session_restore_ttl() {
         "STDRDL clean buy preserves evid when provided");
   check(strcmp(rw_dd_clean_buy_app_ext_vrs_id("STDRDL", nullptr), "0") == 0,
         "STDRDL clean buy defaults appExtVrsId to 0 when NULL");
+
+  check(rw_dd_cfg_session_is_stale(401L, 0L, nullptr, nullptr),
+        "cfg session stale on HTTP 401");
+  check(rw_dd_cfg_session_is_stale(403L, 0L, nullptr, nullptr),
+        "cfg session stale on HTTP 403");
+  check(rw_dd_cfg_session_is_stale(200L, 2002L, nullptr, nullptr),
+        "cfg session stale on plist status 2002");
+  check(rw_dd_cfg_session_is_stale(200L, 2034L, nullptr, nullptr),
+        "cfg session stale on plist status 2034");
+  check(rw_dd_cfg_session_is_stale(200L, 2042L, nullptr, nullptr),
+        "cfg session stale on plist status 2042");
+  check(rw_dd_cfg_session_is_stale(200L, -5000L, nullptr, nullptr),
+        "cfg session stale on plist status -5000");
+  check(rw_dd_cfg_session_is_stale(200L, -1L, "2002", nullptr),
+        "cfg session stale on fail 2002");
+  check(rw_dd_cfg_session_is_stale(200L, -1L, "2034", nullptr),
+        "cfg session stale on fail 2034");
+  check(rw_dd_cfg_session_is_stale(200L, -1L, "2042", nullptr),
+        "cfg session stale on fail 2042");
+  check(rw_dd_cfg_session_is_stale(200L, -1L, "-5000", nullptr),
+        "cfg session stale on fail -5000");
+  check(rw_dd_cfg_session_is_stale(200L, -1L, "", "cancel-purchase-batch,dialog,failureType"),
+        "cfg session stale on re-auth dialog with cancel-purchase-batch");
+  check(!rw_dd_cfg_session_is_stale(0L, 0L, nullptr, nullptr),
+        "cfg session not stale on transient network error http=0");
+  check(!rw_dd_cfg_session_is_stale(503L, 0L, nullptr, nullptr),
+        "cfg session not stale on transient HTTP 503");
+  check(!rw_dd_cfg_session_is_stale(200L, 5002L, nullptr, nullptr),
+        "cfg session not stale on unrelated status 5002");
+  check(!rw_dd_cfg_session_is_stale(200L, 9610L, "9610", nullptr),
+        "cfg session not stale on license required 9610");
+  check(!rw_dd_cfg_session_is_stale(200L, 9610L, "9610", "cancel-purchase-batch,dialog"),
+        "cfg session not stale on 9610 even with dialog keys");
+  check(!rw_dd_cfg_session_is_stale(200L, -1L, "", "dialog,customerMessage"),
+        "cfg session not stale on dialog without cancel-purchase-batch");
 }
 
 int main() {

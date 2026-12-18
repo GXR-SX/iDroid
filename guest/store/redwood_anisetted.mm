@@ -69,7 +69,7 @@ extern char **environ;
 #define RW_ANI_DEFAULT_PORT        6969u
 #define RW_ANI_DEFAULT_STATE_DIR   "/private/var/hakios_sapd/adi"
 #define RW_ANI_PROFILE_NAME        "adi.pb"
-#define RW_ANI_CFG_SESSION_TTL_MS  (7LL * 24LL * 3600LL * 1000LL)
+#define RW_ANI_CFG_SESSION_TTL_MS  0LL  /* 0 = persist until server invalidation */
 #define RW_ANI_CFG_IN_FLIGHT_MAX_MS 35000LL
 #define RW_ANI_STORE_PROF_NAME   "adi.pb"
 #define RW_ANI_PROV_CLIENT_INFO  "<MacBookPro13,3> <Mac OS X;26.6;25F84> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
@@ -1686,7 +1686,7 @@ struct AnisetteState {
 			for (const auto &kv : cfg_sessions) {
 				const CfgStoreSession &s = kv.second;
 				if (s.dsid == 0ULL || s.password_token.empty() ||
-				    (now_ms - s.created_ms) >= RW_ANI_CFG_SESSION_TTL_MS) {
+				    rw_cfg_session_is_expired(now_ms, s.created_ms, RW_ANI_CFG_SESSION_TTL_MS)) {
 					continue;
 				}
 				int64_t ep = s.created_epoch_sec > 0LL ? s.created_epoch_sec : now_epoch;
@@ -3495,7 +3495,8 @@ struct AnisetteState {
 		}
 		if (dsid_hint != 0ULL) {
 			auto sit = cfg_sessions.find(dsid_hint);
-			if (sit != cfg_sessions.end() && (now_ms - sit->second.created_ms) < RW_ANI_CFG_SESSION_TTL_MS) {
+			if (sit != cfg_sessions.end() &&
+			    !rw_cfg_session_is_expired(now_ms, sit->second.created_ms, RW_ANI_CFG_SESSION_TTL_MS)) {
 				pthread_mutex_unlock(&mu);
 				mbedtls_platform_zeroize(password.data(), password.size());
 				mbedtls_platform_zeroize(apple_id.data(), apple_id.size());
@@ -3880,7 +3881,7 @@ struct AnisetteState {
 		uint64_t lookup = (dsid_hint != 0ULL) ? dsid_hint : cfg_latest_dsid;
 		auto it = (lookup != 0ULL) ? cfg_sessions.find(lookup) : cfg_sessions.end();
 		if (it != cfg_sessions.end()) {
-			if ((now_ms - it->second.created_ms) >= RW_ANI_CFG_SESSION_TTL_MS) {
+			if (rw_cfg_session_is_expired(now_ms, it->second.created_ms, RW_ANI_CFG_SESSION_TTL_MS)) {
 				it->second.wipe();
 				cfg_sessions.erase(it);
 				if (cfg_latest_dsid == lookup) {
