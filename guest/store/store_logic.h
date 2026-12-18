@@ -948,6 +948,26 @@ rw_dd_dialog_kind_eligible(const char *kind, bool has_ok_buy_action)
 }
 
 static inline bool
+rw_dd_should_fallback_native_buy_dialog_ex(
+    bool is_appstored,
+    bool in_dd_fetch,
+    bool has_songs,
+    bool has_auth_dialog,
+    bool req_has_authed,
+    bool dlg_is_free,
+    bool has_cached_cfg_session,
+    bool already_tried)
+{
+	if (!is_appstored || in_dd_fetch || has_songs || !has_auth_dialog || already_tried) {
+		return false;
+	}
+	if (req_has_authed) {
+		return true;
+	}
+	return dlg_is_free && has_cached_cfg_session;
+}
+
+static inline bool
 rw_dd_should_fallback_native_buy_dialog(
     bool is_appstored,
     bool in_dd_fetch,
@@ -956,8 +976,9 @@ rw_dd_should_fallback_native_buy_dialog(
     bool req_has_authed,
     bool already_tried)
 {
-	return is_appstored && !in_dd_fetch && !has_songs &&
-	       has_auth_dialog && req_has_authed && !already_tried;
+	return rw_dd_should_fallback_native_buy_dialog_ex(
+	    is_appstored, in_dd_fetch, has_songs, has_auth_dialog,
+	    req_has_authed, false, false, already_tried);
 }
 
 static inline bool

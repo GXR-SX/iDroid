@@ -1033,6 +1033,15 @@ static void test_cfg_session_restore_ttl() {
         "cfg session not stale on 9610 even with dialog keys");
   check(!rw_dd_cfg_session_is_stale(200L, -1L, "", "dialog,customerMessage"),
         "cfg session not stale on dialog without cancel-purchase-batch");
+
+  check(rw_dd_should_fallback_native_buy_dialog_ex(true, false, false, true, false, true, true, false),
+        "Round-1 free app with cached cfg session takes over without password");
+  check(!rw_dd_should_fallback_native_buy_dialog_ex(true, false, false, true, false, true, false, false),
+        "Round-1 free app without cached cfg session waits for password");
+  check(!rw_dd_should_fallback_native_buy_dialog_ex(true, false, false, true, false, false, true, false),
+        "Round-1 paid app with cached cfg session still prompts");
+  check(rw_dd_should_fallback_native_buy_dialog_ex(true, false, false, true, true, false, false, false),
+        "Round-2 authed app always enters fallback");
 }
 
 int main() {

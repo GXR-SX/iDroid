@@ -19112,6 +19112,7 @@ rw_dd_maybe_rewrite_native_buy_dialog(id data, id task, NSURL *fallbackURL, bool
 	bool has_songs = ([songsObj isKindOfClass:[NSArray class]] && [(NSArray *)songsObj count] > 0u);
 	id dlgObj = root[@"dialog"];
 	bool has_auth_dialog = false;
+	bool dlg_is_free = false;
 	if ([dlgObj isKindOfClass:[NSDictionary class]]) {
 		NSDictionary *dlg = (NSDictionary *)dlgObj;
 		id kindObj = dlg[@"kind"];
@@ -19124,6 +19125,7 @@ rw_dd_maybe_rewrite_native_buy_dialog(id data, id task, NSURL *fallbackURL, bool
 			    ([(NSString *)ak isEqualToString:@"Buy"] || [(NSString *)ak isEqualToString:@"Authenticate"]));
 		}
 		has_auth_dialog = rw_dd_dialog_kind_eligible(kindC, hasOkBuy);
+		dlg_is_free = rw_dd_plist_val_truthy(dlg[@"isFree"]);
 	}
 	if (has_songs || !has_auth_dialog) {
 		return data;
@@ -19183,29 +19185,6 @@ rw_dd_maybe_rewrite_native_buy_dialog(id data, id task, NSURL *fallbackURL, bool
 	bool req_has_authed = (bd != nil &&
 	    (rw_dd_plist_val_truthy(bd[@"hasBeenAuthedForBuy"]) ||
 	     rw_dd_plist_val_truthy(bd[@"hasConfirmedPaymentSheet"])));
-	if (!rw_dd_should_fallback_native_buy_dialog(
-	        g_is_appstored, t_in_dd_fetch > 0, has_songs, has_auth_dialog, req_has_authed, false)) {
-		if (task != nil) objc_setAssociatedObject(task, &kRwTaskNativeBuyFallbackKey, [NSNull null], OBJC_ASSOCIATION_RETAIN);
-		return data;
-	}
-
-	uint64_t itemId = rw_obj_to_u64(bd[@"salableAdamId"]);
-	if (itemId == 0ULL) {
-		itemId = rw_obj_to_u64(bd[@"appAdamId"]);
-	}
-	if (itemId == 0ULL) {
-		if (task != nil) objc_setAssociatedObject(task, &kRwTaskNativeBuyFallbackKey, [NSNull null], OBJC_ASSOCIATION_RETAIN);
-		return data;
-	}
-
-	NSString *evidStr = nil;
-	uint64_t evidU64 = rw_obj_to_u64(bd[@"appExtVrsId"]);
-	if (evidU64 > 0ULL) {
-		evidStr = [NSString stringWithFormat:@"%llu", (unsigned long long)evidU64];
-	}
-	NSString *ppOrig = ([bd[@"pricingParameters"] isKindOfClass:[NSString class]] &&
-	    [(NSString *)bd[@"pricingParameters"] length] > 0u)
-	    ? (NSString *)bd[@"pricingParameters"] : @"STDQ";
 
 	NSDictionary<NSString *, NSString *> *reqHdrs = cur.allHTTPHeaderFields ?: origReq.allHTTPHeaderFields;
 	uint64_t dsid = 0ULL;
@@ -19226,10 +19205,49 @@ rw_dd_maybe_rewrite_native_buy_dialog(id data, id task, NSURL *fallbackURL, bool
 	if (dsid == 0ULL && acct != nil) {
 		dsid = rw_account_extract_dsid(acct);
 	}
-	if (dsid == 0ULL) {
+
+	NSString *cfgCs0Tok = nil;
+	NSString *cfgCs0Cookie = nil;
+	NSString *cfgCs0Guid = nil;
+	NSString *cfgCs0BuyURL = nil;
+	NSString *cfgCs0Sf = nil;
+	NSString *cfgSessionReason = @"none";
+	long cfgSessionHttp = 0L;
+	bool cfgSessionPolled = false;
+	if (!req_has_authed && g_is_appstored && t_in_dd_fetch == 0 &&
+	    !has_songs && has_auth_dialog && dlg_is_free && dsid > 0ULL) {
+		cfgSessionHttp = rw_poll_cfg_session(dsid, 1, &cfgSessionReason,
+		    &cfgCs0Tok, &cfgCs0Cookie, &cfgCs0Guid, &cfgCs0BuyURL, &cfgCs0Sf);
+		cfgSessionPolled = true;
+	}
+	if (!rw_dd_should_fallback_native_buy_dialog_ex(
+	        g_is_appstored, t_in_dd_fetch > 0, has_songs, has_auth_dialog,
+	        req_has_authed, dlg_is_free, (cfgSessionHttp == 200L), false)) {
 		if (task != nil) objc_setAssociatedObject(task, &kRwTaskNativeBuyFallbackKey, [NSNull null], OBJC_ASSOCIATION_RETAIN);
 		return data;
 	}
+
+	uint64_t itemId = rw_obj_to_u64(bd[@"salableAdamId"]);
+	if (itemId == 0ULL) {
+		itemId = rw_obj_to_u64(bd[@"appAdamId"]);
+	}
+	if (itemId == 0ULL || dsid == 0ULL) {
+		if (task != nil) objc_setAssociatedObject(task, &kRwTaskNativeBuyFallbackKey, [NSNull null], OBJC_ASSOCIATION_RETAIN);
+		return data;
+	}
+	if (!req_has_authed) {
+		rw_log("redwood_store[appstored]: NativeBuyFallback auto_takeover_free_round1 dsid=%llu item=%llu\n",
+		    (unsigned long long)dsid, (unsigned long long)itemId);
+	}
+
+	NSString *evidStr = nil;
+	uint64_t evidU64 = rw_obj_to_u64(bd[@"appExtVrsId"]);
+	if (evidU64 > 0ULL) {
+		evidStr = [NSString stringWithFormat:@"%llu", (unsigned long long)evidU64];
+	}
+	NSString *ppOrig = ([bd[@"pricingParameters"] isKindOfClass:[NSString class]] &&
+	    [(NSString *)bd[@"pricingParameters"] length] > 0u)
+	    ? (NSString *)bd[@"pricingParameters"] : @"STDQ";
 
 	NSString *buyHost = [u.host lowercaseString];
 	if (buyHost.length == 0u || buyHost.UTF8String == NULL || !rw_dd_is_buy_host(buyHost.UTF8String)) {
@@ -19279,14 +19297,10 @@ rw_dd_maybe_rewrite_native_buy_dialog(id data, id task, NSURL *fallbackURL, bool
 	uint32_t kbH = (kbC[0] != '\0') ? rw_diag_fnv24(kbC, strlen(kbC)) : 0u;
 
 	/* Poll RAM-only Configurator cs=0 session from redwood_anisetted if available/in-flight */
-	NSString *cfgCs0Tok = nil;
-	NSString *cfgCs0Cookie = nil;
-	NSString *cfgCs0Guid = nil;
-	NSString *cfgCs0BuyURL = nil;
-	NSString *cfgCs0Sf = nil;
-	NSString *cfgSessionReason = @"none";
-	long cfgSessionHttp = rw_poll_cfg_session(dsid, 120, &cfgSessionReason,
-	    &cfgCs0Tok, &cfgCs0Cookie, &cfgCs0Guid, &cfgCs0BuyURL, &cfgCs0Sf);
+	if (!cfgSessionPolled) {
+		cfgSessionHttp = rw_poll_cfg_session(dsid, 120, &cfgSessionReason,
+		    &cfgCs0Tok, &cfgCs0Cookie, &cfgCs0Guid, &cfgCs0BuyURL, &cfgCs0Sf);
+	}
 	rw_log("redwood_store[appstored]: NativeBuyFallback cfg_session dsid=%llu http=%ld reason=%.48s has_tok=%d ck=%d\n",
 	    (unsigned long long)dsid, cfgSessionHttp, cfgSessionReason.UTF8String ?: "none",
 	    cfgCs0Tok.length > 0u ? 1 : 0, cfgCs0Cookie.length > 0u ? 1 : 0);
