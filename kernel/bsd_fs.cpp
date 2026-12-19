@@ -919,11 +919,24 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
   bool sealed_sys = strcmp(mnt.on, "/") == 0 && d::is_macos_sealed_guest_path(guest_path);
   if (sealed_sys) mnt.flags |= 0x1u | 0x40000000u;  // MNT_RDONLY | MNT_SNAPSHOT
   uint32_t flags = 0, document = 0;
+  const bool need_size = !is_dir && ((rf & (0x2u | 0x200u)) || (rc & 0x80000u));
   if (d::g_macos_ssv && (rc & 0x100000)) {
     AttrHold hold(st);
     if (int e = document_flags(fd, &flags, &document)) return Sys::fail(e);
-  } else if (rc & 0x40000) {
-    flags = d::get_guest_flags(fd >= 0 ? nullptr : host_path, fd, !nofollow);
+    if (((rc & 0x40000) || need_size) && (S_ISREG(st.st_mode) || is_dir)) {
+      int64_t logical_size = st.st_size;
+      d::apply_dataless_stat(fd >= 0 ? nullptr : host_path, fd, !nofollow, !is_dir, &flags,
+                             need_size ? &logical_size : nullptr);
+      if (need_size) st.st_size = static_cast<off_t>(logical_size);
+    }
+  } else if ((rc & 0x40000) || need_size) {
+    d::read_guest_flags(fd >= 0 ? nullptr : host_path, fd, !nofollow, &flags, nullptr);
+    if (S_ISREG(st.st_mode) || is_dir) {
+      int64_t logical_size = st.st_size;
+      d::apply_dataless_stat(fd >= 0 ? nullptr : host_path, fd, !nofollow, !is_dir, &flags,
+                             need_size ? &logical_size : nullptr);
+      if (need_size) st.st_size = static_cast<off_t>(logical_size);
+    }
   }
   // Translate the root ID only after taking locks on the real inode.
   bool vol_root = strcmp(guest_path, mnt.on) == 0 || (!guest_path[0] && !mnt.on[1]);
@@ -1487,9 +1500,11 @@ Sys do_setattrlist(int held, uint64_t alist, uint64_t buf, uint64_t size, uint64
   if (is_link) has_flags = false;
   const uint32_t old_flags = is_link ? 0 : d::get_guest_flags(host_path, fd, follow);
   if (has_flags) {
-    if (new_flags == old_flags) has_flags = false;
+    const uint32_t old_p = old_flags & ~d::SF_DATALESS_;
+    const uint32_t new_p = new_flags & ~d::SF_DATALESS_;
+    if (new_p == old_p) has_flags = false;
     // The upper half (SF_*) is the superuser's.
-    else if (!owner || (!root && ((new_flags ^ old_flags) & 0xffff0000u))) return Sys::fail(d::EPERM_);
+    else if (!owner || (!root && ((new_p ^ old_p) & 0xffff0000u))) return Sys::fail(d::EPERM_);
   }
   // The owner is the superuser's to change; the group the owner's, to one of its own.
   if (has_uid && new_uid == st.st_uid) has_uid = false;
@@ -2653,7 +2668,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       ILOG(kLoad, "rmdir %s by pid %d", hp, proc::self_pid());
       *out = host(rmdir(hp));
       return true;
-    case B_unlink: case B_unlinkat: {
+    case B_unlink: case B_unlinkat: case B_delete: {
       bool isat = n == B_unlinkat;
       if ((e = at(isat ? static_cast<int64_t>(a[0]) : d::AT_FDCWD_, a[isat ? 1 : 0], false, hp))) { *out = Sys::fail(e); return true; }
       if (sandbox::host_path_denied(hp, true)) { *out = Sys::fail(d::EPERM_); return true; }
@@ -3312,9 +3327,15 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       if ((e = xattr_name(gstr(a[1]), nm, sizeof nm))) { *out = Sys::fail(e); return true; }
       const bool no_links = (a[5] & 0x40) != 0;
       const bool follow = !no_links && !(a[5] & 1);
+      const bool show_compression = (a[5] & 0x20) != 0;  // XATTR_SHOWCOMPRESSION
       if (n == B_getxattr && (a[5] & 0x80)) { *out = Sys::fail(d::ENOTSUP_); return true; }
       ssize_t r;
       if (n == B_fgetxattr) {
+        if (!show_compression && !strcmp(nm, d::kDecmpfsAttr) &&
+            d::is_decmpfs_hidden(nullptr, static_cast<int>(a[0]), true)) {
+          *out = Sys::fail(d::ENOATTR_);
+          return true;
+        }
         r = fs_fd_getxattr(static_cast<int>(a[0]), nm, gp<void>(a[2]), a[3]);
       } else {
         if ((e = copy_in_path(a[0], gpath)) ||
@@ -3323,6 +3344,11 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
           return true;
         }
         if (sandbox::host_path_denied(hp, false)) { *out = Sys::fail(d::EPERM_); return true; }
+        if (!show_compression && !strcmp(nm, d::kDecmpfsAttr) &&
+            d::is_decmpfs_hidden(hp, -1, follow)) {
+          *out = Sys::fail(d::ENOATTR_);
+          return true;
+        }
         r = follow ? getxattr(hp, nm, gp<void>(a[2]), a[3]) : lgetxattr(hp, nm, gp<void>(a[2]), a[3]);
         if (r < 0 && errno == EPERM && !follow) {
           struct stat st{};
@@ -3368,10 +3394,16 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       if ((e = xattr_name(gstr(a[1]), nm, sizeof nm))) { *out = Sys::fail(e); return true; }
       const bool no_links = (a[2] & 0x40) != 0;
       const bool follow = !no_links && !(a[2] & 1);
+      const bool show_compression = (a[2] & 0x20) != 0;  // XATTR_SHOWCOMPRESSION
       if (n == B_removexattr && (a[2] & 0x80)) { *out = Sys::fail(d::ENOTSUP_); return true; }
       int r;
       if (n == B_fremovexattr) {
         if (d::is_read_only_fd(static_cast<int>(a[0]))) { *out = Sys::fail(d::EROFS_); return true; }
+        if (!show_compression && !strcmp(nm, d::kDecmpfsAttr) &&
+            d::is_decmpfs_hidden(nullptr, static_cast<int>(a[0]), true)) {
+          *out = Sys::fail(d::ENOATTR_);
+          return true;
+        }
         r = fs_fd_removexattr(static_cast<int>(a[0]), nm);
       } else {
         // (path, name, options): XATTR_NOFOLLOW 0x1 asks for the link itself.
@@ -3382,6 +3414,11 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         }
         if (sandbox::host_path_denied(hp, true)) { *out = Sys::fail(d::EPERM_); return true; }
         if (d::is_read_only_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
+        if (!show_compression && !strcmp(nm, d::kDecmpfsAttr) &&
+            d::is_decmpfs_hidden(hp, -1, follow)) {
+          *out = Sys::fail(d::ENOATTR_);
+          return true;
+        }
         r = follow ? removexattr(hp, nm) : lremovexattr(hp, nm);
         if (r < 0 && errno == EPERM && !follow) {
           struct stat st{};
@@ -3397,6 +3434,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       // XATTR_RESOLVE_BENEATH. As for getattrlist, don't weaken a restricted lookup.
       bool no_links = a[3] & 0x40;
       bool follow = !no_links && !(a[3] & 1);
+      const bool show_compression = (a[3] & 0x20) != 0;  // XATTR_SHOWCOMPRESSION
       if (n == B_listxattr && (a[3] & 0x80)) { *out = Sys::fail(d::ENOTSUP_); return true; }
       if (n == B_listxattr &&
           ((e = copy_in_path(a[0], gpath)) ||
@@ -3440,11 +3478,24 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         *out = Sys::fail(d::err(errno));
         return true;
       }
+      bool checked_decmpfs = false, hide_decmpfs = false;
       size_t used = 0;
       for (char* cur = names; cur < names + bytes;) {
         size_t len = strlen(cur) + 1;
         // Match the clone path: omit host namespaces and private iDroid metadata.
         if (!strncmp(cur, "user.", 5) && strncmp(cur, "user.idroid.", 12)) {
+          if (!show_compression && !strcmp(cur, d::kDecmpfsAttr)) {
+            if (!checked_decmpfs) {
+              hide_decmpfs = n == B_flistxattr
+                                 ? d::is_decmpfs_hidden(nullptr, static_cast<int>(a[0]), true)
+                                 : d::is_decmpfs_hidden(hp, -1, follow);
+              checked_decmpfs = true;
+            }
+            if (hide_decmpfs) {
+              cur += len;
+              continue;
+            }
+          }
           memmove(names + used, cur + 5, len - 5);
           used += len - 5;
         }
@@ -3532,6 +3583,79 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
   }
 }
 
+namespace {
+
+[[gnu::noinline]] Sys set_dataless_cmpfs_attrs(const char* hp, int fd, const struct stat& st,
+                                                bool follow, uint64_t data) {
+  if (fd >= 0 ? d::is_read_only_fd(fd) : d::is_read_only_host_path(hp)) return Sys::fail(d::EROFS_);
+  if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)) return Sys::fail(d::EINVAL_);
+  struct DatalessCmpfsArg {
+    uint64_t data_ptr;
+    uint64_t data_len;
+  } arg{};
+  if (!copy_in(&arg, data, sizeof arg)) return Sys::fail(d::EFAULT_);
+  if (!arg.data_ptr || arg.data_len < d::kDecmpfsHdrSize || arg.data_len > d::kDecmpfsMaxSize)
+    return Sys::fail(d::EINVAL_);
+  uint8_t kbuf[d::kDecmpfsMaxSize];
+  const size_t klen = static_cast<size_t>(arg.data_len);
+  if (!copy_in(kbuf, arg.data_ptr, klen)) return Sys::fail(d::EFAULT_);
+  if (int e = d::validate_dataless_cmpfs_hdr(kbuf, klen)) return Sys::fail(e);
+
+  char proc[32];
+  if (fd >= 0) path::format_proc_self_fd(proc, sizeof proc, fd);
+  AttrHold hold(st);
+  struct stat cur_st{};
+  int sr = fd >= 0 ? fstat(fd, &cur_st) : (follow ? stat(hp, &cur_st) : lstat(hp, &cur_st));
+  if (sr != 0) return Sys::fail(d::err(errno));
+  if (!S_ISREG(cur_st.st_mode) && !S_ISDIR(cur_st.st_mode)) return Sys::fail(d::EINVAL_);
+  d::apply_guest_mode(cur_st, fd >= 0 ? proc : hp, -1, fd >= 0 ? true : follow, true, false);
+  if (proc::cred().euid != 0 && cur_st.st_uid != proc::cred().euid) return Sys::fail(d::EPERM_);
+  if (S_ISREG(cur_st.st_mode) && cur_st.st_size > 0) {
+    int tr = fd >= 0 ? ftruncate(fd, 0) : truncate(hp, 0);
+    if (tr != 0 && fd >= 0 && (errno == EBADF || errno == EINVAL)) tr = truncate(proc, 0);
+    if (tr != 0) return Sys::fail(d::err(errno));
+  }
+  int xr = fd >= 0 ? fs_fd_setxattr(fd, d::kDecmpfsAttr, kbuf, klen, 0)
+                   : (follow ? setxattr(hp, d::kDecmpfsAttr, kbuf, klen, 0)
+                             : lsetxattr(hp, d::kDecmpfsAttr, kbuf, klen, 0));
+  if (xr != 0) return Sys::fail(d::err(errno));
+  uint32_t cur = 0;
+  if (int e = d::read_guest_flags(fd >= 0 ? nullptr : hp, fd, follow, &cur, nullptr))
+    return Sys::fail(e);
+  if (!(cur & d::UF_COMPRESSED_)) {
+    if (int e = d::set_guest_flags(fd >= 0 ? nullptr : hp, fd, cur | d::UF_COMPRESSED_, follow))
+      return Sys::fail(e);
+  }
+  return Sys::ok();
+}
+
+Sys unset_dataless_cmpfs_attrs(const char* hp, int fd, const struct stat& st, bool follow) {
+  if (fd >= 0 ? d::is_read_only_fd(fd) : d::is_read_only_host_path(hp)) return Sys::fail(d::EROFS_);
+  if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)) return Sys::fail(d::EINVAL_);
+  char proc[32];
+  if (fd >= 0) path::format_proc_self_fd(proc, sizeof proc, fd);
+  AttrHold hold(st);
+  struct stat cur_st{};
+  int sr = fd >= 0 ? fstat(fd, &cur_st) : (follow ? stat(hp, &cur_st) : lstat(hp, &cur_st));
+  if (sr != 0) return Sys::fail(d::err(errno));
+  if (!S_ISREG(cur_st.st_mode) && !S_ISDIR(cur_st.st_mode)) return Sys::fail(d::EINVAL_);
+  d::apply_guest_mode(cur_st, fd >= 0 ? proc : hp, -1, fd >= 0 ? true : follow, true, false);
+  if (proc::cred().euid != 0 && cur_st.st_uid != proc::cred().euid) return Sys::fail(d::EPERM_);
+  uint32_t cur = 0;
+  if (int e = d::read_guest_flags(fd >= 0 ? nullptr : hp, fd, follow, &cur, nullptr))
+    return Sys::fail(e);
+  if (cur & d::UF_COMPRESSED_) {
+    if (int e = d::set_guest_flags(fd >= 0 ? nullptr : hp, fd, cur & ~d::UF_COMPRESSED_, follow))
+      return Sys::fail(e);
+  }
+  int r = fd >= 0 ? fs_fd_removexattr(fd, d::kDecmpfsAttr)
+                  : (follow ? removexattr(hp, d::kDecmpfsAttr) : lremovexattr(hp, d::kDecmpfsAttr));
+  if (r != 0 && errno != ENODATA && errno != ENOENT) return Sys::fail(d::err(errno));
+  return Sys::ok();
+}
+
+}  // namespace
+
 Sys fsctl_call(int n, const uint64_t* a) {
   uint32_t req = static_cast<uint32_t>(a[1]);
   uint32_t len = (req >> 16) & 0x1FFF;
@@ -3547,6 +3671,8 @@ Sys fsctl_call(int n, const uint64_t* a) {
     case 0x40084a73u:  // APFSIOC_GET_SYNC_ROOT
     case 0xc0284a20u:  // APFSIOC_GET_DIR_STATS
     case 0x80084a02u:  // APFSIOC_MAINTAIN_DIR_STATS
+    case 0x80104a39u:  // APFSIOC_SET_DATALESS_CMPFS_ATTRS
+    case 0x80044a7au:  // APFSIOC_UNSET_DATALESS_CMPFS_ATTRS
     case 0xc00c4114u:  // FSIOC_CAS_BSDFLAGS
       break;
     case 0x80104102u:  // FSIOC_SET_PACKAGE_EXTS
@@ -3652,20 +3778,18 @@ Sys fsctl_call(int n, const uint64_t* a) {
     }
     case 0x80084a02u:  // APFSIOC_MAINTAIN_DIR_STATS
       return Sys::ok();
+    case 0x80104a39u:  // APFSIOC_SET_DATALESS_CMPFS_ATTRS
+      if (int e = check_buf(16)) return Sys::fail(e);
+      return set_dataless_cmpfs_attrs(hp, fd, st, follow, data);
+    case 0x80044a7au:  // APFSIOC_UNSET_DATALESS_CMPFS_ATTRS
+      if (int e = check_buf(4)) return Sys::fail(e);
+      return unset_dataless_cmpfs_attrs(hp, fd, st, follow);
     case 0xc00c4114u: {  // FSIOC_CAS_BSDFLAGS
-      if (int e = check_buf(12)) return Sys::fail(e);
-      struct CasBsdFlags {
-        uint32_t expected_flags;
-        uint32_t new_flags;
-        uint32_t actual_flags;
-      } cas{};
-      memcpy(&cas, gp<uint8_t>(data), sizeof cas);
-      if (int e = d::cas_guest_flags(hp[0] ? hp : nullptr, fd, cas.expected_flags, cas.new_flags,
-                                     &cas.actual_flags, follow)) {
-        return Sys::fail(e);
-      }
-      memcpy(gp<uint8_t>(data), &cas, sizeof cas);
-      return Sys::ok();
+      int held = fd >= 0 ? hold_file(fd) : open(hp, O_PATH | O_CLOEXEC | O_NOFOLLOW);
+      if (held < 0) return Sys::fail(fd >= 0 ? d::EBADF_ : d::err(errno));
+      Sys r = change_flags(held, data, true);
+      close(held);
+      return r;
     }
   }
   return Sys::ok();

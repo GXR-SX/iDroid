@@ -8,6 +8,7 @@
 #include <sys/stat.h>
 #include <sys/xattr.h>
 #include <cerrno>
+#include <climits>
 #include <cstdio>
 #include <cstring>
 #include <unistd.h>
@@ -316,13 +317,71 @@ static int write_flags(const char* host_path, int fd, bool follow, FileFlags val
   return 0;
 }
 
+static uint32_t read_le32(const uint8_t* p) {
+  return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
+}
+
+static uint64_t read_le64(const uint8_t* p) {
+  return uint64_t(read_le32(p)) | (uint64_t(read_le32(p + 4)) << 32);
+}
+
+int validate_dataless_cmpfs_hdr(const uint8_t* buf, size_t len) {
+  if (!buf || len < kDecmpfsHdrSize || len > kDecmpfsMaxSize) return EINVAL_;
+  uint32_t magic = read_le32(buf);
+  uint32_t cmp_type = read_le32(buf + 4);
+  if (magic != kDecmpfsMagic) return EINVAL_;
+  if (cmp_type != kDecmpfsDatalessType && cmp_type != kDecmpfsDatalessPkgType) return EINVAL_;
+  return 0;
+}
+
+[[gnu::noinline]] static bool read_dataless_decmpfs_hdr(const char* host_path, int fd, bool follow,
+                                                       uint32_t* type_out, uint64_t* size_out) {
+  uint8_t buf[kDecmpfsMaxSize];
+  ssize_t n;
+  if (fd >= 0) {
+    n = fd_getxattr(fd, kDecmpfsAttr, buf, sizeof buf);
+  } else if (host_path) {
+    n = follow ? getxattr(host_path, kDecmpfsAttr, buf, sizeof buf)
+               : lgetxattr(host_path, kDecmpfsAttr, buf, sizeof buf);
+  } else {
+    return false;
+  }
+  if (n < static_cast<ssize_t>(kDecmpfsHdrSize)) return false;
+  if (validate_dataless_cmpfs_hdr(buf, static_cast<size_t>(n)) != 0) return false;
+  if (type_out) *type_out = read_le32(buf + 4);
+  if (size_out) *size_out = read_le64(buf + 8);
+  return true;
+}
+
+void apply_dataless_stat(const char* host_path, int fd, bool follow, bool is_reg,
+                         uint32_t* flags, int64_t* logical_size) {
+  if (!flags || (*flags & UF_COMPRESSED_) == 0u) return;
+  uint32_t cmp_type = 0;
+  uint64_t uncomp_size = 0;
+  if (!read_dataless_decmpfs_hdr(host_path, fd, follow, &cmp_type, &uncomp_size)) return;
+  *flags |= SF_DATALESS_;
+  if (logical_size && is_reg && cmp_type == kDecmpfsDatalessType &&
+      uncomp_size <= static_cast<uint64_t>(INT64_MAX)) {
+    *logical_size = static_cast<int64_t>(uncomp_size);
+  }
+}
+
+bool is_decmpfs_hidden(const char* host_path, int fd, bool follow) {
+  uint32_t flags = 0;
+  if (read_guest_flags(host_path, fd, follow, &flags, nullptr) != 0) return false;
+  return (flags & UF_COMPRESSED_) != 0u;
+}
+
 int compare_guest_flags(const char* file, uint32_t uid, uint32_t owner, uint32_t expected,
                         uint32_t desired, uint32_t* actual) {
   if (int e = read_guest_flags(file, -1, true, actual, nullptr)) return e;
-  if (uid && (uid != owner || ((desired ^ *actual) & 0xffff0000u))) return EPERM_;
+  apply_dataless_stat(file, -1, true, false, actual, nullptr);
+  if (uid && (uid != owner || (((desired ^ *actual) & ~SF_DATALESS_) & 0xffff0000u))) return EPERM_;
   if (*actual != expected) return 0;
-  if (*actual == desired && !(g_macos_ssv && (desired & UF_TRACKED_))) return 0;
-  return set_guest_flags(file, -1, desired);
+  uint32_t cur_p = *actual & ~SF_DATALESS_;
+  uint32_t des_p = desired & ~SF_DATALESS_;
+  if (cur_p == des_p && !(g_macos_ssv && (des_p & UF_TRACKED_))) return 0;
+  return set_guest_flags(file, -1, des_p);
 }
 
 int set_guest_flags(const char* host_path, int fd, uint32_t flags, bool follow) {
@@ -331,6 +390,8 @@ int set_guest_flags(const char* host_path, int fd, uint32_t flags, bool follow) 
   int r = fd >= 0 ? fstat(fd, &st) : (follow ? stat(host_path, &st) : lstat(host_path, &st));
   if (r != 0) return err(errno);
   if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)) return 0;
+  // SF_DATALESS is synthesized from UF_COMPRESSED + dataless com.apple.decmpfs; never persist it.
+  flags &= ~SF_DATALESS_;
   auto rm_xattr = [&](const char* attr) {
     if (fd >= 0) fd_removexattr(fd, attr);
     else if (follow) removexattr(host_path, attr);
@@ -609,6 +670,7 @@ int read_guest_flags(const char* host_path, int fd, bool follow, uint32_t* flags
 uint32_t get_guest_flags(const char* host_path, int fd, bool follow, uint32_t* document) {
   uint32_t flags;
   read_guest_flags(host_path, fd, follow, &flags, document);
+  apply_dataless_stat(host_path, fd, follow, false, &flags, nullptr);
   return flags;
 }
 
@@ -627,17 +689,21 @@ uint32_t get_guest_docid(const char* host_path, int fd, uint64_t ino, bool follo
 int cas_guest_flags(const char* host_path, int fd, uint32_t expected_flags,
                     uint32_t new_flags, uint32_t* actual_flags_out, bool follow) {
   if (!host_path && fd < 0) return EBADF_;
-  if (host_path ? is_read_only_host_path(host_path) : is_read_only_fd(fd)) {
+  if (fd >= 0 ? is_read_only_fd(fd) : is_read_only_host_path(host_path)) {
     if (actual_flags_out) *actual_flags_out = 0x00080000u;  // SF_RESTRICTED
     return EROFS_;
   }
   struct ::stat st;
   int sr = fd >= 0 ? fstat(fd, &st) : (follow ? ::stat(host_path, &st) : lstat(host_path, &st));
   if (sr != 0) return err(errno);
+  if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)) return ENOTSUP_;
   uint32_t cur = get_guest_flags(host_path, fd, follow);
   if (actual_flags_out) *actual_flags_out = cur;
   if (cur != expected_flags) return 0;
-  return set_guest_flags(host_path, fd, new_flags, follow);
+  uint32_t cur_p = cur & ~SF_DATALESS_;
+  uint32_t des_p = new_flags & ~SF_DATALESS_;
+  if (cur_p == des_p && !(g_macos_ssv && (des_p & UF_TRACKED_))) return 0;
+  return set_guest_flags(host_path, fd, des_p, follow);
 }
 
 // Without a recorded owner: the user's home is the user's, the rest root:wheel. On iOS that is

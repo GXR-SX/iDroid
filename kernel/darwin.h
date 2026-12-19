@@ -148,7 +148,23 @@ int app_bundle_denies_rename(const char* from, const char* to, uint32_t euid, ui
 // BSD file flags (chflags/fchflags, e.g. UF_DATAVAULT), persisted in user.idroid.flags.
 // On macOS, tracking a document assigns it an ID unless a safe save supplies
 // the existing one. UF_TRACKED and ATTR_CMN_DOCUMENT_ID: Darwin sys/stat.h, sys/attr.h.
+inline constexpr uint32_t UF_COMPRESSED_ = 0x20;
 inline constexpr uint32_t UF_TRACKED_ = 0x40;
+inline constexpr uint32_t SF_DATALESS_ = 0x40000000u;
+inline constexpr char kDecmpfsAttr[] = "user.com.apple.decmpfs";
+inline constexpr uint32_t kDecmpfsMagic = 0x636d7066u;           // 'fpmc'
+inline constexpr uint32_t kDecmpfsDatalessType = 0x80000001u;    // DATALESS_CMPFS_TYPE
+inline constexpr uint32_t kDecmpfsDatalessPkgType = 0x80000002u; // DATALESS_PKG_CMPFS_TYPE
+inline constexpr size_t kDecmpfsHdrSize = 16;
+inline constexpr size_t kDecmpfsMaxSize = 3802;                  // 0xeda (DECMPFS_MAX_SIZE)
+int validate_dataless_cmpfs_hdr(const uint8_t* buf, size_t len);
+// When flags contains UF_COMPRESSED_ and a valid dataless com.apple.decmpfs attribute is present,
+// synthesizes SF_DATALESS_ into *flags and (for regular type 0x80000001 files) writes the logical
+// uncompressed size into *logical_size.
+void apply_dataless_stat(const char* host_path, int fd, bool follow, bool is_reg,
+                         uint32_t* flags, int64_t* logical_size = nullptr);
+// True when com.apple.decmpfs should be hidden unless XATTR_SHOWCOMPRESSION is requested.
+bool is_decmpfs_hidden(const char* host_path, int fd, bool follow = true);
 int set_guest_flags(const char* host_path, int fd, uint32_t flags, bool follow = true);
 // The caller holds the inode stripe for the whole comparison and update.
 int compare_guest_flags(const char* file, uint32_t uid, uint32_t owner, uint32_t expected,
