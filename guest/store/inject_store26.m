@@ -3666,7 +3666,7 @@ rw_store_should_tee_appstore_diag(void)
 	return g_is_appstore || g_is_appstored || g_is_ams_ui_proc || g_is_authkit_ui ||
 	    g_is_fp_diag_only || g_is_accountsd || g_is_akd ||
 	    g_is_preferences || g_is_appleaccountd ||
-	    g_is_cloudd || g_is_cdpd ||
+	    g_is_cloudd || g_is_cdpd || g_is_apsd ||
 	    strcmp(g_proc, "bird") == 0 ||
 	    strcmp(g_proc, "com.apple.sbd") == 0 ||
 	    strcmp(g_proc, "ProtectedCloudKeySyncing") == 0 ||
@@ -12229,7 +12229,7 @@ static uint32_t g_kc_icloud_fail_logs = 0u;
 static bool
 rw_is_icloud_kc_diag_proc(void)
 {
-	return g_is_cloudd || g_is_cdpd ||
+	return g_is_cloudd || g_is_cdpd || g_is_apsd ||
 	    strcmp(g_proc, "bird") == 0 ||
 	    strcmp(g_proc, "ProtectedCloudKeySyncing") == 0 ||
 	    strcmp(g_proc, "com.apple.sbd") == 0;
@@ -23073,10 +23073,12 @@ redwood_store26_init(void)
 		return;
 	}
 	if (g_is_cdpd) {
+		g_needs_kc_compat = true;
+		install_akd_kc_hooks();
 		rw_install_nserror_diag_hooks();
 		install_cdpd_hooks();
 		rw_format_boot_hooks(hooks_buf, sizeof(hooks_buf));
-		rw_log("redwood_store[cdpd]: loaded (cdpd_guard=1 hooks=%s)\n", hooks_buf);
+		rw_log("redwood_store[cdpd]: loaded (cdpd_guard=1 kc=1 hooks=%s)\n", hooks_buf);
 		return;
 	}
 	if (g_is_icloud_kc_only) {
@@ -23111,11 +23113,10 @@ redwood_store26_init(void)
 	if (g_is_apsd) {
 		g_needs_kc_compat = true;
 		install_akd_kc_hooks();
+		rw_install_nserror_diag_hooks();
 		install_apsd_hooks();
-		if (rw_store_should_log_boot_banner(false, false, g_store_verbose)) {
-			rw_format_boot_hooks(hooks_buf, sizeof(hooks_buf));
-			rw_log("redwood_store[apsd]: loaded (apsd_standalone=1 kc=1 hooks=%s)\n", hooks_buf);
-		}
+		rw_format_boot_hooks(hooks_buf, sizeof(hooks_buf));
+		rw_log("redwood_store[apsd]: loaded (apsd_standalone=1 kc=1 hooks=%s)\n", hooks_buf);
 		return;
 	}
 	if (g_is_passd) {
