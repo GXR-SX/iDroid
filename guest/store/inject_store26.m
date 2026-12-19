@@ -10167,6 +10167,7 @@ hook_nserror_init(__attribute__((ns_consumed)) id self, SEL _cmd, id domain, NSI
 			const char *ps = "";
 			const char *dbgs = "";
 			char ls_loc[128] = "";
+			char ext_loc[48] = "";
 			char caller_loc[256] = "";
 			rw_format_caller_frame(retaddr, caller_loc, sizeof(caller_loc));
 			if (ui != nil) {
@@ -10182,9 +10183,13 @@ hook_nserror_init(__attribute__((ns_consumed)) id self, SEL _cmd, id domain, NSI
 				} else if ([fu isKindOfClass:[NSURL class]] && ((NSURL *)fu).absoluteString.UTF8String != NULL) {
 					ps = ((NSURL *)fu).absoluteString.UTF8String;
 				}
-				id dv = ui[@"NSDebugDescription"] ?: ui[@"AMSFailureReason"] ?: ui[NSLocalizedFailureReasonErrorKey];
+				id dv = ui[@"NSDebugDescription"] ?: ui[@"NSDescription"] ?: ui[@"AMSFailureReason"] ?: ui[NSLocalizedFailureReasonErrorKey];
 				if ([dv isKindOfClass:[NSString class]] && ((NSString *)dv).UTF8String != NULL) {
 					dbgs = ((NSString *)dv).UTF8String;
+				}
+				id sqx = ui[@"SqliteExtendedCode"];
+				if (sqx != nil && [sqx respondsToSelector:@selector(longValue)]) {
+					snprintf(ext_loc, sizeof(ext_loc), " sqlite_ext=%ld", [sqx longValue]);
 				}
 				id lsf = ui[@"_LSFile"];
 				id lsl = ui[@"_LSLine"];
@@ -10199,8 +10204,8 @@ hook_nserror_init(__attribute__((ns_consumed)) id self, SEL _cmd, id domain, NSI
 					    lsfu_s.UTF8String != NULL ? lsfu_s.UTF8String : "");
 				}
 			}
-			rw_log("redwood_store[%s]: NSError %s:%ld %.96s ui=[%s] p=%.120s dbg=%.240s%s%s %s\n",
-			    g_proc, ds, (long)code, ls, ukeys, ps, dbgs, ls_loc, caller_loc, detail);
+			rw_log("redwood_store[%s]: NSError %s:%ld %.96s ui=[%s] p=%.120s dbg=%.240s%s%s%s %s\n",
+			    g_proc, ds, (long)code, ls, ukeys, ps, dbgs, ext_loc, ls_loc, caller_loc, detail);
 		}
 		t_in_nserror_diag--;
 	}
