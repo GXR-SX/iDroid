@@ -1106,6 +1106,14 @@ static void test_dasd_coreduet_and_bgst_helpers() {
         "dasd overrides eligibleForRunning == 0 MNP for sync activity");
   check(!rw_das_policy_mnp_should_override("{MNP, 0.00, [{eligibleForRunning == 0}]}", false),
         "dasd preserves eligibleForRunning == 0 MNP for unrelated activity");
+  check(rw_das_policy_mnp_should_override("{MNP, 0.00, [{userRequestedBackup == 0}]}", true),
+        "dasd overrides userRequestedBackup == 0 MNP for sync activity");
+  check(!rw_das_policy_mnp_should_override("{MNP, 0.00, [{userRequestedBackup == 0}]}", false),
+        "dasd preserves userRequestedBackup == 0 MNP for unrelated activity");
+  check(rw_das_policy_mnp_should_override("{MNP, 0.00, [{externalConnected == 0}]}", true),
+        "dasd overrides externalConnected == 0 MNP for sync activity");
+  check(!rw_das_policy_mnp_should_override("{MNP, 0.00, [{externalConnected == 0}]}", false),
+        "dasd preserves externalConnected == 0 MNP for unrelated activity");
 
   check(rw_das_activity_bypass_nq("com.apple.cloudphotod.sync.discretionary"),
         "dasd NQ bypasses cloudphotod activity");

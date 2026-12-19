@@ -1817,7 +1817,11 @@ rw_das_policy_mnp_should_override(const char *desc, bool is_sync_activity)
 	}
 	if (is_sync_activity &&
 	    (strstr(desc, "eligibleForRunning == 0") != NULL ||
-	     strstr(desc, "eligibleForRunning = 0") != NULL)) {
+	     strstr(desc, "eligibleForRunning = 0") != NULL ||
+	     strstr(desc, "userRequestedBackup == 0") != NULL ||
+	     strstr(desc, "userRequestedBackup = 0") != NULL ||
+	     strstr(desc, "externalConnected == 0") != NULL ||
+	     strstr(desc, "externalConnected = 0") != NULL)) {
 		return true;
 	}
 	return false;

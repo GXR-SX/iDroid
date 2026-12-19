@@ -22248,10 +22248,14 @@ hook_das_policy_response(id self, SEL _cmd, id activity, id state)
 			cp = resp;
 		}
 		if (cp != nil) {
-			if (__atomic_fetch_add(&g_dasd_nq_log_cnt, 1u, __ATOMIC_RELAXED) < 24u) {
+			const char *cname = class_getName(object_getClass(self)) ?: "policy";
+			bool is_nq = (strcmp(cname, "_DASNetworkQualityPolicy") == 0);
+			static uint32_t g_dasd_other_pol_log_cnt = 0u;
+			uint32_t *cnt_ptr = is_nq ? &g_dasd_nq_log_cnt : &g_dasd_other_pol_log_cnt;
+			uint32_t cap = is_nq ? 8u : 32u;
+			if (__atomic_fetch_add(cnt_ptr, 1u, __ATOMIC_RELAXED) < cap) {
 				rw_log("redwood_store[dasd]: %s MNP -> CanProceed (%s)\n",
-				    class_getName(object_getClass(self)) ?: "policy",
-				    desc.UTF8String);
+				    cname, desc.UTF8String);
 			}
 			return cp;
 		}
