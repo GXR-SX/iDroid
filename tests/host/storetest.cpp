@@ -1212,6 +1212,8 @@ static void test_dasd_coreduet_and_bgst_helpers() {
         "BGST matches fileproviderd background-download");
   check(rw_bgst_is_drive_sync_id("com.apple.fileproviderd.auto-resume"),
         "BGST matches fileproviderd auto-resume");
+  check(rw_bgst_is_drive_sync_id("ckdiscretionaryd.com.apple.bird.21EFDB12F5F3A781"),
+        "BGST matches ckdiscretionaryd bird activity");
   check(!rw_bgst_is_drive_sync_id("com.apple.bird.analytics-report"),
         "BGST ignores bird analytics-report");
   check(!rw_bgst_is_drive_sync_id("com.apple.bird.stage.gc"),
@@ -1220,10 +1222,13 @@ static void test_dasd_coreduet_and_bgst_helpers() {
         "BGST sync matches photo task");
   check(rw_bgst_is_sync_id("com.apple.fileproviderd.throttling-retry"),
         "BGST sync matches drive task");
+  check(rw_bgst_is_sync_id("ckdiscretionaryd.com.apple.bird.21EFDB12F5F3A781"),
+        "BGST sync matches ckdiscretionaryd bird task");
   check(rw_proc_wants_bgst_sync("cloudphotod"), "BGST proc matches cloudphotod");
   check(rw_proc_wants_bgst_sync("bird"), "BGST proc matches bird");
   check(rw_proc_wants_bgst_sync("cloudd"), "BGST proc matches cloudd");
   check(rw_proc_wants_bgst_sync("fileproviderd"), "BGST proc matches fileproviderd");
+  check(rw_proc_wants_bgst_sync("ckdiscretionaryd"), "BGST proc matches ckdiscretionaryd");
   check(!rw_proc_wants_bgst_sync("Files"), "BGST proc excludes Files UI");
 }
 

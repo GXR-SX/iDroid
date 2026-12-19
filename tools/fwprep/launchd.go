@@ -457,6 +457,18 @@ var launchdStartupLabels = map[string]bool{
 	"com.apple.mobiletimerd": true,
 }
 
+// Non-watch daemons that keep only their firmware LaunchEvents (RunAtLoad and KeepAlive still
+// go unless listed above) so XPC activity, background URL session, and push wakeups still fire.
+var launchdLaunchEventsKeepLabels = map[string]bool{
+	"com.apple.weatherd":          true,
+	"com.apple.bird":              true,
+	"com.apple.cloudd":            true,
+	"com.apple.fileproviderd":     true,
+	"com.apple.ckdiscretionaryd":  true,
+	"com.apple.nsurlsessiond":     true,
+	"com.apple.identityservicesd": true,
+}
+
 // Core system daemons whose launchd.plist definitions stay completely untouched (eager
 // RunAtLoad/KeepAlive/LaunchEvents preserved). Includes hardware-adjacent daemons whose
 // clients spin-loop or stall backboardd if disabled or deferred.
@@ -807,9 +819,9 @@ func pruneLaunchdDocWith(doc map[string]any, watch, appCryptex bool) {
 				delete(job, "RunAtLoad")
 			}
 			delete(job, "KeepAlive")
-			// On iOS, weatherd relies on the firmware's XPC activity and background
-			// URL session events to wake before Weather opens.
-			if watch || label != "com.apple.weatherd" {
+			// On iOS, weatherd and Drive/CloudKit/push daemons rely on the firmware's
+			// LaunchEvents (XPC activity, background URL session, push) to wake on demand.
+			if watch || !launchdLaunchEventsKeepLabels[label] {
 				delete(job, "LaunchEvents")
 			}
 		}

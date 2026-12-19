@@ -1941,7 +1941,8 @@ rw_bgst_is_drive_sync_id(const char *ident)
 	       strstr(ident, "com.apple.fileproviderd.background-download") != NULL ||
 	       strstr(ident, "com.apple.fileproviderd.background-upload") != NULL ||
 	       strstr(ident, "com.apple.fileproviderd.auto-resume") != NULL ||
-	       strstr(ident, "com.apple.fileproviderd.throttling-retry") != NULL;
+	       strstr(ident, "com.apple.fileproviderd.throttling-retry") != NULL ||
+	       strstr(ident, "ckdiscretionaryd.com.apple.bird") != NULL;
 }
 
 static inline bool
@@ -1959,7 +1960,8 @@ rw_proc_wants_bgst_sync(const char *proc)
 	return rw_proc_is_photo_sync(proc) ||
 	       strcmp(proc, "bird") == 0 ||
 	       strcmp(proc, "cloudd") == 0 ||
-	       strcmp(proc, "fileproviderd") == 0;
+	       strcmp(proc, "fileproviderd") == 0 ||
+	       strcmp(proc, "ckdiscretionaryd") == 0;
 }
 
 #ifdef __cplusplus

@@ -396,6 +396,9 @@ func repruneRoot(t *testing.T, stamp string, fresh, brokenApp bool) {
 			continue // coreKeep preserves RunAtLoad/KeepAlive/LaunchEvents
 		}
 		want := map[string]any{"Label": label, "MachServices": map[string]any{label + ".example": true}}
+		if launchdLaunchEventsKeepLabels[label] {
+			want["LaunchEvents"] = map[string]any{}
+		}
 		if got := jobs[jobKey(label)]; !reflect.DeepEqual(got, want) {
 			t.Errorf("%s job = %#v, want its Mach services only on demand", label, got)
 		}

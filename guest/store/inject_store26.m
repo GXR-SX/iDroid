@@ -2499,6 +2499,7 @@ rw_proc_is_icloud_kc_only(const char *proc)
 	}
 	return strcmp(proc, "cloudd") == 0 ||
 	       strcmp(proc, "bird") == 0 ||
+	       strcmp(proc, "ckdiscretionaryd") == 0 ||
 	       strcmp(proc, "cloudphotod") == 0 ||
 	       strcmp(proc, "photolibraryd") == 0 ||
 	       strcmp(proc, "assetsd") == 0 ||
@@ -4004,18 +4005,51 @@ rw_interpose_pthread_create(pthread_t *thread, const pthread_attr_t *attr,
 			size_t sz = 0;
 			if (pthread_attr_getstack(attr, &stackaddr, &sz) == 0 &&
 			    stackaddr == NULL && sz < RW_FP_BIG_STACK_MIN) {
-				static pthread_mutex_t attr_mu = PTHREAD_MUTEX_INITIALIZER;
-				pthread_attr_t *mut = (pthread_attr_t *)(uintptr_t)attr;
-				pthread_mutex_lock(&attr_mu);
-				size_t orig_sz = 0;
-				(void)pthread_attr_getstacksize(attr, &orig_sz);
-				(void)pthread_attr_setstacksize(mut, RW_FP_BIG_STACK);
-				int rc = pthread_create(thread, attr, start_routine, arg);
-				if (orig_sz > 0) {
-					(void)pthread_attr_setstacksize(mut, orig_sz);
+				pthread_attr_t local_attr;
+#if defined(__APPLE__)
+				/*
+				 * On Darwin, pthread_attr_t is a flat POD struct
+				 * (_opaque_pthread_attr_t) containing scalar attributes
+				 * only (no heap pointers), so a local copy preserves
+				 * Darwin-only fields such as QoS class without mutating
+				 * the caller's const attr concurrently across threads.
+				 */
+				memcpy(&local_attr, attr, sizeof(local_attr));
+				if (pthread_attr_setstacksize(&local_attr, RW_FP_BIG_STACK) == 0) {
+					return pthread_create(thread, &local_attr, start_routine, arg);
 				}
-				pthread_mutex_unlock(&attr_mu);
-				return rc;
+#else
+				if (pthread_attr_init(&local_attr) == 0) {
+					int detachstate = 0;
+					if (pthread_attr_getdetachstate(attr, &detachstate) == 0) {
+						(void)pthread_attr_setdetachstate(&local_attr, detachstate);
+					}
+					int inheritsched = 0;
+					if (pthread_attr_getinheritsched(attr, &inheritsched) == 0) {
+						(void)pthread_attr_setinheritsched(&local_attr, inheritsched);
+					}
+					int schedpolicy = 0;
+					if (pthread_attr_getschedpolicy(attr, &schedpolicy) == 0) {
+						(void)pthread_attr_setschedpolicy(&local_attr, schedpolicy);
+					}
+					struct sched_param sp;
+					if (pthread_attr_getschedparam(attr, &sp) == 0) {
+						(void)pthread_attr_setschedparam(&local_attr, &sp);
+					}
+					int scope = 0;
+					if (pthread_attr_getscope(attr, &scope) == 0) {
+						(void)pthread_attr_setscope(&local_attr, scope);
+					}
+					size_t guardsize = 0;
+					if (pthread_attr_getguardsize(attr, &guardsize) == 0) {
+						(void)pthread_attr_setguardsize(&local_attr, guardsize);
+					}
+					(void)pthread_attr_setstacksize(&local_attr, RW_FP_BIG_STACK);
+					int rc = pthread_create(thread, &local_attr, start_routine, arg);
+					pthread_attr_destroy(&local_attr);
+					return rc;
+				}
+#endif
 			}
 		}
 	}
@@ -10157,15 +10191,19 @@ hook_nserror_init(__attribute__((ns_consumed)) id self, SEL _cmd, id domain, NSI
 	}
 	void *retaddr = __builtin_return_address(0);
 	id ret = orig(self, _cmd, domain, code, userInfo);
+	bool is_bird = (strcmp(g_proc, "bird") == 0);
 	bool cloudd_may_have_room = g_is_cloudd &&
 	    __atomic_load_n(&g_cloudd_real_err_cnt, __ATOMIC_RELAXED) < 64u;
+	bool bird_bt_may_have_room = is_bird &&
+	    ((code == 4355 && __atomic_load_n(&g_bird_4355_bt_cnt, __ATOMIC_RELAXED) < 3u) ||
+	     (code == 12 && __atomic_load_n(&g_bird_sql12_bt_cnt, __ATOMIC_RELAXED) < 2u));
 	if (ret != nil && t_in_nserror_diag == 0 && domain != nil &&
-	    (__atomic_load_n(&g_nserror_diag_cnt, __ATOMIC_RELAXED) < 128u || cloudd_may_have_room)) {
+	    (__atomic_load_n(&g_nserror_diag_cnt, __ATOMIC_RELAXED) < 128u ||
+	     cloudd_may_have_room || bird_bt_may_have_room)) {
 		t_in_nserror_diag++;
 		NSString *dom = [domain isKindOfClass:[NSString class]] ? (NSString *)domain : nil;
 		const char *ds = dom != nil ? dom.UTF8String : NULL;
 		bool emit = false;
-		bool is_bird = (strcmp(g_proc, "bird") == 0);
 		bool cloudd_real = false;
 		if (ds != NULL) {
 			bool is_pcs_daemon = g_is_cdpd ||
@@ -10220,10 +10258,19 @@ hook_nserror_init(__attribute__((ns_consumed)) id self, SEL _cmd, id domain, NSI
 				    (strcmp(ds, "NSPOSIXErrorDomain") == 0 && code != 2 && code != 17));
 			}
 		}
+		bool emit_bird_4355_bt = false;
+		bool emit_bird_sql12_bt = false;
 		bool allow_emit = false;
 		if (emit) {
+			if (is_bird && ds != NULL && strcmp(ds, "NSCocoaErrorDomain") == 0 && code == 4355) {
+				emit_bird_4355_bt = (__atomic_fetch_add(&g_bird_4355_bt_cnt, 1u, __ATOMIC_RELAXED) < 3u);
+			} else if (is_bird && ds != NULL && strcmp(ds, "SqliteErrorDomain") == 0 && code == 12) {
+				emit_bird_sql12_bt = (__atomic_fetch_add(&g_bird_sql12_bt_cnt, 1u, __ATOMIC_RELAXED) < 2u);
+			}
 			if (cloudd_real) {
 				allow_emit = (__atomic_fetch_add(&g_cloudd_real_err_cnt, 1u, __ATOMIC_RELAXED) < 64u);
+			} else if (emit_bird_4355_bt || emit_bird_sql12_bt) {
+				allow_emit = true;
 			} else {
 				allow_emit = (__atomic_fetch_add(&g_nserror_diag_cnt, 1u, __ATOMIC_RELAXED) < 128u);
 			}
@@ -10276,11 +10323,9 @@ hook_nserror_init(__attribute__((ns_consumed)) id self, SEL _cmd, id domain, NSI
 			}
 			rw_log("redwood_store[%s]: NSError %s:%ld %.96s ui=[%s] p=%.120s dbg=%.240s%s%s%s %s\n",
 			    g_proc, ds, (long)code, ls, ukeys, ps, dbgs, ext_loc, ls_loc, caller_loc, detail);
-			if (is_bird && strcmp(ds, "NSCocoaErrorDomain") == 0 && code == 4355 &&
-			    __atomic_fetch_add(&g_bird_4355_bt_cnt, 1u, __ATOMIC_RELAXED) < 3u) {
+			if (emit_bird_4355_bt) {
 				rw_log_symbol_bt_for_diag("bird4355", 14);
-			} else if (is_bird && strcmp(ds, "SqliteErrorDomain") == 0 && code == 12 &&
-			    __atomic_fetch_add(&g_bird_sql12_bt_cnt, 1u, __ATOMIC_RELAXED) < 2u) {
+			} else if (emit_bird_sql12_bt) {
 				rw_log_symbol_bt_for_diag("birdsql12", 10);
 			}
 		}
@@ -21413,9 +21458,18 @@ hook_c2_session_cfg_name(id self, SEL _cmd, NSString *name)
 		 * stores _allowsHTTP3Internal=2 (explicit disable), which encodeWithCoder:
 		 * (0x198a20f7c) serializes across XPC to nsurlsessiond.
 		 */
+		bool opted_out = false;
 		SEL setAllowsH3 = sel_registerName("set_allowsHTTP3:");
 		if ([cfg respondsToSelector:setAllowsH3]) {
 			((void (*)(id, SEL, BOOL))objc_msgSend)(cfg, setAllowsH3, NO);
+			opted_out = true;
+		}
+		SEL setAllowsQUIC = sel_registerName("set_allowsQUIC:");
+		if ([cfg respondsToSelector:setAllowsQUIC]) {
+			((void (*)(id, SEL, BOOL))objc_msgSend)(cfg, setAllowsQUIC, NO);
+			opted_out = true;
+		}
+		if (opted_out) {
 			rw_cloudd_log_http3_optout("C2.sessionConfig");
 		}
 	}
@@ -21488,9 +21542,23 @@ hook_c2_copy_decorate_req(id self, SEL _cmd, id req)
 			match = rw_cloudd_url_should_disable_http3(((NSURLRequest *)decorated).URL);
 		}
 		if (match) {
+			bool opted_out = false;
 			SEL setAssumesH3 = sel_registerName("setAssumesHTTP3Capable:");
 			if ([decorated respondsToSelector:setAssumesH3]) {
 				((void (*)(id, SEL, BOOL))objc_msgSend)(decorated, setAssumesH3, NO);
+				opted_out = true;
+			}
+			SEL setAssumesH3Priv = sel_registerName("set_assumesHTTP3Capable:");
+			if ([decorated respondsToSelector:setAssumesH3Priv]) {
+				((void (*)(id, SEL, BOOL))objc_msgSend)(decorated, setAssumesH3Priv, NO);
+				opted_out = true;
+			}
+			SEL setAllowsQUIC = sel_registerName("set_allowsQUIC:");
+			if ([decorated respondsToSelector:setAllowsQUIC]) {
+				((void (*)(id, SEL, BOOL))objc_msgSend)(decorated, setAllowsQUIC, NO);
+				opted_out = true;
+			}
+			if (opted_out) {
 				rw_cloudd_log_http3_optout("C2.decorateReq");
 			}
 		}
