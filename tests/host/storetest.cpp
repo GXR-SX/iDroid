@@ -600,8 +600,12 @@ static void test_configurator_gate_and_redirect() {
   check(!rw_auth_configurator_is_shield_decoy(302L, false, true), "302 with valid Location is not decoy");
   check(rw_auth_configurator_is_shield_decoy(403L, false, false), "403 without responding-instance is decoy");
   check(rw_auth_configurator_is_shield_decoy(404L, false, false), "404 without responding-instance is decoy");
+  check(rw_auth_configurator_is_shield_decoy(500L, false, false), "500 without responding-instance is decoy");
+  check(rw_auth_configurator_is_shield_decoy(502L, false, false), "502 without responding-instance is decoy");
   check(rw_auth_configurator_is_shield_decoy(503L, false, false), "503 without responding-instance is decoy");
+  check(rw_auth_configurator_is_shield_decoy(504L, false, false), "504 without responding-instance is decoy");
   check(!rw_auth_configurator_is_shield_decoy(204L, true, false), "204 with responding-instance is not decoy");
+  check(!rw_auth_configurator_is_shield_decoy(500L, true, false), "500 with responding-instance is not decoy");
   check(!rw_auth_configurator_is_shield_decoy(503L, true, false), "503 with responding-instance is not decoy");
   check(!rw_auth_configurator_is_shield_decoy(200L, false, false), "200 without responding-instance is not decoy");
   check(!rw_auth_configurator_is_shield_decoy(0L, false, false), "0 network error is not decoy");

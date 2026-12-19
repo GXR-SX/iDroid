@@ -831,7 +831,9 @@ rw_auth_configurator_is_shield_decoy(
 	}
 	return http_st == 204L || http_st == 301L ||
 	       (http_st == 302L && !has_location) ||
-	       http_st == 403L || http_st == 404L || http_st == 503L;
+	       http_st == 403L || http_st == 404L ||
+	       http_st == 500L || http_st == 502L ||
+	       http_st == 503L || http_st == 504L;
 }
 
 static inline bool
