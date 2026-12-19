@@ -179,23 +179,23 @@ static void test_account_notif_dedup() {
 
   rw_acct_notif_dedup_state_t sf_norm{};
   check(!rw_acct_notif_should_drop(&sf_norm, true, "ACAccountStoreDidChangeNotification",
-                                   "com.apple.itunesstore", "acct-sf", 10845596798ULL,
+                                   "com.apple.itunesstore", "acct-sf", 10000000001ULL,
                                    "143463-45,29", 5000LL, 15000LL),
         "sf_norm: initial 143463-45,29 passes");
   check(rw_acct_notif_should_drop(&sf_norm, true, "ACAccountStoreDidChangeNotification",
-                                  "com.apple.itunesstore", "acct-sf", 10845596798ULL,
+                                  "com.apple.itunesstore", "acct-sf", 10000000001ULL,
                                   "143463-45,13", 5500LL, 15000LL),
         "sf_norm: minor suffix change 143463-45,13 drops within 15s window");
   check(rw_acct_notif_should_drop(&sf_norm, true, "ACAccountStoreDidChangeNotification",
-                                  "com.apple.itunesstore", "acct-sf", 10845596798ULL,
+                                  "com.apple.itunesstore", "acct-sf", 10000000001ULL,
                                   "143463-45,29", 6000LL, 15000LL),
         "sf_norm: alternating back to 143463-45,29 drops within 15s window");
   check(!rw_acct_notif_should_drop(&sf_norm, true, "ACAccountStoreDidChangeNotification",
-                                   "com.apple.itunesstore", "acct-sf", 10845596798ULL,
+                                   "com.apple.itunesstore", "acct-sf", 10000000001ULL,
                                    "143465-19,29", 6200LL, 15000LL),
         "sf_norm: actual country change 143463 -> 143465 passes immediately");
   check(rw_acct_notif_should_drop(&sf_norm, true, "ACAccountStoreDidChangeNotification",
-                                  "com.apple.itunesstore", "acct-uuid-other", 10845596798ULL,
+                                  "com.apple.itunesstore", "acct-uuid-other", 10000000001ULL,
                                   "143465-19,13", 7000LL, 15000LL),
         "sf_norm: differing acct_id UUID for same dsid/country drops within window");
 }

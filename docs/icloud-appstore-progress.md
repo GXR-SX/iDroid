@@ -62,7 +62,7 @@
 实机日志里同时存在账号/会话层错误：
 
 - `accountsd`：`auth_native select mode=mac-pet raw=mac-pet errno=2`
-- `appstored`：`AMSAuth[0] done ... active_acct=1 active_dsid=10845596798 err=AMSErrorDomain:100`
+- `appstored`：`AMSAuth[0] done ... active_acct=1 active_dsid=10000000001 err=AMSErrorDomain:100`
 - `amsengagementd`：`sf-api-token-service.itunes.apple.com/apiToken -> http=401`（`AMSErrorDomain:301`）、`amp-api.media.apple.com/v1/engagement/hk/engagement-data -> http=403`（`AMSErrorDomain:306`）
 
 **判断**：`sapd` 预热失败会连带影响部分请求签名，但也可能存在合并上游或容器/账号状态变化导致的认证票据失效（`errno=2` / `mac-pet` 缺失）。需先使用包含 `38bd5a6` 的新 APK 实机跑一轮 `sapd.log` + `store_console.log`，确认 `sapd` 是否恢复 `200` 正常出签，以及页面“无法连接”是否随之消失或仍需单独处理登录态/网络请求。
