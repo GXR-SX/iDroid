@@ -23094,14 +23094,51 @@ redwood_store26_init(void)
 			int sb_res = sb_fn != NULL ? sb_fn(getpid(), NULL, 0) : -1;
 			rw_log("redwood_store[bird]: loaded (kc=1 crash+nserror diag armed stack=24M sb=%d)\n", sb_res);
 		}
-		bool is_pcs_sync = (strcmp(g_proc, "ProtectedCloudKeySyncing") == 0 ||
-		    strcmp(g_proc, "com.apple.sbd") == 0);
+		bool is_sbd = (strcmp(g_proc, "com.apple.sbd") == 0);
+		bool is_pcs_sync = (strcmp(g_proc, "ProtectedCloudKeySyncing") == 0 || is_sbd);
 		if (g_is_cloudd) {
 			rw_install_nserror_diag_hooks();
 			install_cloudd_compat_hooks();
 			rw_cloudd_register_add_image_if_needed();
 		} else if (is_pcs_sync) {
 			rw_install_nserror_diag_hooks();
+			if (is_sbd) {
+				install_anisette_hooks();
+				if (objc_getClass("NSURLSession") != Nil) {
+					static id (*orig_sbd_dt_req)(id, SEL, NSURLRequest *) = NULL;
+					static id (*orig_sbd_dt_req_cb)(id, SEL, NSURLRequest *, id) = NULL;
+					id (^align_sbd_req)(NSURLRequest *) = ^id(NSURLRequest *req) {
+						if (![req isKindOfClass:[NSURLRequest class]] ||
+						    req.URL.absoluteString == nil ||
+						    !rw_url_is_icloud_host(req.URL.absoluteString.UTF8String)) {
+							return req;
+						}
+						NSMutableURLRequest *mreq = [req isKindOfClass:[NSMutableURLRequest class]]
+						    ? (NSMutableURLRequest *)req : [req mutableCopy];
+						if (mreq != nil) {
+							rw_apply_gsa_identity_to_mreq(mreq, nil, "sbd_nsurl");
+							return mreq;
+						}
+						return req;
+					};
+					IMP imp1 = imp_implementationWithBlock(^id(id self, NSURLRequest *req) {
+						NSURLRequest *aligned = align_sbd_req(req);
+						return orig_sbd_dt_req != NULL
+						    ? orig_sbd_dt_req(self, @selector(dataTaskWithRequest:), aligned) : nil;
+					});
+					IMP imp2 = imp_implementationWithBlock(^id(id self, NSURLRequest *req, id cb) {
+						NSURLRequest *aligned = align_sbd_req(req);
+						return orig_sbd_dt_req_cb != NULL
+						    ? orig_sbd_dt_req_cb(self, @selector(dataTaskWithRequest:completionHandler:), aligned, cb) : nil;
+					});
+					int scnt = 0;
+					scnt += rw_hook_method("NSURLSession", "dataTaskWithRequest:", false,
+					    imp1, (IMP *)&orig_sbd_dt_req) ? 1 : 0;
+					scnt += rw_hook_method("NSURLSession", "dataTaskWithRequest:completionHandler:", false,
+					    imp2, (IMP *)&orig_sbd_dt_req_cb) ? 1 : 0;
+					rw_record_boot_hooks(RW_GRP_AA, scnt);
+				}
+			}
 		}
 		if (g_is_cloudd || is_pcs_sync ||
 		    rw_store_should_log_boot_banner(false, false, g_store_verbose)) {
@@ -23163,48 +23200,6 @@ redwood_store26_init(void)
 	}
 	g_is_store_proc = g_is_appstore || g_is_accountsd || g_is_ams_ui_proc ||
 	    strcmp(g_proc, "appstored") == 0 ||
-	    strcmp(g_proc, "amsaccountsd") == 0 ||
-	    strcmp(g_proc, "amsengagementd") == 0 ||
-	    strcmp(g_proc, "storekitd") == 0 ||
-	    strcmp(g_proc, "jetpackassetd") == 0 ||
-	    strcmp(g_proc, "itunesstored") == 0;
-	if (rw_store_proc_needs_storefront(g_is_store_proc) || g_is_akd || g_is_appleaccountd) {
-		rw_load_storefront();
-	}
-	g_needs_kc_compat = g_is_akd || g_is_accountsd || g_is_appleaccountd ||
-	    g_is_appstore || g_is_ams_ui_proc || g_is_authkit_ui ||
-	    strcmp(g_proc, "itunesstored") == 0 ||
-	    strcmp(g_proc, "appstored") == 0 ||
-	    strcmp(g_proc, "amsaccountsd") == 0 ||
-	    strcmp(g_proc, "amsengagementd") == 0 ||
-	    strcmp(g_proc, "storekitd") == 0;
-
-	rw_install_store_crash_diag();
-	rw_install_all_objc_hooks();
-	if (g_is_authkit_ui || strcmp(g_proc, "familycircled") == 0) {
-		install_http3_session_hooks();
-	}
-	if (g_wants_vfx) {
-		try_hook_metal_vfx();
-	}
-	install_akd_kc_hooks();
-	install_fp_ipc_hooks();
-	install_store_compat_mg_hooks();
-	if (rw_store_should_log_boot_banner(g_is_appstored, g_is_appstore, g_store_verbose) ||
-	    rw_store_should_tee_appstore_diag()) {
-		rw_format_boot_hooks(hooks_buf, sizeof(hooks_buf));
-		NSString *bootSf = rw_get_storefront();
-		rw_log("redwood_store[%s]: loaded (store=%d appstore=%d akd=%d kc=%d sf=%s hooks=%s)\n",
-		    g_proc, g_is_store_proc ? 1 : 0, g_is_appstore ? 1 : 0, g_is_akd ? 1 : 0,
-		    g_needs_kc_compat ? 1 : 0, bootSf.UTF8String != NULL ? bootSf.UTF8String : DEFAULT_STOREFRONT,
-		    hooks_buf);
-	}
-	if (!rw_store_hooks_complete_for_proc() || g_wants_vfx) {
-		install_bundle_rehook();
-		rw_register_add_image_cb();
-	}
-}
-(g_proc, "appstored") == 0 ||
 	    strcmp(g_proc, "amsaccountsd") == 0 ||
 	    strcmp(g_proc, "amsengagementd") == 0 ||
 	    strcmp(g_proc, "storekitd") == 0 ||
