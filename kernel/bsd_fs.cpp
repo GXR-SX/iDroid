@@ -966,6 +966,7 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
     }
   }
   auto ts = [&](const struct timespec& t) { int64_t v[2] = {t.tv_sec, t.tv_nsec}; o.put(v, 16); };
+  uint32_t dbg_gen = 0, dbg_docid = 0;
   for (int b = 0; b < 31; ++b) {
     if (!(rc & (1u << b))) continue;
     switch (1u << b) {
@@ -1002,12 +1003,14 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
                        static_cast<uint64_t>(st.st_mtim.tv_nsec) ^
                        static_cast<uint64_t>(st.st_size);
         uint32_t gen = static_cast<uint32_t>(mix ^ (mix >> 32));
-        o.put32(gen ? gen : 1u);
+        dbg_gen = gen ? gen : 1u;
+        o.put32(dbg_gen);
         break;
       }
       case 0x100000:
-        o.put32(d::g_macos_ssv ? document
-                               : d::get_guest_docid(fd >= 0 ? nullptr : host_path, fd, st.st_ino, !nofollow));
+        dbg_docid = d::g_macos_ssv ? document
+                                   : d::get_guest_docid(fd >= 0 ? nullptr : host_path, fd, st.st_ino, !nofollow);
+        o.put32(dbg_docid);
         break;
       case 0x200000: o.put32(7); break;  // user access: R|W|X
       case 0x400000: o.ref("", 0); break;
@@ -1189,6 +1192,11 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
   uint32_t total = o.var;
   if (o.overflow && !(options & 0x4 /*FSOPT_REPORT_FULLSIZE*/)) total = static_cast<uint32_t>(size);
   if (size >= 4) memcpy(gp<uint8_t>(buf), &total, 4);
+  if (strstr(guest_path, "wharf/wharf/propagate/"))
+    ILOG(kTrap, "  wharf attr ino %llu par %llu sz %lld blk %lld fl %#x gen %#x doc %u mt %ld ct %ld ovf %d",
+         (unsigned long long)st.st_ino, (unsigned long long)parent_ino, (long long)st.st_size,
+         (long long)st.st_blocks, flags, dbg_gen, dbg_docid, (long)st.st_mtim.tv_sec,
+         (long)st.st_ctim.tv_sec, o.overflow ? 1 : 0);
   return Sys::ok();
 }
 
@@ -1255,6 +1263,9 @@ Sys change_flags(int held, uint64_t arg, bool cas) {
     int e = cas ? d::compare_guest_flags(file, proc::cred().euid, st.st_uid,
                                          flags.expected, flags.desired, &flags.actual)
                 : d::set_guest_flags(file, -1, flags.desired);
+    if (cas)
+      ILOG(kTrap, "  cas_flags ino %llu exp %#x des %#x act %#x -> %d",
+           (unsigned long long)st.st_ino, flags.expected, flags.desired, flags.actual, e);
     if (e) return Sys::fail(e);
   }
   // Report the previous flags on both a match and a mismatch.
@@ -1558,6 +1569,10 @@ Sys do_setattrlist(int held, uint64_t alist, uint64_t buf, uint64_t size, uint64
     // unless the same call gives the creation time (tests/abi/setattrlist.c).
     d::lower_guest_crtime(host_path, fd, before.st_ctim, follow);
   }
+  if (common & (0x200u | 0x400u | 0x20000u | 0x40000u))
+    ILOG(kTrap, "  setattr ino %llu cmn %#x old_fl %#x new_fl %#x hf %d hm %d mode %#o ct %ld mt %ld",
+         (unsigned long long)st.st_ino, common, old_flags, new_flags, has_flags ? 1 : 0,
+         has_mode ? 1 : 0, new_mode, (long)crtime.tv_sec, (long)ts[1].tv_sec);
   return Sys::ok();
 }
 
@@ -3626,6 +3641,14 @@ namespace {
     if (int e = d::set_guest_flags(fd >= 0 ? nullptr : hp, fd, cur | d::UF_COMPRESSED_, follow))
       return Sys::fail(e);
   }
+  uint32_t d_magic = 0, d_type = 0;
+  uint64_t d_size = 0;
+  memcpy(&d_magic, kbuf, 4);
+  memcpy(&d_type, kbuf + 4, 4);
+  memcpy(&d_size, kbuf + 8, 8);
+  ILOG(kTrap, "  decmpfs set ino %llu len %zu magic %#x type %#x sz %llu cur_fl %#x -> %#x",
+       (unsigned long long)cur_st.st_ino, klen, d_magic, d_type, (unsigned long long)d_size, cur,
+       cur | d::UF_COMPRESSED_);
   return Sys::ok();
 }
 
