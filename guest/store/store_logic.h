@@ -1821,10 +1821,27 @@ rw_das_policy_mnp_should_override(const char *desc, bool is_sync_activity)
 	     strstr(desc, "userRequestedBackup == 0") != NULL ||
 	     strstr(desc, "userRequestedBackup = 0") != NULL ||
 	     strstr(desc, "externalConnected == 0") != NULL ||
-	     strstr(desc, "externalConnected = 0") != NULL)) {
+	     strstr(desc, "externalConnected = 0") != NULL ||
+	     strstr(desc, "com.apple.dasd.defaultNetwork.currentAvailableLimit == 0") != NULL ||
+	     strstr(desc, "com.apple.dasd.defaultNetwork.currentAvailableLimit = 0") != NULL)) {
 		return true;
 	}
 	return false;
+}
+
+static inline bool
+rw_das_boot_time_should_override(const char *desc, const char *ident)
+{
+	if (desc == NULL || ident == NULL || desc[0] == '\0' || ident[0] == '\0') {
+		return false;
+	}
+	if (strstr(desc, "MNP") == NULL || strstr(desc, "Minimum seconds after boot") == NULL) {
+		return false;
+	}
+	return strstr(ident, "com.apple.bird.configuration-server-update") != NULL ||
+	       strstr(ident, "com.apple.bird.reschedule-suspended-needs-upload-items") != NULL ||
+	       strstr(ident, "com.apple.CloudKit.SyncEngine") != NULL ||
+	       strstr(ident, "com.apple.cloudkit.tokenregistration") != NULL;
 }
 
 static inline bool
@@ -1838,6 +1855,12 @@ rw_das_activity_bypass_nq(const char *ident)
 	       strstr(ident, "assetsd") != NULL ||
 	       strstr(ident, "com.apple.photos") != NULL ||
 	       strstr(ident, "com.apple.CloudKit.SyncEngine") != NULL ||
+	       strstr(ident, "CloudKit") != NULL ||
+	       strstr(ident, "tokenregistration") != NULL ||
+	       strstr(ident, "clouddocs") != NULL ||
+	       strstr(ident, "CloudDocs") != NULL ||
+	       strstr(ident, "fileprovider") != NULL ||
+	       strstr(ident, "FileProvider") != NULL ||
 	       strstr(ident, "appleaccountd") != NULL ||
 	       strstr(ident, "amsaccountsd") != NULL ||
 	       strstr(ident, "cloudd") != NULL ||

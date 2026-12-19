@@ -1114,11 +1114,42 @@ static void test_dasd_coreduet_and_bgst_helpers() {
         "dasd overrides externalConnected == 0 MNP for sync activity");
   check(!rw_das_policy_mnp_should_override("{MNP, 0.00, [{externalConnected == 0}]}", false),
         "dasd preserves externalConnected == 0 MNP for unrelated activity");
+  check(rw_das_policy_mnp_should_override(
+            "{MNP, 0.00, [{com.apple.dasd.defaultNetwork.currentAvailableLimit == 0}]}", true),
+        "dasd overrides defaultNetwork limit 0 for sync activity");
+  check(!rw_das_policy_mnp_should_override(
+            "{MNP, 0.00, [{com.apple.dasd.defaultNetwork.currentAvailableLimit == 0}]}", false),
+        "dasd preserves defaultNetwork limit 0 for unrelated activity");
+  check(!rw_das_policy_mnp_should_override(
+            "{MNP, 0.00, [{com.apple.photolibraryd.limiter.concurrencygroupname.currentAvailableLimit == 0}]}", true),
+        "dasd preserves photolibraryd concurrency group limit 0");
+  check(rw_das_boot_time_should_override(
+            "{MNP, 0.00, [{[Minimum seconds after boot]: Required:300.00, Observed:69.11},]}",
+            "com.apple.bird.configuration-server-update"),
+        "dasd overrides boot-time delay for bird config update");
+  check(rw_das_boot_time_should_override(
+            "{MNP, 0.00, [{[Minimum seconds after boot]: Required:300.00, Observed:69.08},]}",
+            "com.apple.bird.reschedule-suspended-needs-upload-items"),
+        "dasd overrides boot-time delay for bird upload reschedule");
+  check(!rw_das_boot_time_should_override(
+            "{MNP, 0.00, [{[Minimum seconds after boot]: Required:300.00, Observed:69.01},]}",
+            "com.apple.bird.analytics-report"),
+        "dasd preserves boot-time delay for bird analytics");
+  check(!rw_das_boot_time_should_override(
+            "{MNP, 0.00, [{[Minimum seconds after boot]: Required:300.00, Observed:69.05},]}",
+            "com.apple.bird.stage.gc"),
+        "dasd preserves boot-time delay for bird stage gc");
 
   check(rw_das_activity_bypass_nq("com.apple.cloudphotod.sync.discretionary"),
         "dasd NQ bypasses cloudphotod activity");
   check(rw_das_activity_bypass_nq("com.apple.CloudKit.SyncEngine.C571.user-requested-backup:C27B4D"),
         "dasd NQ bypasses CloudKit SyncEngine activity");
+  check(rw_das_activity_bypass_nq("com.apple.cloudkit.tokenregistration:1BA09B"),
+        "dasd NQ bypasses tokenregistration activity");
+  check(rw_das_activity_bypass_nq("com.apple.CloudDocs.sync"),
+        "dasd NQ bypasses CloudDocs activity");
+  check(rw_das_activity_bypass_nq("com.apple.fileproviderd.background-download"),
+        "dasd NQ bypasses fileproviderd activity");
   check(rw_das_activity_bypass_nq("com.apple.appleaccountd.sync"),
         "dasd NQ bypasses appleaccountd activity");
   check(rw_das_activity_bypass_nq("com.apple.amsaccountsd.bag"),

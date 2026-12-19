@@ -22227,7 +22227,18 @@ hook_das_policy_response(id self, SEL _cmd, id activity, id state)
 		return resp;
 	}
 	bool is_sync = rw_das_activity_should_bypass_nq(activity);
-	if (rw_das_policy_mnp_should_override(desc.UTF8String, is_sync)) {
+	NSString *aname = nil;
+	if (is_sync && activity != nil) {
+		SEL s_name = sel_registerName("name");
+		if ([activity respondsToSelector:s_name]) {
+			id v = ((id (*)(id, SEL))objc_msgSend)(activity, s_name);
+			if ([v isKindOfClass:[NSString class]]) {
+				aname = (NSString *)v;
+			}
+		}
+	}
+	if (rw_das_policy_mnp_should_override(desc.UTF8String, is_sync) ||
+	    (is_sync && rw_das_boot_time_should_override(desc.UTF8String, aname.UTF8String))) {
 		SEL sel_rat = sel_registerName("rationale");
 		id rationale = [resp respondsToSelector:sel_rat]
 		    ? ((id (*)(id, SEL))objc_msgSend)(resp, sel_rat) : nil;
@@ -22261,14 +22272,6 @@ hook_das_policy_response(id self, SEL _cmd, id activity, id state)
 		}
 	} else if (is_sync && strstr(desc.UTF8String, "MNP") != NULL &&
 	    __atomic_fetch_add(&g_dasd_mnp_kept_log_cnt, 1u, __ATOMIC_RELAXED) < 24u) {
-		NSString *aname = nil;
-		SEL s_name = sel_registerName("name");
-		if (activity != nil && [activity respondsToSelector:s_name]) {
-			id v = ((id (*)(id, SEL))objc_msgSend)(activity, s_name);
-			if ([v isKindOfClass:[NSString class]]) {
-				aname = (NSString *)v;
-			}
-		}
 		rw_log("redwood_store[dasd]: MNP kept by %s for %.120s: %.180s\n",
 		    class_getName(object_getClass(self)) ?: "policy",
 		    aname.UTF8String ?: "?",
