@@ -20,6 +20,8 @@ ikernel: guest fault (/x/NullJump pid 13): signal 11 code 1 pc 0 lr 0x1000 sp 0x
   libsystem_c.dylib's message: helper ended without notice: host signal 9
 ikernel: abort_with_payload (pid 3 /x/bar) namespace 2 code 0x1: helper ended without notice: host signal 15
 ikernel: pid 9 (/x/baz, host 99) ended without notice: host signal 9
+ikernel: pid 52 (/System/Library/ExtensionKit/Extensions/Poster.appex/Poster, host 120) ended by pid 30 (runningboardd): signal 9
+ikernel: pid 53 (/usr/libexec/helper, host 121) ended by pid 31 (gone): signal 9
 ikernel: pid 10 (/x/other, host 100) ended without notice: host signal 15
 ikernel: pid 441 (/Applications/Fixture.app/Fixture, host 1500) ended without notice: exit status 78
 ikernel: backboardd: the window server stays on the CPU
@@ -64,7 +66,8 @@ done
   ok "sample log: 5 memory lines" || bad "sample log: memory lines"
 [ "$(section_lines 'firmware and links that did not come up' "$tmp/sample.out")" = 5 ] &&
   ok "sample log: 5 firmware/link lines" || bad "sample log: firmware/link lines"
-for outcome in '/x/baz  host signal 9' '/x/other  host signal 15' '/Applications/Fixture.app/Fixture  exit status 78'; do
+for outcome in '/System/Library/ExtensionKit/Extensions/Poster.appex/Poster  by runningboardd  signal 9' \
+    '/usr/libexec/helper  by gone  signal 9' '/x/baz  host signal 9' '/x/other  host signal 15' '/Applications/Fixture.app/Fixture  exit status 78'; do
   grep -qF "$outcome" "$tmp/sample.out" && ok "sample log: $outcome" || bad "sample log: missing $outcome"
 done
 for s in 'host signal 9 (sender unknown)' 'other host signal observations'; do
@@ -73,7 +76,9 @@ for s in 'host signal 9 (sender unknown)' 'other host signal observations'; do
 done
 grep -qF 'wifi link: no initial reading' "$tmp/sample.out" &&
   ok "sample log: includes wifi link line" || bad "sample log: wifi link line"
-grep -qF 'crashes 2  aborts 1  host SIGKILL reports 1  reported faults 1' "$tmp/sample.out" &&
+[ "$(section_lines "ended by a guest's signal (program, sender)" "$tmp/sample.out")" = 2 ] &&
+  ok "sample log: 2 lines ended by a guest" || bad "sample log: lines ended by a guest"
+grep -qF 'crashes 2  aborts 1  host SIGKILL reports 1  ended by a guest 2  reported faults 1' "$tmp/sample.out" &&
   ok "sample log: crash totals" || bad "sample log: crash totals"
 grep -qF 'CPU-only window server 1  jetsam 2  reboots 3' "$tmp/sample.out" &&
   ok "sample log: display/memory totals" || bad "sample log: display/memory totals"
@@ -83,7 +88,7 @@ if "$TRIAGE" "$tmp/empty.log" >"$tmp/empty.out" 2>&1; then
 else
   bad "empty log: should exit 0"
 fi
-grep -qF 'crashes 0  aborts 0  host SIGKILL reports 0  reported faults 0' "$tmp/empty.out" &&
+grep -qF 'crashes 0  aborts 0  host SIGKILL reports 0  ended by a guest 0  reported faults 0' "$tmp/empty.out" &&
   ok "empty log: zero totals" || bad "empty log: zero totals"
 grep -qF 'CPU-only window server 0  jetsam 0  reboots 0' "$tmp/empty.out" &&
   ok "empty log: zero display/memory totals" || bad "empty log: zero display/memory totals"

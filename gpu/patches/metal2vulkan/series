@@ -76,6 +76,7 @@ Runtime-lay-textures-over-host-memory-in-place-via-D.patch
 PencilKit-split-instanced-and-TRIANGLE_STRIP-framebu.patch
 Adreno-drain-queue-after-compute-buffer-writes-so-BD.patch
 Fall-back-to-shader-blend-for-32-bit-float-targets-w.patch
+Runtime-recheck-texture-reuse-and-stop-before-a-make.patch
 Runtime-allow-swizzled-render-target-textures.patch
 Raster-order-groups-unordered-where-a-small-floor-ho.patch
 Keep-the-ordered-input-variant-where-the-bare-one-ne.patch
@@ -100,4 +101,13 @@ Runtime-throttle-cold-boot-pipeline-cache-rewrites.patch
 Runtime-discard-Memoryless-MSAA-source-attachments-o.patch
 Runtime-order-every-Mali-own-inputs-pipeline-with-no.patch
 Runtime-scope-Mali-r49p1-AFBC-and-Shared-heap-workar.patch
+View-one-layer-of-a-1D-texture-array-as-a-1D-texture.patch
+16-bit-storage-buffer-access-leaves-the-floor-Adreno.patch
+validation-refresh-runtime-floor-records.patch
+runtime-keep-earlier-image-releases-ahead-of-later-w.patch
+Runtime-keep-linear-attachment-backing-within-its-ro.patch
+air-recognize-half4-mad-from-OpenGL-ES-video-shaders.patch
+link-allow-half-to-float-vertex-to-fragment-varyings.patch
+Runtime-keep-queued-index-releases-ahead-of-views.patch
+Forward-scalar-fragment-colors-from-known-struct-mem.patch
 Runtime-keep-Adreno-sampled-target-layout-full-pass-.patch

@@ -145,6 +145,7 @@ struct Proc {
   bool defer_release;            // teardown began before host death was confirmed
   bool exit_ready;               // on_exit can hand off to a surviving process
   bool exit_reported;             // on_exit ran; host death is confirmed separately by the parent
+  int32_t killed_by;              // who sent the SIGKILL ending it: a guest pid, kKilledByJetsam, 0 none
   int32_t pid;
   int32_t ppid;
   int parent_slot;  // verify ppid under the process lock in case the slot was reused
@@ -459,6 +460,32 @@ Proc* by_pid(int32_t pid) {
   for (auto& p : g->procs)
     if (p.used && p.pid == pid) return &p;
   return nullptr;
+}
+
+// Proc::killed_by for a process this kernel's jetsam shed: it says so as it sheds it.
+constexpr int32_t kKilledByJetsam = -1;
+
+// Sends SIGKILL to guest `gpid` (host `hpid`) for `sender`, a guest pid or kKilledByJetsam,
+// and records the sender first, so the parent that finds the process dead (poll_children)
+// names who ended it instead of an unknown host signal: launchd's proc_terminate and
+// RunningBoard's terminate_with_payload end processes this way, as Android's own kills
+// (its low memory killer, a vendor's process manager) cannot be told apart from without it.
+// A refused kill takes the record back. Returns ::kill's result, errno kept. g->lock not held.
+static int sigkill_from(int32_t gpid, pid_t hpid, int32_t sender) {
+  {
+    shm::Hold h(g->lock);
+    Proc* p = by_pid(gpid);
+    if (p && p->host_pid == hpid && !p->exited) p->killed_by = sender;
+  }
+  if (::kill(hpid, SIGKILL) == 0) return 0;
+  const int err = errno;
+  {
+    shm::Hold h(g->lock);
+    Proc* p = by_pid(gpid);
+    if (p && p->host_pid == hpid && p->killed_by == sender) p->killed_by = 0;
+  }
+  errno = err;
+  return -1;
 }
 
 // posix_spawn's persona attributes (_posix_spawn_persona_info: id, flags, uid, gid): the
@@ -1291,7 +1318,12 @@ static void publish_dyld(const loader::Image& dyld, bool notify_exec) {
         const bool root_exec = diskimage::root_exec(resolved, argv);
         const bool setuid_exec = (mode & S_ISUID) != 0 || root_exec;
         const bool setgid_exec = (mode & S_ISGID) != 0;
-        cred::exec_setid(uid, root_exec ? 0 : st.st_uid, setuid_exec);
+        const uint32_t file_uid = root_exec ? 0 : st.st_uid;
+        // XNU's exec_handle_sugid: every exec clears the taint, and a set-ID image sets it
+        // again where it changes the effective id (a process here belongs to no group but
+        // its effective one). zsh, exec'd by the setuid login, is not tainted.
+        const bool taints = (setuid_exec && cr.euid != file_uid) || (setgid_exec && cr.egid != st.st_gid);
+        cred::exec_setid(uid, file_uid, setuid_exec);
         cred::exec_setid(gid, st.st_gid, setgid_exec);
         cr.ruid = uid.real;
         cr.euid = uid.eff;
@@ -1299,7 +1331,7 @@ static void publish_dyld(const loader::Image& dyld, bool notify_exec) {
         cr.rgid = gid.real;
         cr.egid = gid.eff;
         cr.svgid = gid.saved;
-        cr.sugid = cr.sugid || setuid_exec || setgid_exec;
+        cr.sugid = taints;
       }
     }
   }
@@ -1338,8 +1370,10 @@ static void publish_dyld(const loader::Image& dyld, bool notify_exec) {
   th->suspend_count = 0;
   th->stopped = 0;
   guest_signals_on_exec(th);
-  // The port's stable key from the start: thread_terminate finds a thread by it.
-  th->thread_port_key = ipc::kobject_key(th->thread_port, mig::Kobj::kThread);
+  // Publish the new thread port key after guest_signals_on_exec, which clears the old image's.
+  __atomic_store_n(&th->thread_port_key, ipc::kobject_key(th->thread_port, mig::Kobj::kThread),
+                   __ATOMIC_RELEASE);
+  threads::qos_nice_reset_self();
 
   uint64_t lo, hi;
   auto stack = [&] { return loader::build_stack(exe, resolved, argc, argv, envp, &lo, &hi, th->thread_port); };
@@ -1828,7 +1862,7 @@ void shed_under_pressure() {
           free_slot = j;
       }
       if (recent) continue;
-      if (::kill(victims[i].host, SIGKILL) != 0) continue;
+      if (sigkill_from(victims[i].pid, victims[i].host, kKilledByJetsam) != 0) continue;
       ++killed;
       if (free_slot >= 0) {
         shed[free_slot].hash = vh;
@@ -2117,10 +2151,19 @@ static bool poll_children(bool* exiting = nullptr) {
       p.readers_stopped = true;
       if (!p.exited) {
         // It ended without saying so: by a signal of the host's (the guest's own faults and
-        // exits are reported by the process itself).
-        if (!p.exit_reported && !p.auto_collect)
-          logf("ikernel: pid %d (%s, host %d) ended without notice: %s %d", p.pid, p.path, kids[i].host,
-               si.si_code == CLD_EXITED ? "exit status" : "host signal", si.si_status);
+        // exits are reported by the process itself). One a guest sent (sigkill_from) names its
+        // sender; jetsam's said so as it shed it; any other is Android's or unknown.
+        const bool signaled = si.si_code != CLD_EXITED;
+        if (!p.exit_reported && !p.auto_collect) {
+          if (signaled && p.killed_by > 0) {
+            const Proc* sender = by_pid(p.killed_by);
+            logf("ikernel: pid %d (%s, host %d) ended by pid %d (%s): signal %d", p.pid, p.path,
+                 kids[i].host, p.killed_by, sender ? sender->comm : "gone", si.si_status);
+          } else if (!(signaled && p.killed_by == kKilledByJetsam)) {
+            logf("ikernel: pid %d (%s, host %d) ended without notice: %s %d", p.pid, p.path, kids[i].host,
+                 signaled ? "host signal" : "exit status", si.si_status);
+          }
+        }
         // A guest abort reports SIGABRT before the host calls _exit(134).
         // Only a real host signal supersedes an already reported guest status.
         if (!gone && si.si_code != CLD_EXITED)
@@ -2784,7 +2827,8 @@ trap::Sys fork() {
     th->thread_port = ipc::kobject_port(mig::Kobj::kThread, 0);
     th->reply_port = 0;
     guest_signals_on_fork(th);
-    th->thread_port_key = ipc::kobject_key(th->thread_port, mig::Kobj::kThread);
+    __atomic_store_n(&th->thread_port_key, ipc::kobject_key(th->thread_port, mig::Kobj::kThread),
+                     __ATOMIC_RELEASE);
   }
   trap::necp_reset(trap::NecpReset::Fork);
   return trap::Sys::ok(static_cast<uint64_t>(pid), 1);
@@ -2863,9 +2907,12 @@ bool set_ids(bool gid, idroid::cred::Which which, uint32_t a, uint32_t b, Cred* 
   uint32_t& saved = gid ? cr.svgid : cr.svuid;
   idroid::cred::Ids ids{real, eff, saved};
   if (!idroid::cred::set_ids(ids, which, a, b, cr.euid == 0)) return false;
-  if (real != ids.real) real = ids.real;
-  if (eff != ids.eff) eff = ids.eff;
-  if (saved != ids.saved) saved = ids.saved;
+  // XNU's kauth_cred_proc_update(PROC_SETTOKEN_SETUGID): a credential that changes taints
+  // the process until its next exec.
+  if (real != ids.real || eff != ids.eff || saved != ids.saved) cr.sugid = true;
+  real = ids.real;
+  eff = ids.eff;
+  saved = ids.saved;
   *result = cr;
   return true;
 }
@@ -3708,7 +3755,7 @@ int terminate_process(int32_t gpid) {
     if (!p || p->exited || p->host_pid <= 0) return d::ESRCH_;
     hpid = p->host_pid;
   }
-  if (::kill(hpid, SIGKILL) != 0) return d::err(errno);
+  if (sigkill_from(gpid, hpid, self().pid) != 0) return d::err(errno);
   wake_after_kill(gpid, hpid);
   return 0;
 }
@@ -3761,7 +3808,9 @@ trap::Sys kill(trap::Ctx& c, const uint64_t* a) {
     int sent = 0;
     int last_err = 0;
     for (int i = 0; i < ntargets; ++i) {
-      if (::kill(targets[i], sig) == 0) {
+      const int r = sig == SIGKILL ? sigkill_from(target_gpids[i], targets[i], self().pid)
+                                   : ::kill(targets[i], sig);
+      if (r == 0) {
         ++sent;
         // As wake_after_kill, without waiting for each one: the observer looks again soon.
         if (sig == SIGKILL) mark_killed(target_gpids[i], targets[i], true);
@@ -3796,7 +3845,8 @@ trap::Sys kill(trap::Ctx& c, const uint64_t* a) {
     ILOG(kMissing, "kill(self, %d): guest signal has no handler", static_cast<int>(a[1]));
     return trap::Sys::ok();
   }
-  if (::kill(hpid, sig) != 0) return trap::Sys::fail(d::err(errno));
+  if ((sig == SIGKILL ? sigkill_from(gpid, hpid, self().pid) : ::kill(hpid, sig)) != 0)
+    return trap::Sys::fail(d::err(errno));
   if (sig == SIGKILL) wake_after_kill(gpid, hpid);
   return trap::Sys::ok();
 }
