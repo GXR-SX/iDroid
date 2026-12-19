@@ -1800,6 +1800,38 @@ rw_das_policy_class_should_hook(const char *cls_name)
 }
 
 static inline bool
+rw_das_default_network_limit_exhausted(const char *desc)
+{
+	if (desc == NULL || desc[0] == '\0') {
+		return false;
+	}
+	static const char kKey[] = "com.apple.dasd.defaultNetwork.currentAvailableLimit";
+	const char *p = desc;
+	while ((p = strstr(p, kKey)) != NULL) {
+		p += sizeof(kKey) - 1u;
+		while (*p == ' ' || *p == '\t') {
+			p++;
+		}
+		if (*p != '=') {
+			continue;
+		}
+		while (*p == '=') {
+			p++;
+		}
+		while (*p == ' ' || *p == '\t') {
+			p++;
+		}
+		if (*p == '-' && p[1] >= '0' && p[1] <= '9') {
+			return true;
+		}
+		if (*p == '0' && !(p[1] >= '0' && p[1] <= '9')) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static inline bool
 rw_das_policy_mnp_should_override(const char *desc, bool is_sync_activity)
 {
 	if (desc == NULL || desc[0] == '\0') {
@@ -1822,8 +1854,7 @@ rw_das_policy_mnp_should_override(const char *desc, bool is_sync_activity)
 	     strstr(desc, "userRequestedBackup = 0") != NULL ||
 	     strstr(desc, "externalConnected == 0") != NULL ||
 	     strstr(desc, "externalConnected = 0") != NULL ||
-	     strstr(desc, "com.apple.dasd.defaultNetwork.currentAvailableLimit == 0") != NULL ||
-	     strstr(desc, "com.apple.dasd.defaultNetwork.currentAvailableLimit = 0") != NULL)) {
+	     rw_das_default_network_limit_exhausted(desc))) {
 		return true;
 	}
 	return false;
@@ -1841,7 +1872,11 @@ rw_das_boot_time_should_override(const char *desc, const char *ident)
 	return strstr(ident, "com.apple.bird.configuration-server-update") != NULL ||
 	       strstr(ident, "com.apple.bird.reschedule-suspended-needs-upload-items") != NULL ||
 	       strstr(ident, "com.apple.CloudKit.SyncEngine") != NULL ||
-	       strstr(ident, "com.apple.cloudkit.tokenregistration") != NULL;
+	       strstr(ident, "com.apple.cloudkit.tokenregistration") != NULL ||
+	       strstr(ident, "com.apple.fileproviderd.throttling-retry") != NULL ||
+	       strstr(ident, "com.apple.fileproviderd.background-download") != NULL ||
+	       strstr(ident, "com.apple.fileproviderd.background-upload") != NULL ||
+	       strstr(ident, "com.apple.fileproviderd.auto-resume") != NULL;
 }
 
 static inline bool
