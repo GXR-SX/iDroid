@@ -797,6 +797,7 @@ func anisettedJob() map[string]any {
 		"UserName":         "root",
 		"RunAtLoad":        true,
 		"KeepAlive":        true,
+		"ThrottleInterval": 1,
 	}
 }
 
