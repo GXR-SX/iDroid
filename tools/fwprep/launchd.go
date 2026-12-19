@@ -19,7 +19,7 @@ import (
 
 // Bump whenever the pruning rules change so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v33\n"
+const launchdPruneVersion = "p1-2-v34\n"
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
@@ -426,7 +426,8 @@ var launchdDisabledAppExtensions = []string{}
 //	LauncherControlExtension, three rounds of four, and the Home Screen never gets an entry
 //	(issue #342, a Xiaomi 15 and a Galaxy S23 Ultra with the same twelve traps).
 var launchdEagerLabels = map[string]bool{
-	"com.apple.chronod": true,
+	"com.apple.chronod":            true,
+	"com.apple.SecureBackupDaemon": true,
 }
 
 // Daemons that keep only their firmware RunAtLoad (KeepAlive and LaunchEvents still go): the
