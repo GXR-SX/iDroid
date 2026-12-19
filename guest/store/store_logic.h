@@ -1652,8 +1652,9 @@ rw_dd_cfg_session_is_stale(
 	if (http_status == 401L || http_status == 403L) {
 		return true;
 	}
-	if (plist_status == 9610L ||
-	    (fail_str != NULL && strcmp(fail_str, "9610") == 0)) {
+	if (plist_status == 9610L || plist_status == 2019L ||
+	    (fail_str != NULL &&
+	     (strcmp(fail_str, "9610") == 0 || strcmp(fail_str, "2019") == 0))) {
 		return false;
 	}
 	if (plist_status == 2002L || plist_status == 2034L ||

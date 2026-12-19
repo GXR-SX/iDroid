@@ -1031,6 +1031,8 @@ static void test_cfg_session_restore_ttl() {
         "cfg session not stale on license required 9610");
   check(!rw_dd_cfg_session_is_stale(200L, 9610L, "9610", "cancel-purchase-batch,dialog"),
         "cfg session not stale on 9610 even with dialog keys");
+  check(!rw_dd_cfg_session_is_stale(200L, -1L, "2019", "cancel-purchase-batch,dialog"),
+        "cfg session not stale on paid-item 2019 even with dialog keys");
   check(!rw_dd_cfg_session_is_stale(200L, -1L, "", "dialog,customerMessage"),
         "cfg session not stale on dialog without cancel-purchase-batch");
 
