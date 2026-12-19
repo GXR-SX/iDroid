@@ -1674,6 +1674,140 @@ rw_dd_cfg_session_is_stale(
 	return false;
 }
 
+/* ============================================================================
+ * CoreDuetContext, dasd Network Quality Policy, and BGSystemTaskScheduler
+ * helpers (clean-room, shared with storetest.cpp).
+ * ============================================================================ */
+
+static inline bool
+rw_proc_is_dasd(const char *proc)
+{
+	return proc != NULL && strcmp(proc, "dasd") == 0;
+}
+
+static inline bool
+rw_proc_is_photo_sync(const char *proc)
+{
+	if (proc == NULL || proc[0] == '\0') {
+		return false;
+	}
+	return strcmp(proc, "cloudphotod") == 0 ||
+	       strcmp(proc, "photolibraryd") == 0 ||
+	       strcmp(proc, "assetsd") == 0;
+}
+
+typedef enum {
+	RW_CD_KEY_NONE = 0,
+	RW_CD_KEY_BOOL_TRUE = 1,
+	RW_CD_KEY_BOOL_FALSE = 2,
+	RW_CD_KEY_INT_100 = 3,
+	RW_CD_KEY_INT_0 = 4,
+} rw_cd_default_kind_t;
+
+static inline bool
+rw_cstr_has_prefix(const char *s, const char *prefix)
+{
+	if (s == NULL || prefix == NULL) {
+		return false;
+	}
+	size_t plen = strlen(prefix);
+	return strncmp(s, prefix, plen) == 0;
+}
+
+static inline bool
+rw_cstr_has_suffix(const char *s, const char *suffix)
+{
+	if (s == NULL || suffix == NULL) {
+		return false;
+	}
+	size_t slen = strlen(s);
+	size_t xlen = strlen(suffix);
+	if (slen < xlen) {
+		return false;
+	}
+	return memcmp(s + slen - xlen, suffix, xlen) == 0;
+}
+
+static inline rw_cd_default_kind_t
+rw_cd_default_for_keypath(const char *key_path)
+{
+	if (key_path == NULL || key_path[0] == '\0') {
+		return RW_CD_KEY_NONE;
+	}
+	if (strcmp(key_path, "/device/system/isPluggedIn") == 0 ||
+	    strcmp(key_path, "/device/system/userRequestedBackupTask") == 0) {
+		return RW_CD_KEY_BOOL_TRUE;
+	}
+	if (strcmp(key_path, "/device/system/batteryPercentage") == 0 ||
+	    strcmp(key_path, "/device/system/energyBudget") == 0 ||
+	    strcmp(key_path, "/device/system/dataBudget") == 0) {
+		return RW_CD_KEY_INT_100;
+	}
+	if (strcmp(key_path, "/device/call/inProgress") == 0 ||
+	    strcmp(key_path, "/device/system/lowPowerMode") == 0) {
+		return RW_CD_KEY_BOOL_FALSE;
+	}
+	if (strcmp(key_path, "/device/system/thermalLevel") == 0) {
+		return RW_CD_KEY_INT_0;
+	}
+	if (rw_cstr_has_prefix(key_path, "/device/app/")) {
+		if (rw_cstr_has_suffix(key_path, "/isBlocked")) {
+			return RW_CD_KEY_BOOL_FALSE;
+		}
+		if (rw_cstr_has_suffix(key_path, "/isUnBlocked") ||
+		    rw_cstr_has_suffix(key_path, "/budgetOverride")) {
+			return RW_CD_KEY_BOOL_TRUE;
+		}
+	}
+	return RW_CD_KEY_NONE;
+}
+
+static inline bool
+rw_das_nq_response_is_missing_telemetry_mnp(const char *desc)
+{
+	if (desc == NULL || desc[0] == '\0') {
+		return false;
+	}
+	if (strstr(desc, "MNP") == NULL) {
+		return false;
+	}
+	return strstr(desc, "Observed:0.00") != NULL ||
+	       strstr(desc, "Observed: 0.00") != NULL;
+}
+
+static inline bool
+rw_das_activity_bypass_nq(const char *ident)
+{
+	if (ident == NULL || ident[0] == '\0') {
+		return false;
+	}
+	return strstr(ident, "cloudphotod") != NULL ||
+	       strstr(ident, "photolibraryd") != NULL ||
+	       strstr(ident, "assetsd") != NULL ||
+	       strstr(ident, "com.apple.photos") != NULL ||
+	       strstr(ident, "appleaccountd") != NULL ||
+	       strstr(ident, "amsaccountsd") != NULL ||
+	       strstr(ident, "cloudd") != NULL ||
+	       strstr(ident, "bird") != NULL ||
+	       strstr(ident, "appstored") != NULL ||
+	       strstr(ident, "itunesstored") != NULL ||
+	       strstr(ident, "storekitd") != NULL ||
+	       strstr(ident, "akd") != NULL ||
+	       strstr(ident, "accountsd") != NULL;
+}
+
+static inline bool
+rw_bgst_is_photo_sync_id(const char *ident)
+{
+	if (ident == NULL || ident[0] == '\0') {
+		return false;
+	}
+	return strstr(ident, "cloudphotod") != NULL ||
+	       strstr(ident, "photolibraryd") != NULL ||
+	       strstr(ident, "assetsd") != NULL ||
+	       strstr(ident, "com.apple.photos") != NULL;
+}
+
 #ifdef __cplusplus
 }
 #endif

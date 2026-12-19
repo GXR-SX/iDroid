@@ -115,6 +115,8 @@ static bool g_is_cdpd = false;
 static bool g_is_cloudd = false;
 static bool g_is_icloud_kc_only = false;
 static bool g_is_apsd = false;
+static bool g_is_dasd = false;
+static bool g_is_photo_sync = false;
 static bool g_is_fp_diag_only = false;
 static bool g_needs_kc_compat = false;
 static bool g_fp_force_probe = false;
@@ -2498,6 +2500,7 @@ rw_proc_is_icloud_kc_only(const char *proc)
 	       strcmp(proc, "bird") == 0 ||
 	       strcmp(proc, "cloudphotod") == 0 ||
 	       strcmp(proc, "photolibraryd") == 0 ||
+	       strcmp(proc, "assetsd") == 0 ||
 	       strcmp(proc, "dataaccessd") == 0 ||
 	       strcmp(proc, "calaccessd") == 0 ||
 	       strcmp(proc, "com.apple.sbd") == 0 ||
@@ -21903,6 +21906,725 @@ install_apsd_hooks(void)
 }
 
 /* ============================================================================
+ * PART 4G: CoreDuetContext, dasd Network Quality Policy, and Photo BGSystemTask
+ *   - Fixes iCloud Photos sync stalling at ~10% when com.apple.coreduetd.context
+ *     is absent (NSCocoaErrorDomain 4099) and dasd Network Quality Policy
+ *     blocks background tasks with MNP (Observed:0.00 wifiQuality/cellQuality).
+ *   - Fixes cloudphotod CPLBGSTBackgroundScheduler / BGSystemTaskScheduler
+ *     stalling indefinitely waiting for .discretionary approval.
+ * ============================================================================ */
+
+static pthread_mutex_t g_cd_mu = PTHREAD_MUTEX_INITIALIZER;
+static NSMutableDictionary<NSString *, id> *g_cd_local_store = nil;
+static volatile int g_cd_hooks_done = 0;
+static uint32_t g_cd_log_cnt = 0u;
+
+static NSString *
+rw_cd_extract_key_string(id keyPath)
+{
+	if (keyPath == nil) {
+		return nil;
+	}
+	if ([keyPath isKindOfClass:[NSString class]]) {
+		return (NSString *)keyPath;
+	}
+	SEL sel_key = sel_registerName("key");
+	if ([keyPath respondsToSelector:sel_key]) {
+		id k = ((id (*)(id, SEL))objc_msgSend)(keyPath, sel_key);
+		if ([k isKindOfClass:[NSString class]]) {
+			return (NSString *)k;
+		}
+	}
+	SEL sel_kp = sel_registerName("keyPath");
+	if ([keyPath respondsToSelector:sel_kp]) {
+		id k = ((id (*)(id, SEL))objc_msgSend)(keyPath, sel_kp);
+		if ([k isKindOfClass:[NSString class]]) {
+			return (NSString *)k;
+		}
+	}
+	return nil;
+}
+
+static id
+rw_cd_fallback_object_for_key(NSString *keyStr)
+{
+	if (keyStr == nil || keyStr.UTF8String == NULL) {
+		return nil;
+	}
+	pthread_mutex_lock(&g_cd_mu);
+	id stored = g_cd_local_store != nil ? g_cd_local_store[keyStr] : nil;
+	pthread_mutex_unlock(&g_cd_mu);
+	if (stored != nil) {
+		return stored == [NSNull null] ? nil : stored;
+	}
+	switch (rw_cd_default_for_keypath(keyStr.UTF8String)) {
+	case RW_CD_KEY_BOOL_TRUE:
+		return @YES;
+	case RW_CD_KEY_BOOL_FALSE:
+		return @NO;
+	case RW_CD_KEY_INT_100:
+		return @100;
+	case RW_CD_KEY_INT_0:
+		return @0;
+	case RW_CD_KEY_NONE:
+	default:
+		return nil;
+	}
+}
+
+static id (*orig_cd_obj_subscript)(id, SEL, id);
+static id
+hook_cd_obj_subscript(id self, SEL _cmd, id keyPath)
+{
+	id (*fn)(id, SEL, id) = __atomic_load_n(&orig_cd_obj_subscript, __ATOMIC_ACQUIRE);
+	id res = fn != NULL ? fn(self, _cmd, keyPath) : nil;
+	if (res != nil) {
+		return res;
+	}
+	NSString *ks = rw_cd_extract_key_string(keyPath);
+	id fb = rw_cd_fallback_object_for_key(ks);
+	if (fb != nil && __atomic_fetch_add(&g_cd_log_cnt, 1u, __ATOMIC_RELAXED) < 12u) {
+		rw_log("redwood_store[%s]: _CDClientContext subscript fallback %s -> %s\n",
+		    g_proc, ks.UTF8String ?: "?", [[fb description] UTF8String] ?: "?");
+	}
+	return fb;
+}
+
+static id (*orig_cd_obj_for_kp)(id, SEL, id);
+static id
+hook_cd_obj_for_kp(id self, SEL _cmd, id keyPath)
+{
+	id (*fn)(id, SEL, id) = __atomic_load_n(&orig_cd_obj_for_kp, __ATOMIC_ACQUIRE);
+	id res = fn != NULL ? fn(self, _cmd, keyPath) : nil;
+	if (res != nil) {
+		return res;
+	}
+	NSString *ks = rw_cd_extract_key_string(keyPath);
+	id fb = rw_cd_fallback_object_for_key(ks);
+	if (fb != nil && __atomic_fetch_add(&g_cd_log_cnt, 1u, __ATOMIC_RELAXED) < 12u) {
+		rw_log("redwood_store[%s]: _CDClientContext get fallback %s -> %s\n",
+		    g_proc, ks.UTF8String ?: "?", [[fb description] UTF8String] ?: "?");
+	}
+	return fb;
+}
+
+static BOOL (*orig_cd_set_subscript)(id, SEL, id, id);
+static BOOL
+hook_cd_set_subscript(id self, SEL _cmd, id obj, id keyPath)
+{
+	BOOL (*fn)(id, SEL, id, id) = __atomic_load_n(&orig_cd_set_subscript, __ATOMIC_ACQUIRE);
+	BOOL ok = fn != NULL ? fn(self, _cmd, obj, keyPath) : NO;
+	if (ok) {
+		return YES;
+	}
+	NSString *ks = rw_cd_extract_key_string(keyPath);
+	if (ks != nil && ks.UTF8String != NULL &&
+	    (rw_cd_default_for_keypath(ks.UTF8String) != RW_CD_KEY_NONE ||
+	     rw_cstr_has_prefix(ks.UTF8String, "/device/"))) {
+		pthread_mutex_lock(&g_cd_mu);
+		if (g_cd_local_store == nil) {
+			g_cd_local_store = [[NSMutableDictionary alloc] init];
+		}
+		g_cd_local_store[ks] = obj ?: [NSNull null];
+		pthread_mutex_unlock(&g_cd_mu);
+		return YES;
+	}
+	return NO;
+}
+
+static BOOL (*orig_cd_set_for_kp)(id, SEL, id, id);
+static BOOL
+hook_cd_set_for_kp(id self, SEL _cmd, id obj, id keyPath)
+{
+	BOOL (*fn)(id, SEL, id, id) = __atomic_load_n(&orig_cd_set_for_kp, __ATOMIC_ACQUIRE);
+	BOOL ok = fn != NULL ? fn(self, _cmd, obj, keyPath) : NO;
+	if (ok) {
+		return YES;
+	}
+	NSString *ks = rw_cd_extract_key_string(keyPath);
+	if (ks != nil && ks.UTF8String != NULL &&
+	    (rw_cd_default_for_keypath(ks.UTF8String) != RW_CD_KEY_NONE ||
+	     rw_cstr_has_prefix(ks.UTF8String, "/device/"))) {
+		pthread_mutex_lock(&g_cd_mu);
+		if (g_cd_local_store == nil) {
+			g_cd_local_store = [[NSMutableDictionary alloc] init];
+		}
+		g_cd_local_store[ks] = obj ?: [NSNull null];
+		pthread_mutex_unlock(&g_cd_mu);
+		return YES;
+	}
+	return NO;
+}
+
+static BOOL (*orig_cd_has_knowledge)(id, SEL, id);
+static BOOL
+hook_cd_has_knowledge(id self, SEL _cmd, id keyPath)
+{
+	BOOL (*fn)(id, SEL, id) = __atomic_load_n(&orig_cd_has_knowledge, __ATOMIC_ACQUIRE);
+	if (fn != NULL && fn(self, _cmd, keyPath)) {
+		return YES;
+	}
+	NSString *ks = rw_cd_extract_key_string(keyPath);
+	if (ks == nil || ks.UTF8String == NULL) {
+		return NO;
+	}
+	pthread_mutex_lock(&g_cd_mu);
+	bool has_local = (g_cd_local_store != nil && g_cd_local_store[ks] != nil);
+	pthread_mutex_unlock(&g_cd_mu);
+	return (has_local || rw_cd_default_for_keypath(ks.UTF8String) != RW_CD_KEY_NONE) ? YES : NO;
+}
+
+static void
+install_coreduet_context_hooks(void)
+{
+	if (__atomic_load_n(&g_cd_hooks_done, __ATOMIC_ACQUIRE) != 0) {
+		return;
+	}
+	if (objc_getClass("_CDClientContext") == Nil) {
+		return;
+	}
+	int cnt = 0;
+	cnt += rw_hook_method("_CDClientContext", "objectForKeyedSubscript:", false,
+	    (IMP)hook_cd_obj_subscript, (IMP *)&orig_cd_obj_subscript) ? 1 : 0;
+	cnt += rw_hook_method("_CDClientContext", "objectForContextualKeyPath:", false,
+	    (IMP)hook_cd_obj_for_kp, (IMP *)&orig_cd_obj_for_kp) ? 1 : 0;
+	cnt += rw_hook_method("_CDClientContext", "setObject:forKeyedSubscript:", false,
+	    (IMP)hook_cd_set_subscript, (IMP *)&orig_cd_set_subscript) ? 1 : 0;
+	cnt += rw_hook_method("_CDClientContext", "setObject:forContextualKeyPath:", false,
+	    (IMP)hook_cd_set_for_kp, (IMP *)&orig_cd_set_for_kp) ? 1 : 0;
+	cnt += rw_hook_method("_CDClientContext", "hasKnowledgeOfContextualKeyPath:", false,
+	    (IMP)hook_cd_has_knowledge, (IMP *)&orig_cd_has_knowledge) ? 1 : 0;
+	if (cnt > 0) {
+		__atomic_store_n(&g_cd_hooks_done, 1, __ATOMIC_RELEASE);
+		rw_record_boot_hooks(RW_GRP_AA, cnt);
+	}
+}
+
+/* dasd Network Quality Policy hooks */
+static volatile int g_dasd_nq_hooks_done = 0;
+static uint32_t g_dasd_nq_log_cnt = 0u;
+
+static bool
+rw_das_activity_should_bypass_nq(id activity)
+{
+	if (activity == nil) {
+		return false;
+	}
+	static const char *const kSels[] = { "name", "bundleId", "groupName", "launchReason" };
+	for (size_t i = 0; i < sizeof(kSels) / sizeof(kSels[0]); i++) {
+		SEL s = sel_registerName(kSels[i]);
+		if ([activity respondsToSelector:s]) {
+			id v = ((id (*)(id, SEL))objc_msgSend)(activity, s);
+			if ([v isKindOfClass:[NSString class]] &&
+			    ((NSString *)v).UTF8String != NULL &&
+			    rw_das_activity_bypass_nq(((NSString *)v).UTF8String)) {
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+static BOOL (*orig_das_nq_applies)(id, SEL, id);
+static BOOL
+hook_das_nq_applies(id self, SEL _cmd, id activity)
+{
+	if (g_is_dasd && rw_das_activity_should_bypass_nq(activity)) {
+		if (__atomic_fetch_add(&g_dasd_nq_log_cnt, 1u, __ATOMIC_RELAXED) < 12u) {
+			rw_log("redwood_store[dasd]: _DASNetworkQualityPolicy bypassed for %s\n",
+			    [[activity description] UTF8String] ?: "activity");
+		}
+		return NO;
+	}
+	BOOL (*fn)(id, SEL, id) = __atomic_load_n(&orig_das_nq_applies, __ATOMIC_ACQUIRE);
+	return fn != NULL ? fn(self, _cmd, activity) : NO;
+}
+
+static id (*orig_das_nq_response)(id, SEL, id, id);
+static id
+hook_das_nq_response(id self, SEL _cmd, id activity, id state)
+{
+	id (*fn)(id, SEL, id, id) = __atomic_load_n(&orig_das_nq_response, __ATOMIC_ACQUIRE);
+	id resp = fn != NULL ? fn(self, _cmd, activity, state) : nil;
+	if (!g_is_dasd || resp == nil) {
+		return resp;
+	}
+	NSString *desc = [resp description];
+	if (desc != nil && desc.UTF8String != NULL &&
+	    rw_das_nq_response_is_missing_telemetry_mnp(desc.UTF8String)) {
+		SEL sel_rat = sel_registerName("rationale");
+		id rationale = [resp respondsToSelector:sel_rat]
+		    ? ((id (*)(id, SEL))objc_msgSend)(resp, sel_rat) : nil;
+		Class respCls = objc_getClass("_DASPolicyResponse");
+		id cp = nil;
+		SEL sel_score = sel_registerName("policyResponseWithScore:validityDuration:rationale:");
+		SEL sel_dec = sel_registerName("policyResponseWithDecision:validityDuration:rationale:");
+		if (respCls != Nil && [respCls respondsToSelector:sel_score]) {
+			cp = ((id (*)(id, SEL, double, NSTimeInterval, id))objc_msgSend)(
+			    (id)respCls, sel_score, 1.0, 300.0, rationale);
+		} else if (respCls != Nil && [respCls respondsToSelector:sel_dec]) {
+			cp = ((id (*)(id, SEL, NSInteger, NSTimeInterval, id))objc_msgSend)(
+			    (id)respCls, sel_dec, 0, 300.0, rationale);
+		} else if ([resp respondsToSelector:sel_registerName("setPolicyDecision:")] &&
+		    [resp respondsToSelector:sel_registerName("setScore:")]) {
+			((void (*)(id, SEL, NSInteger))objc_msgSend)(resp, sel_registerName("setPolicyDecision:"), 0);
+			((void (*)(id, SEL, double))objc_msgSend)(resp, sel_registerName("setScore:"), 1.0);
+			cp = resp;
+		}
+		if (cp != nil) {
+			if (__atomic_fetch_add(&g_dasd_nq_log_cnt, 1u, __ATOMIC_RELAXED) < 12u) {
+				rw_log("redwood_store[dasd]: _DASNetworkQualityPolicy MNP(Observed:0.00) -> CanProceed\n");
+			}
+			return cp;
+		}
+	}
+	return resp;
+}
+
+static void
+install_dasd_policy_hooks(void)
+{
+	if (!g_is_dasd || __atomic_load_n(&g_dasd_nq_hooks_done, __ATOMIC_ACQUIRE) != 0) {
+		return;
+	}
+	if (objc_getClass("_DASNetworkQualityPolicy") == Nil) {
+		return;
+	}
+	int cnt = 0;
+	cnt += rw_hook_method("_DASNetworkQualityPolicy", "appliesToActivity:", false,
+	    (IMP)hook_das_nq_applies, (IMP *)&orig_das_nq_applies) ? 1 : 0;
+	cnt += rw_hook_method("_DASNetworkQualityPolicy", "responseForActivity:withState:", false,
+	    (IMP)hook_das_nq_response, (IMP *)&orig_das_nq_response) ? 1 : 0;
+	if (cnt > 0) {
+		__atomic_store_n(&g_dasd_nq_hooks_done, 1, __ATOMIC_RELEASE);
+		rw_record_boot_hooks(RW_GRP_AA, cnt);
+	}
+}
+
+static volatile int g_dasd_in_reg = 0;
+static void
+rw_dasd_image_added(const struct mach_header *hdr, intptr_t slide)
+{
+	(void)hdr;
+	(void)slide;
+	if (!g_is_dasd || __atomic_load_n(&g_dasd_in_reg, __ATOMIC_ACQUIRE) != 0) {
+		return;
+	}
+	if (__atomic_load_n(&g_cd_hooks_done, __ATOMIC_ACQUIRE) == 0) {
+		install_coreduet_context_hooks();
+	}
+	if (__atomic_load_n(&g_dasd_nq_hooks_done, __ATOMIC_ACQUIRE) == 0) {
+		install_dasd_policy_hooks();
+	}
+}
+
+static void
+rw_dasd_register_add_image_if_needed(void)
+{
+	if (!g_is_dasd) {
+		return;
+	}
+	if (__atomic_load_n(&g_cd_hooks_done, __ATOMIC_ACQUIRE) != 0 &&
+	    __atomic_load_n(&g_dasd_nq_hooks_done, __ATOMIC_ACQUIRE) != 0) {
+		return;
+	}
+	__atomic_store_n(&g_dasd_in_reg, 1, __ATOMIC_RELEASE);
+	_dyld_register_func_for_add_image(rw_dasd_image_added);
+	__atomic_store_n(&g_dasd_in_reg, 0, __ATOMIC_RELEASE);
+	install_coreduet_context_hooks();
+	install_dasd_policy_hooks();
+}
+
+/* cloudphotod / photolibraryd / assetsd BGSystemTaskScheduler & CPLBGSTBackgroundScheduler hooks */
+static pthread_mutex_t g_bgst_mu = PTHREAD_MUTEX_INITIALIZER;
+static NSMutableDictionary<NSString *, NSMutableDictionary *> *g_bgst_tasks = nil;
+static volatile int g_bgst_sched_done = 0;
+static volatile int g_cpl_bgst_done = 0;
+static uint32_t g_bgst_log_cnt = 0u;
+static char kRwBgstProxyIdentKey;
+static char kRwBgstProxyExpKey;
+
+static id
+rw_bgst_create_proxy_task(NSString *ident)
+{
+	static Class proxyCls = Nil;
+	static pthread_once_t once = PTHREAD_ONCE_INIT;
+	static Class (^create_cls)(void) = nil;
+	(void)create_cls;
+	if (proxyCls == Nil) {
+		pthread_mutex_lock(&g_bgst_mu);
+		if (proxyCls == Nil) {
+			Class superCls = objc_getClass("BGNonRepeatingSystemTask");
+			if (superCls == Nil) {
+				superCls = objc_getClass("BGSystemTask");
+			}
+			if (superCls == Nil) {
+				superCls = [NSObject class];
+			}
+			Class c = objc_allocateClassPair(superCls, "RWBGSystemTaskProxy", 0);
+			if (c != Nil) {
+				class_addMethod(c, @selector(init),
+				    imp_implementationWithBlock(^id(id self) {
+					return self;
+				    }), "@@:");
+				class_addMethod(c, sel_registerName("identifier"),
+				    imp_implementationWithBlock(^id(id self) {
+					return objc_getAssociatedObject(self, &kRwBgstProxyIdentKey);
+				    }), "@@:");
+				class_addMethod(c, sel_registerName("expirationHandler"),
+				    imp_implementationWithBlock(^id(id self) {
+					return objc_getAssociatedObject(self, &kRwBgstProxyExpKey);
+				    }), "@@:");
+				class_addMethod(c, sel_registerName("setExpirationHandler:"),
+				    imp_implementationWithBlock(^void(id self, id h) {
+					objc_setAssociatedObject(self, &kRwBgstProxyExpKey, h,
+					    OBJC_ASSOCIATION_COPY_NONATOMIC);
+				    }), "v@:@");
+				class_addMethod(c, sel_registerName("setCompletionHandler:"),
+				    imp_implementationWithBlock(^void(id self, id h) {
+					(void)self;
+					(void)h;
+				    }), "v@:@");
+				class_addMethod(c, sel_registerName("setTaskCompleted"),
+				    imp_implementationWithBlock(^void(id self) {
+					(void)self;
+				    }), "v@:");
+				class_addMethod(c, sel_registerName("setTaskCompletedWithError:"),
+				    imp_implementationWithBlock(^void(id self, id err) {
+					(void)self;
+					(void)err;
+				    }), "v@:@");
+				class_addMethod(c, sel_registerName("setTaskExpiredWithRetryAfter:error:"),
+				    imp_implementationWithBlock(^BOOL(id self, NSTimeInterval t, id *err) {
+					(void)self;
+					(void)t;
+					if (err != NULL) {
+						*err = nil;
+					}
+					return YES;
+				    }), "B@:d^@");
+				objc_registerClassPair(c);
+				proxyCls = c;
+			}
+		}
+		pthread_mutex_unlock(&g_bgst_mu);
+	}
+	(void)once;
+	if (proxyCls == Nil) {
+		return nil;
+	}
+	id obj = [[proxyCls alloc] init];
+	if (obj != nil && ident != nil) {
+		objc_setAssociatedObject(obj, &kRwBgstProxyIdentKey, ident, OBJC_ASSOCIATION_COPY_NONATOMIC);
+	}
+	return obj;
+}
+
+static void
+rw_bgst_relax_request(id req)
+{
+	if (req == nil) {
+		return;
+	}
+	SEL s_ext = sel_registerName("setRequiresExternalPower:");
+	if ([req respondsToSelector:s_ext]) {
+		((void (*)(id, SEL, BOOL))objc_msgSend)(req, s_ext, NO);
+	}
+	SEL s_ri = sel_registerName("setResourceIntensive:");
+	if ([req respondsToSelector:s_ri]) {
+		((void (*)(id, SEL, BOOL))objc_msgSend)(req, s_ri, NO);
+	}
+	SEL s_bat = sel_registerName("setRequiresMinimumBatteryLevel:");
+	if ([req respondsToSelector:s_bat]) {
+		((void (*)(id, SEL, NSUInteger))objc_msgSend)(req, s_bat, 0u);
+	}
+	SEL s_ub = sel_registerName("setUserRequestedBackupTask:");
+	if ([req respondsToSelector:s_ub]) {
+		((void (*)(id, SEL, BOOL))objc_msgSend)(req, s_ub, YES);
+	}
+	SEL s_sa = sel_registerName("setScheduleAfter:");
+	if ([req respondsToSelector:s_sa]) {
+		((void (*)(id, SEL, NSTimeInterval))objc_msgSend)(req, s_sa, 0.0);
+	}
+	SEL s_tsb = sel_registerName("setTrySchedulingBefore:");
+	if ([req respondsToSelector:s_tsb]) {
+		((void (*)(id, SEL, NSTimeInterval))objc_msgSend)(req, s_tsb, 15.0);
+	}
+	SEL s_pri = sel_registerName("setPriority:");
+	if ([req respondsToSelector:s_pri]) {
+		((void (*)(id, SEL, NSInteger))objc_msgSend)(req, s_pri, 2);
+	}
+}
+
+static BOOL (*orig_bgst_register)(id, SEL, NSString *, dispatch_queue_t, id);
+static BOOL
+hook_bgst_register(id self, SEL _cmd, NSString *identifier, dispatch_queue_t queue, id launchHandler)
+{
+	id effHandler = launchHandler;
+	if (g_is_photo_sync && identifier != nil && identifier.UTF8String != NULL &&
+	    launchHandler != nil && rw_bgst_is_photo_sync_id(identifier.UTF8String)) {
+		void (^origBlk)(id) = [(void (^)(id))launchHandler copy];
+		NSString *identCopy = [identifier copy];
+		dispatch_queue_t effQ = queue != nil ? queue : dispatch_get_global_queue(QOS_CLASS_UTILITY, 0);
+		void (^wrapped)(id) = ^(id task) {
+			bool run = true;
+			pthread_mutex_lock(&g_bgst_mu);
+			NSMutableDictionary *entry = g_bgst_tasks != nil ? g_bgst_tasks[identCopy] : nil;
+			if (entry != nil) {
+				if ([entry[@"launched"] boolValue]) {
+					run = false;
+				} else {
+					entry[@"launched"] = @YES;
+				}
+			}
+			pthread_mutex_unlock(&g_bgst_mu);
+			if (run && origBlk != nil) {
+				origBlk(task);
+			}
+		};
+		pthread_mutex_lock(&g_bgst_mu);
+		if (g_bgst_tasks == nil) {
+			g_bgst_tasks = [[NSMutableDictionary alloc] init];
+		}
+		NSMutableDictionary *entry = [NSMutableDictionary dictionaryWithObjectsAndKeys:
+		    effQ, @"queue",
+		    [origBlk copy], @"handler",
+		    @0ULL, @"gen",
+		    @NO, @"launched",
+		    nil];
+		g_bgst_tasks[identCopy] = entry;
+		pthread_mutex_unlock(&g_bgst_mu);
+		effHandler = wrapped;
+	}
+	BOOL (*fn)(id, SEL, NSString *, dispatch_queue_t, id) =
+	    __atomic_load_n(&orig_bgst_register, __ATOMIC_ACQUIRE);
+	return fn != NULL ? fn(self, _cmd, identifier, queue, effHandler) : NO;
+}
+
+static void
+rw_bgst_arm_fallback(NSString *ident, bool immediate_failure)
+{
+	if (ident == nil) {
+		return;
+	}
+	uint64_t gen = 0ULL;
+	bool has_handler = false;
+	pthread_mutex_lock(&g_bgst_mu);
+	NSMutableDictionary *entry = g_bgst_tasks != nil ? g_bgst_tasks[ident] : nil;
+	if (entry != nil && entry[@"handler"] != nil) {
+		gen = [entry[@"gen"] unsignedLongLongValue] + 1ULL;
+		entry[@"gen"] = @(gen);
+		entry[@"launched"] = @NO;
+		has_handler = true;
+	}
+	pthread_mutex_unlock(&g_bgst_mu);
+	if (!has_handler) {
+		return;
+	}
+	NSString *identCopy = [ident copy];
+	int64_t delay_ns = immediate_failure ? (500LL * NSEC_PER_MSEC) : (3LL * NSEC_PER_SEC);
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delay_ns),
+	    dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+		dispatch_queue_t q = nil;
+		void (^handler)(id) = nil;
+		pthread_mutex_lock(&g_bgst_mu);
+		NSMutableDictionary *cur = g_bgst_tasks != nil ? g_bgst_tasks[identCopy] : nil;
+		if (cur != nil &&
+		    [cur[@"gen"] unsignedLongLongValue] == gen &&
+		    ![cur[@"launched"] boolValue]) {
+			cur[@"launched"] = @YES;
+			q = cur[@"queue"];
+			handler = cur[@"handler"];
+		}
+		pthread_mutex_unlock(&g_bgst_mu);
+		if (handler != nil && q != nil) {
+			if (__atomic_fetch_add(&g_bgst_log_cnt, 1u, __ATOMIC_RELAXED) < 16u) {
+				rw_log("redwood_store[%s]: BGSystemTaskScheduler fallback launching %s\n",
+				    g_proc, identCopy.UTF8String ?: "?");
+			}
+			id proxy = rw_bgst_create_proxy_task(identCopy);
+			dispatch_async(q, ^{
+				handler(proxy);
+			});
+		}
+	});
+}
+
+static BOOL (*orig_bgst_submit)(id, SEL, id, NSError *__autoreleasing *);
+static BOOL
+hook_bgst_submit(id self, SEL _cmd, id req, NSError *__autoreleasing *error)
+{
+	NSString *ident = nil;
+	if (g_is_photo_sync && req != nil && [req respondsToSelector:sel_registerName("identifier")]) {
+		id v = ((id (*)(id, SEL))objc_msgSend)(req, sel_registerName("identifier"));
+		if ([v isKindOfClass:[NSString class]]) {
+			ident = (NSString *)v;
+		}
+	}
+	bool is_photo_req = (ident != nil && ident.UTF8String != NULL &&
+	    rw_bgst_is_photo_sync_id(ident.UTF8String));
+	if (is_photo_req) {
+		rw_bgst_relax_request(req);
+	}
+	BOOL (*fn)(id, SEL, id, NSError *__autoreleasing *) =
+	    __atomic_load_n(&orig_bgst_submit, __ATOMIC_ACQUIRE);
+	NSError *local_err = nil;
+	BOOL ok = fn != NULL ? fn(self, _cmd, req, &local_err) : NO;
+	if (is_photo_req) {
+		rw_bgst_arm_fallback(ident, !ok);
+		if (!ok) {
+			pthread_mutex_lock(&g_bgst_mu);
+			bool have = (g_bgst_tasks != nil && g_bgst_tasks[ident] != nil);
+			pthread_mutex_unlock(&g_bgst_mu);
+			if (have) {
+				if (error != NULL) {
+					*error = nil;
+				}
+				return YES;
+			}
+		}
+	}
+	if (error != NULL) {
+		*error = local_err;
+	}
+	return ok;
+}
+
+static BOOL (*orig_bgst_update)(id, SEL, id, NSError *__autoreleasing *);
+static BOOL
+hook_bgst_update(id self, SEL _cmd, id req, NSError *__autoreleasing *error)
+{
+	NSString *ident = nil;
+	if (g_is_photo_sync && req != nil && [req respondsToSelector:sel_registerName("identifier")]) {
+		id v = ((id (*)(id, SEL))objc_msgSend)(req, sel_registerName("identifier"));
+		if ([v isKindOfClass:[NSString class]]) {
+			ident = (NSString *)v;
+		}
+	}
+	bool is_photo_req = (ident != nil && ident.UTF8String != NULL &&
+	    rw_bgst_is_photo_sync_id(ident.UTF8String));
+	if (is_photo_req) {
+		rw_bgst_relax_request(req);
+	}
+	BOOL (*fn)(id, SEL, id, NSError *__autoreleasing *) =
+	    __atomic_load_n(&orig_bgst_update, __ATOMIC_ACQUIRE);
+	BOOL ok = fn != NULL ? fn(self, _cmd, req, error) : NO;
+	if (is_photo_req) {
+		rw_bgst_arm_fallback(ident, !ok);
+	}
+	return ok;
+}
+
+static BOOL (*orig_bgst_cancel)(id, SEL, NSString *, NSError *__autoreleasing *);
+static BOOL
+hook_bgst_cancel(id self, SEL _cmd, NSString *identifier, NSError *__autoreleasing *error)
+{
+	if (g_is_photo_sync && identifier != nil) {
+		pthread_mutex_lock(&g_bgst_mu);
+		NSMutableDictionary *entry = g_bgst_tasks != nil ? g_bgst_tasks[identifier] : nil;
+		if (entry != nil) {
+			uint64_t gen = [entry[@"gen"] unsignedLongLongValue] + 1ULL;
+			entry[@"gen"] = @(gen);
+			entry[@"launched"] = @YES;
+		}
+		pthread_mutex_unlock(&g_bgst_mu);
+	}
+	BOOL (*fn)(id, SEL, NSString *, NSError *__autoreleasing *) =
+	    __atomic_load_n(&orig_bgst_cancel, __ATOMIC_ACQUIRE);
+	return fn != NULL ? fn(self, _cmd, identifier, error) : YES;
+}
+
+static BOOL
+hook_cpl_should_immediate_run(id self, SEL _cmd)
+{
+	(void)self;
+	(void)_cmd;
+	return YES;
+}
+
+static void
+install_bgst_photo_hooks(void)
+{
+	if (!g_is_photo_sync) {
+		return;
+	}
+	if (__atomic_load_n(&g_cpl_bgst_done, __ATOMIC_ACQUIRE) == 0) {
+		Class cplCls = objc_getClass("CPLBGSTBackgroundScheduler");
+		if (cplCls != Nil) {
+			int ccnt = 0;
+			if (class_respondsToSelector(cplCls, sel_registerName("shouldRequestImmediateRun"))) {
+				ccnt += rw_hook_method("CPLBGSTBackgroundScheduler", "shouldRequestImmediateRun",
+				    false, (IMP)hook_cpl_should_immediate_run, NULL) ? 1 : 0;
+			}
+			if (class_respondsToSelector(cplCls, sel_registerName("_shouldRequestImmediateRun"))) {
+				ccnt += rw_hook_method("CPLBGSTBackgroundScheduler", "_shouldRequestImmediateRun",
+				    false, (IMP)hook_cpl_should_immediate_run, NULL) ? 1 : 0;
+			}
+			__atomic_store_n(&g_cpl_bgst_done, 1, __ATOMIC_RELEASE);
+			if (ccnt > 0) {
+				rw_record_boot_hooks(RW_GRP_AA, ccnt);
+			}
+		}
+	}
+	if (__atomic_load_n(&g_bgst_sched_done, __ATOMIC_ACQUIRE) == 0 &&
+	    objc_getClass("BGSystemTaskScheduler") != Nil) {
+		int cnt = 0;
+		cnt += rw_hook_method("BGSystemTaskScheduler",
+		    "registerForTaskWithIdentifier:usingQueue:launchHandler:", false,
+		    (IMP)hook_bgst_register, (IMP *)&orig_bgst_register) ? 1 : 0;
+		cnt += rw_hook_method("BGSystemTaskScheduler",
+		    "submitTaskRequest:error:", false,
+		    (IMP)hook_bgst_submit, (IMP *)&orig_bgst_submit) ? 1 : 0;
+		cnt += rw_hook_method("BGSystemTaskScheduler",
+		    "updateTaskRequest:error:", false,
+		    (IMP)hook_bgst_update, (IMP *)&orig_bgst_update) ? 1 : 0;
+		cnt += rw_hook_method("BGSystemTaskScheduler",
+		    "cancelTaskRequestWithIdentifier:error:", false,
+		    (IMP)hook_bgst_cancel, (IMP *)&orig_bgst_cancel) ? 1 : 0;
+		if (cnt > 0) {
+			__atomic_store_n(&g_bgst_sched_done, 1, __ATOMIC_RELEASE);
+			rw_record_boot_hooks(RW_GRP_AA, cnt);
+		}
+	}
+}
+
+static volatile int g_photo_bgst_in_reg = 0;
+static void
+rw_photo_bgst_image_added(const struct mach_header *hdr, intptr_t slide)
+{
+	(void)hdr;
+	(void)slide;
+	if (!g_is_photo_sync || __atomic_load_n(&g_photo_bgst_in_reg, __ATOMIC_ACQUIRE) != 0) {
+		return;
+	}
+	if (__atomic_load_n(&g_cd_hooks_done, __ATOMIC_ACQUIRE) == 0) {
+		install_coreduet_context_hooks();
+	}
+	if (__atomic_load_n(&g_bgst_sched_done, __ATOMIC_ACQUIRE) == 0 ||
+	    __atomic_load_n(&g_cpl_bgst_done, __ATOMIC_ACQUIRE) == 0) {
+		install_bgst_photo_hooks();
+	}
+}
+
+static void
+rw_photo_bgst_register_add_image_if_needed(void)
+{
+	if (!g_is_photo_sync) {
+		return;
+	}
+	if (__atomic_load_n(&g_cd_hooks_done, __ATOMIC_ACQUIRE) != 0 &&
+	    __atomic_load_n(&g_bgst_sched_done, __ATOMIC_ACQUIRE) != 0 &&
+	    __atomic_load_n(&g_cpl_bgst_done, __ATOMIC_ACQUIRE) != 0) {
+		return;
+	}
+	__atomic_store_n(&g_photo_bgst_in_reg, 1, __ATOMIC_RELEASE);
+	_dyld_register_func_for_add_image(rw_photo_bgst_image_added);
+	__atomic_store_n(&g_photo_bgst_in_reg, 0, __ATOMIC_RELEASE);
+	install_coreduet_context_hooks();
+	install_bgst_photo_hooks();
+}
+
+/* ============================================================================
  * PART 5: installd FairPlay SINF compat & auto-decrypt trigger (from inject_fp26 Role 5)
  *   - -[MIExecutableBundle validateSinfWithError:]: ignores MIInstallerErrorDomain
  *     Code=120 (-42056) / Code=174 (-42057) when no hardware FairPlay silicon exists.
@@ -23045,8 +23767,18 @@ redwood_store26_init(void)
 	g_is_cloudd = rw_proc_is_cloudd_only(g_proc);
 	g_is_icloud_kc_only = rw_proc_is_icloud_kc_only(g_proc);
 	g_is_apsd = rw_proc_is_apsd_only(g_proc);
+	g_is_dasd = rw_proc_is_dasd(g_proc);
+	g_is_photo_sync = rw_proc_is_photo_sync(g_proc);
 	g_is_fp_diag_only = rw_fp_diag_proc_match(g_proc);
 	g_wants_vfx = rw_store_proc_wants_vfx(g_proc);
+	if (g_is_dasd) {
+		install_coreduet_context_hooks();
+		install_dasd_policy_hooks();
+		rw_dasd_register_add_image_if_needed();
+		rw_format_boot_hooks(hooks_buf, sizeof(hooks_buf));
+		rw_log("redwood_store[dasd]: loaded (coreduet+nq_policy=1 hooks=%s)\n", hooks_buf);
+		return;
+	}
 	if (g_is_fp_diag_only) {
 		if (g_is_icloud_kc_only) {
 			g_needs_kc_compat = true;
@@ -23098,14 +23830,18 @@ redwood_store26_init(void)
 		}
 		bool is_sbd = (strcmp(g_proc, "com.apple.sbd") == 0);
 		bool is_pcs_sync = (strcmp(g_proc, "ProtectedCloudKeySyncing") == 0 || is_sbd);
-		bool is_photo_sync = (strcmp(g_proc, "cloudphotod") == 0 ||
-		    strcmp(g_proc, "photolibraryd") == 0);
+		bool is_photo_sync = g_is_photo_sync;
 		if (g_is_cloudd) {
 			rw_install_nserror_diag_hooks();
 			install_cloudd_compat_hooks();
 			rw_cloudd_register_add_image_if_needed();
 		} else if (is_pcs_sync || is_photo_sync) {
 			rw_install_nserror_diag_hooks();
+			if (is_photo_sync) {
+				install_coreduet_context_hooks();
+				install_bgst_photo_hooks();
+				rw_photo_bgst_register_add_image_if_needed();
+			}
 			if (is_sbd) {
 				install_anisette_hooks();
 				if (objc_getClass("NSURLSession") != Nil) {
@@ -23201,6 +23937,9 @@ redwood_store26_init(void)
 	}
 	if (g_is_appleaccountd) {
 		rw_install_nserror_diag_hooks();
+	}
+	if (g_is_appleaccountd || strcmp(g_proc, "amsaccountsd") == 0) {
+		install_coreduet_context_hooks();
 	}
 	g_is_store_proc = g_is_appstore || g_is_accountsd || g_is_ams_ui_proc ||
 	    strcmp(g_proc, "appstored") == 0 ||

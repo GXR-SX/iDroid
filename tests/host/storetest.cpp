@@ -1046,6 +1046,61 @@ static void test_cfg_session_restore_ttl() {
         "Round-2 authed app always enters fallback");
 }
 
+static void test_dasd_coreduet_and_bgst_helpers() {
+  check(rw_proc_is_dasd("dasd"), "dasd process matched");
+  check(!rw_proc_is_dasd("cloudphotod"), "cloudphotod is not dasd");
+  check(!rw_proc_is_dasd(nullptr), "null is not dasd");
+
+  check(rw_proc_is_photo_sync("cloudphotod"), "cloudphotod is photo sync");
+  check(rw_proc_is_photo_sync("photolibraryd"), "photolibraryd is photo sync");
+  check(rw_proc_is_photo_sync("assetsd"), "assetsd is photo sync");
+  check(!rw_proc_is_photo_sync("dasd"), "dasd is not photo sync");
+
+  check(rw_cd_default_for_keypath("/device/system/isPluggedIn") == RW_CD_KEY_BOOL_TRUE,
+        "coreduet isPluggedIn defaults to true");
+  check(rw_cd_default_for_keypath("/device/system/batteryPercentage") == RW_CD_KEY_INT_100,
+        "coreduet batteryPercentage defaults to 100");
+  check(rw_cd_default_for_keypath("/device/call/inProgress") == RW_CD_KEY_BOOL_FALSE,
+        "coreduet call/inProgress defaults to false");
+  check(rw_cd_default_for_keypath("/device/app/photos/isBlocked") == RW_CD_KEY_BOOL_FALSE,
+        "coreduet app/photos/isBlocked defaults to false");
+  check(rw_cd_default_for_keypath("/device/app/photos/isUnBlocked") == RW_CD_KEY_BOOL_TRUE,
+        "coreduet app/photos/isUnBlocked defaults to true");
+  check(rw_cd_default_for_keypath("/device/app/photos/budgetOverride") == RW_CD_KEY_BOOL_TRUE,
+        "coreduet app/photos/budgetOverride defaults to true");
+  check(rw_cd_default_for_keypath("/device/unknown/key") == RW_CD_KEY_NONE,
+        "coreduet unknown key returns NONE");
+  check(rw_cd_default_for_keypath(nullptr) == RW_CD_KEY_NONE,
+        "coreduet null key returns NONE");
+
+  check(rw_das_nq_response_is_missing_telemetry_mnp(
+            "{MNP, 0.00, [{[wifiQuality]: Required:50.00, Observed:0.00},"
+            "{[cellQuality]: Required:50.00, Observed:0.00},{activityTransferSize == 5120}]}"),
+        "dasd NQ MNP with Observed:0.00 detected");
+  check(!rw_das_nq_response_is_missing_telemetry_mnp(
+            "{CP, 1.00, [{[wifiQuality]: Required:50.00, Observed:80.00}]}"),
+        "dasd NQ CP response not flagged");
+  check(!rw_das_nq_response_is_missing_telemetry_mnp(
+            "{MNP, 0.00, [{[wifiQuality]: Required:50.00, Observed:25.00}]}"),
+        "dasd NQ MNP with non-zero observed quality not flagged");
+
+  check(rw_das_activity_bypass_nq("com.apple.cloudphotod.sync.discretionary"),
+        "dasd NQ bypasses cloudphotod activity");
+  check(rw_das_activity_bypass_nq("com.apple.appleaccountd.sync"),
+        "dasd NQ bypasses appleaccountd activity");
+  check(rw_das_activity_bypass_nq("com.apple.amsaccountsd.bag"),
+        "dasd NQ bypasses amsaccountsd activity");
+  check(!rw_das_activity_bypass_nq("com.apple.unrelated.task"),
+        "dasd NQ does not bypass unrelated activity");
+
+  check(rw_bgst_is_photo_sync_id("com.apple.cloudphotod.sync.discretionary"),
+        "BGST matches cloudphotod discretionary task");
+  check(rw_bgst_is_photo_sync_id("com.apple.photos.asset.sync"),
+        "BGST matches com.apple.photos task");
+  check(!rw_bgst_is_photo_sync_id("com.apple.backupd.sync"),
+        "BGST ignores non-photo task");
+}
+
 int main() {
   test_register_success_cooldown();
   test_storefront_sync();
@@ -1063,6 +1118,7 @@ int main() {
   test_utf8_sanitizer_clean_headers_and_cfg_cs0();
   test_bag_payload_extraction_and_urls();
   test_cfg_session_restore_ttl();
+  test_dasd_coreduet_and_bgst_helpers();
   if (failures) {
     fprintf(stderr, "storetest: %d failed\n", failures);
     return 1;
