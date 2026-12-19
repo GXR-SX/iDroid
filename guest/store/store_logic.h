@@ -1876,7 +1876,14 @@ rw_das_boot_time_should_override(const char *desc, const char *ident)
 	       strstr(ident, "com.apple.fileproviderd.throttling-retry") != NULL ||
 	       strstr(ident, "com.apple.fileproviderd.background-download") != NULL ||
 	       strstr(ident, "com.apple.fileproviderd.background-upload") != NULL ||
-	       strstr(ident, "com.apple.fileproviderd.auto-resume") != NULL;
+	       strstr(ident, "com.apple.fileproviderd.auto-resume") != NULL ||
+	       strstr(ident, "ckdiscretionaryd.com.apple.bird") != NULL;
+}
+
+static inline bool
+rw_cfg_http_should_retry(long status)
+{
+	return status == 0L || status == 502L || status == 503L || status == 504L;
 }
 
 static inline bool

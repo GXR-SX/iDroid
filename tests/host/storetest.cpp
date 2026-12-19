@@ -1150,6 +1150,10 @@ static void test_dasd_coreduet_and_bgst_helpers() {
             "{MNP, 0.00, [{[Minimum seconds after boot]: Required:120.00, Observed:69.96},]}",
             "com.apple.fileproviderd.throttling-retry"),
         "dasd overrides boot-time delay for fileproviderd throttling-retry");
+  check(rw_das_boot_time_should_override(
+            "{MNP, 0.00, [{[Minimum seconds after boot]: Required:120.00, Observed:70.81},]}",
+            "ckdiscretionaryd.com.apple.bird.21EFDB12F5F3A781"),
+        "dasd overrides boot-time delay for ckdiscretionaryd bird activity");
   check(!rw_das_boot_time_should_override(
             "{MNP, 0.00, [{[Minimum seconds after boot]: Required:300.00, Observed:69.01},]}",
             "com.apple.bird.analytics-report"),
@@ -1158,6 +1162,16 @@ static void test_dasd_coreduet_and_bgst_helpers() {
             "{MNP, 0.00, [{[Minimum seconds after boot]: Required:300.00, Observed:69.05},]}",
             "com.apple.bird.stage.gc"),
         "dasd preserves boot-time delay for bird stage gc");
+  check(rw_cfg_http_should_retry(0L), "cfg retry on http=0");
+  check(rw_cfg_http_should_retry(502L), "cfg retry on http=502");
+  check(rw_cfg_http_should_retry(503L), "cfg retry on http=503");
+  check(rw_cfg_http_should_retry(504L), "cfg retry on http=504");
+  check(!rw_cfg_http_should_retry(200L), "cfg no retry on http=200");
+  check(!rw_cfg_http_should_retry(400L), "cfg no retry on http=400");
+  check(!rw_cfg_http_should_retry(401L), "cfg no retry on http=401");
+  check(!rw_cfg_http_should_retry(403L), "cfg no retry on http=403");
+  check(!rw_cfg_http_should_retry(404L), "cfg no retry on http=404");
+  check(!rw_cfg_http_should_retry(500L), "cfg no retry on http=500");
 
   check(rw_das_activity_bypass_nq("com.apple.cloudphotod.sync.discretionary"),
         "dasd NQ bypasses cloudphotod activity");

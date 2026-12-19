@@ -1222,7 +1222,7 @@ https_apple_ex3(NSString *method, NSString *urlStr, NSDictionary *hdrs, NSData *
 		if (oneSess != nil) {
 			[oneSess invalidateAndCancel];
 		}
-		fprintf(stderr, "[redwood_anisetted] HTTPS %s %s %s\n",
+		rw_ani_diag_log("[redwood_anisetted] HTTPS %s %s %s\n",
 		    method.UTF8String, host.UTF8String, g_stop ? "cancelled" : "timed out");
 		return nil;
 	}
@@ -1230,8 +1230,10 @@ https_apple_ex3(NSString *method, NSString *urlStr, NSDictionary *hdrs, NSData *
 		[oneSess finishTasksAndInvalidate];
 	}
 	if (outErr != nil && outStatus == 0) {
-		fprintf(stderr, "[redwood_anisetted] HTTPS %s %s error: %s\n",
-		    method.UTF8String, host.UTF8String, outErr.localizedDescription.UTF8String);
+		rw_ani_diag_log("[redwood_anisetted] HTTPS %s %s error: %s:%ld %s\n",
+		    method.UTF8String, host.UTF8String,
+		    outErr.domain.UTF8String ?: "none", (long)outErr.code,
+		    outErr.localizedDescription.UTF8String ?: "");
 		return nil;
 	}
 	if (statusOut) *statusOut = outStatus;
@@ -3025,18 +3027,30 @@ struct AnisetteState {
 
 			if (!sap) {
 				long stCert = 0L;
-				NSData *certPlistData = https_apple_ex2(@"GET", rw_safe_nsstr(sap_cert_url.c_str(), @""),
-				    commonHdrs, nil, &stCert, NULL, true);
 				NSData *certBytes = nil;
-				if (stCert == 200L && certPlistData.length > 0u) {
-					NSDictionary *cpl = decode_store_dict_payload(certPlistData);
-					id cv = cpl[@"sign-sap-setup-cert"];
-					if ([cv isKindOfClass:[NSData class]]) {
-						certBytes = (NSData *)cv;
+				for (int att = 0; att < 3 && !g_stop; att++) {
+					if (att > 0) {
+						rw_ani_diag_log("[redwood_anisetted] cfg_auth sap cert retry att=%d prev_http=%ld\n",
+						    att, stCert);
+						usleep((useconds_t)(250000 * att));
+						if (g_stop) break;
+					}
+					stCert = 0L;
+					NSData *certPlistData = https_apple_ex3(@"GET", rw_safe_nsstr(sap_cert_url.c_str(), @""),
+					    commonHdrs, nil, &stCert, NULL, true, (att > 0));
+					if (stCert == 200L && certPlistData.length > 0u) {
+						NSDictionary *cpl = decode_store_dict_payload(certPlistData);
+						id cv = cpl[@"sign-sap-setup-cert"];
+						if ([cv isKindOfClass:[NSData class]]) {
+							certBytes = (NSData *)cv;
+						}
+					}
+					if (certBytes.length > 0u || !rw_cfg_http_should_retry(stCert)) {
+						break;
 					}
 				}
 				if (!certBytes.length) {
-					fprintf(stderr, "[redwood_anisetted] cfg_auth sap cert failed http=%ld\n", stCert);
+					rw_ani_diag_log("[redwood_anisetted] cfg_auth sap cert failed http=%ld\n", stCert);
 					char obuf[48];
 					snprintf(obuf, sizeof(obuf), "sap_cert_http_%ld", stCert);
 					pthread_mutex_lock(&mu);
@@ -3061,18 +3075,30 @@ struct AnisetteState {
 					NSMutableDictionary *setupHdrs = [commonHdrs mutableCopy];
 					setupHdrs[@"Content-Type"] = @"application/x-plist";
 					long stSetup = 0L;
-					NSData *setupResp = https_apple_ex(@"POST", rw_safe_nsstr(sap_setup_url.c_str(), @""),
-					    setupHdrs, sapReqPlist, &stSetup, NULL);
 					NSData *replyBuf = nil;
-					if (stSetup == 200L && setupResp.length > 0u) {
-						NSDictionary *spl = decode_store_dict_payload(setupResp);
-						id rv = spl[@"sign-sap-setup-buffer"];
-						if ([rv isKindOfClass:[NSData class]]) {
-							replyBuf = (NSData *)rv;
+					for (int att = 0; att < 3 && !g_stop; att++) {
+						if (att > 0) {
+							rw_ani_diag_log("[redwood_anisetted] cfg_auth sap setup retry att=%d prev_http=%ld\n",
+							    att, stSetup);
+							usleep((useconds_t)(250000 * att));
+							if (g_stop) break;
+						}
+						stSetup = 0L;
+						NSData *setupResp = https_apple_ex3(@"POST", rw_safe_nsstr(sap_setup_url.c_str(), @""),
+						    setupHdrs, sapReqPlist, &stSetup, NULL, false, (att > 0));
+						if (stSetup == 200L && setupResp.length > 0u) {
+							NSDictionary *spl = decode_store_dict_payload(setupResp);
+							id rv = spl[@"sign-sap-setup-buffer"];
+							if ([rv isKindOfClass:[NSData class]]) {
+								replyBuf = (NSData *)rv;
+							}
+						}
+						if (replyBuf.length > 0u || !rw_cfg_http_should_retry(stSetup)) {
+							break;
 						}
 					}
 					if (!replyBuf.length) {
-						fprintf(stderr, "[redwood_anisetted] cfg_auth sap setup failed http=%ld\n", stSetup);
+						rw_ani_diag_log("[redwood_anisetted] cfg_auth sap setup failed http=%ld\n", stSetup);
 						char obuf[48];
 						snprintf(obuf, sizeof(obuf), "sap_setup_http_%ld", stSetup);
 						pthread_mutex_lock(&mu);
@@ -3085,7 +3111,7 @@ struct AnisetteState {
 					}
 					sap->finish(apple_auth::ByteView((const uint8_t *)replyBuf.bytes, replyBuf.length));
 				} catch (const std::exception &e) {
-					fprintf(stderr, "[redwood_anisetted] cfg_auth sap exception: %s\n", e.what());
+					rw_ani_diag_log("[redwood_anisetted] cfg_auth sap exception: %s\n", e.what());
 					pthread_mutex_lock(&mu);
 					cfg_pending_2fa.wipe();
 					cfg_last_outcome = "sap_exc";
