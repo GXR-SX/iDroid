@@ -1098,6 +1098,8 @@ rw_apple_no_redir_session(void)
 	return sess;
 }
 
+static void __attribute__((format(printf, 1, 2))) rw_ani_diag_log(const char *fmt, ...);
+
 static NSData *
 https_apple_ex3(NSString *method, NSString *urlStr, NSDictionary *hdrs, NSData *body,
     long *statusOut, NSDictionary *__autoreleasing *respHdrsOut, bool allow_mzstatic,
