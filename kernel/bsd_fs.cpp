@@ -919,23 +919,31 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
   bool sealed_sys = strcmp(mnt.on, "/") == 0 && d::is_macos_sealed_guest_path(guest_path);
   if (sealed_sys) mnt.flags |= 0x1u | 0x40000000u;  // MNT_RDONLY | MNT_SNAPSHOT
   uint32_t flags = 0, document = 0;
-  const bool need_size = !is_dir && ((rf & (0x2u | 0x200u)) || (rc & 0x80000u));
+  const bool need_size = !is_dir && ((rf & (0x2u | 0x4u | 0x200u | 0x400u)) || (rk & 0x8u) || (rc & 0x80000u));
   if (d::g_macos_ssv && (rc & 0x100000)) {
     AttrHold hold(st);
     if (int e = document_flags(fd, &flags, &document)) return Sys::fail(e);
     if (((rc & 0x40000) || need_size) && (S_ISREG(st.st_mode) || is_dir)) {
       int64_t logical_size = st.st_size;
+      int64_t alloc_blocks = st.st_blocks;
       d::apply_dataless_stat(fd >= 0 ? nullptr : host_path, fd, !nofollow, !is_dir, &flags,
-                             need_size ? &logical_size : nullptr);
-      if (need_size) st.st_size = static_cast<off_t>(logical_size);
+                             need_size ? &logical_size : nullptr, need_size ? &alloc_blocks : nullptr);
+      if (need_size) {
+        st.st_size = static_cast<off_t>(logical_size);
+        st.st_blocks = static_cast<blkcnt_t>(alloc_blocks);
+      }
     }
   } else if ((rc & 0x40000) || need_size) {
     d::read_guest_flags(fd >= 0 ? nullptr : host_path, fd, !nofollow, &flags, nullptr);
     if (S_ISREG(st.st_mode) || is_dir) {
       int64_t logical_size = st.st_size;
+      int64_t alloc_blocks = st.st_blocks;
       d::apply_dataless_stat(fd >= 0 ? nullptr : host_path, fd, !nofollow, !is_dir, &flags,
-                             need_size ? &logical_size : nullptr);
-      if (need_size) st.st_size = static_cast<off_t>(logical_size);
+                             need_size ? &logical_size : nullptr, need_size ? &alloc_blocks : nullptr);
+      if (need_size) {
+        st.st_size = static_cast<off_t>(logical_size);
+        st.st_blocks = static_cast<blkcnt_t>(alloc_blocks);
+      }
     }
   }
   // Translate the root ID only after taking locks on the real inode.
@@ -3769,6 +3777,7 @@ Sys fsctl_call(int n, const uint64_t* a) {
     }
     case 0xc0284a20u: {  // APFSIOC_GET_DIR_STATS
       if (int e = check_buf(40)) return Sys::fail(e);
+      if (!S_ISDIR(st.st_mode)) return Sys::fail(d::ENOTDIR_);
       struct DirStats {
         uint64_t num_children;
         uint64_t total_size;
@@ -3776,26 +3785,24 @@ Sys fsctl_call(int n, const uint64_t* a) {
         uint64_t gen_count;
         uint64_t reserved;
       } ds{};
-      if (S_ISDIR(st.st_mode)) {
-        char proc[32];
-        const char* dir_path = hp;
-        if (fd >= 0) {
-          snprintf(proc, sizeof proc, "/proc/self/fd/%d", fd);
-          dir_path = proc;
-        }
-        if (DIR* dd = dir_path[0] ? opendir(dir_path) : nullptr) {
-          int dfd = dirfd(dd);
-          while (dirent* e = readdir(dd)) {
-            if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
-            ++ds.num_children;
-            struct stat est{};
-            if (fstatat(dfd, e->d_name, &est, AT_SYMLINK_NOFOLLOW) == 0 && S_ISREG(est.st_mode))
-              ds.total_size += static_cast<uint64_t>(est.st_size);
-          }
-          closedir(dd);
-        }
-        ds.gen_count = 1;
+      char proc[32];
+      const char* dir_path = hp;
+      if (fd >= 0) {
+        snprintf(proc, sizeof proc, "/proc/self/fd/%d", fd);
+        dir_path = proc;
       }
+      if (DIR* dd = dir_path[0] ? opendir(dir_path) : nullptr) {
+        int dfd = dirfd(dd);
+        while (dirent* e = readdir(dd)) {
+          if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+          ++ds.num_children;
+          struct stat est{};
+          if (fstatat(dfd, e->d_name, &est, AT_SYMLINK_NOFOLLOW) == 0 && S_ISREG(est.st_mode))
+            ds.total_size += static_cast<uint64_t>(est.st_size);
+        }
+        closedir(dd);
+      }
+      ds.gen_count = 1;
       memcpy(gp<uint8_t>(data), &ds, sizeof ds);
       return Sys::ok();
     }

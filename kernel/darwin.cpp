@@ -354,15 +354,17 @@ int validate_dataless_cmpfs_hdr(const uint8_t* buf, size_t len) {
 }
 
 void apply_dataless_stat(const char* host_path, int fd, bool follow, bool is_reg,
-                         uint32_t* flags, int64_t* logical_size) {
+                         uint32_t* flags, int64_t* logical_size, int64_t* alloc_blocks) {
   if (!flags || (*flags & UF_COMPRESSED_) == 0u) return;
   uint32_t cmp_type = 0;
   uint64_t uncomp_size = 0;
   if (!read_dataless_decmpfs_hdr(host_path, fd, follow, &cmp_type, &uncomp_size)) return;
   *flags |= SF_DATALESS_;
-  if (logical_size && is_reg && cmp_type == kDecmpfsDatalessType &&
-      uncomp_size <= static_cast<uint64_t>(INT64_MAX)) {
-    *logical_size = static_cast<int64_t>(uncomp_size);
+  if (is_reg && cmp_type == kDecmpfsDatalessType) {
+    if (logical_size && uncomp_size <= static_cast<uint64_t>(INT64_MAX)) {
+      *logical_size = static_cast<int64_t>(uncomp_size);
+    }
+    if (alloc_blocks) *alloc_blocks = 0;
   }
 }
 

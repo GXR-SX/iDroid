@@ -160,9 +160,9 @@ inline constexpr size_t kDecmpfsMaxSize = 3802;                  // 0xeda (DECMP
 int validate_dataless_cmpfs_hdr(const uint8_t* buf, size_t len);
 // When flags contains UF_COMPRESSED_ and a valid dataless com.apple.decmpfs attribute is present,
 // synthesizes SF_DATALESS_ into *flags and (for regular type 0x80000001 files) writes the logical
-// uncompressed size into *logical_size.
+// uncompressed size into *logical_size and zeroes *alloc_blocks.
 void apply_dataless_stat(const char* host_path, int fd, bool follow, bool is_reg,
-                         uint32_t* flags, int64_t* logical_size = nullptr);
+                         uint32_t* flags, int64_t* logical_size = nullptr, int64_t* alloc_blocks = nullptr);
 // True when com.apple.decmpfs should be hidden unless XATTR_SHOWCOMPRESSION is requested.
 bool is_decmpfs_hidden(const char* host_path, int fd, bool follow = true);
 int set_guest_flags(const char* host_path, int fd, uint32_t flags, bool follow = true);

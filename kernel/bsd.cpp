@@ -1054,10 +1054,12 @@ Sys do_stat(const char* host_path, bool follow, uint64_t out, const struct stat*
   uint32_t flags = 0;
   d::read_guest_flags(host_path, -1, follow, &flags, nullptr);
   int64_t logical_size = st.st_size;
+  int64_t alloc_blocks = st.st_blocks;
   if (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode))
-    d::apply_dataless_stat(host_path, -1, follow, S_ISREG(st.st_mode), &flags, &logical_size);
+    d::apply_dataless_stat(host_path, -1, follow, S_ISREG(st.st_mode), &flags, &logical_size, &alloc_blocks);
   gp<d::stat64_>(out)->flags = flags;
   gp<d::stat64_>(out)->size = logical_size;
+  gp<d::stat64_>(out)->blocks = alloc_blocks;
   if (int64_t sec, nsec; (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode)) &&
                          d::get_guest_crtime(host_path, -1, follow, &sec, &nsec))
     gp<d::stat64_>(out)->birthtime = {sec, nsec};
@@ -3038,10 +3040,12 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       uint32_t flags = 0;
       d::read_guest_flags(hp, fd, true, &flags, nullptr);
       int64_t logical_size = st.st_size;
+      int64_t alloc_blocks = st.st_blocks;
       if (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode))
-        d::apply_dataless_stat(hp, fd, true, S_ISREG(st.st_mode), &flags, &logical_size);
+        d::apply_dataless_stat(hp, fd, true, S_ISREG(st.st_mode), &flags, &logical_size, &alloc_blocks);
       gp<d::stat64_>(a[1])->flags = flags;
       gp<d::stat64_>(a[1])->size = logical_size;
+      gp<d::stat64_>(a[1])->blocks = alloc_blocks;
       // Only regular files and directories keep a creation time (darwin.h set_guest_crtime):
       // nothing is looked up for a pipe's, a socket's or a terminal's.
       if (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode)) {
