@@ -165,6 +165,8 @@ void apply_dataless_stat(const char* host_path, int fd, bool follow, bool is_reg
                          uint32_t* flags, int64_t* logical_size = nullptr, int64_t* alloc_blocks = nullptr);
 // True when com.apple.decmpfs should be hidden unless XATTR_SHOWCOMPRESSION is requested.
 bool is_decmpfs_hidden(const char* host_path, int fd, bool follow = true);
+// Clears UF_COMPRESSED_ and removes user.com.apple.decmpfs on a regular file after truncation.
+void clear_dataless_on_truncate(const char* host_path, int fd, bool follow = true);
 int set_guest_flags(const char* host_path, int fd, uint32_t flags, bool follow = true);
 // The caller holds the inode stripe for the whole comparison and update.
 int compare_guest_flags(const char* file, uint32_t uid, uint32_t owner, uint32_t expected,

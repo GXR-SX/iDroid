@@ -980,6 +980,7 @@ Sys do_open(ThreadHost* th, int64_t dirfd, uint64_t p, int dflags, int mode) {
       return Sys::fail(d::err(error));
     }
   }
+  if (fd >= 0 && (lflags & O_TRUNC)) d::clear_dataless_on_truncate(nullptr, fd, true);
   if (fd >= 0 && narrow && creating) d::set_guest_mode(nullptr, fd, want);
   if (fd >= 0 && creating) d::set_owner(host_path, fd, proc::cred().euid, proc::cred().egid, true, true);
   ILOG(kPath, "open %s -> %d", host_path, fd);
@@ -2440,7 +2441,11 @@ int spawn_open(const char* name, int flags, unsigned mode) {
 
 Sys checked_truncate(const char* name, int64_t length) {
   const auto& cr = proc::cred();
-  if (!cr.euid) return host(truncate(name, length));
+  if (!cr.euid) {
+    int r = truncate(name, length);
+    if (r == 0) d::clear_dataless_on_truncate(name, -1, true);
+    return host(r);
+  }
   Hold hold(g_open_lock);
   struct Request {
     const char* path;
@@ -2461,7 +2466,10 @@ Sys checked_truncate(const char* name, int64_t length) {
     path::format_proc_self_fd(link, sizeof link, path);
     shm::Hold mode_guard(*g_open_mode_lock);
     int error = write_denied(link, -1, r.uid, r.gid);
-    if (!error && truncate(link, r.length)) error = errno;
+    if (!error) {
+      if (truncate(link, r.length)) error = errno;
+      else d::clear_dataless_on_truncate(link, -1, true);
+    }
     close(path);
     return error;
   };
@@ -4135,6 +4143,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         close(fd);
         return Sys::fail(d::err(e2));
       }
+      if (destructive & O_TRUNC) d::clear_dataless_on_truncate(nullptr, fd, true);
       if (destructive & O_APPEND) fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_APPEND);
       return Sys::ok(static_cast<uint64_t>(fd));
     }
@@ -4153,7 +4162,8 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       char cached[path::kMax], local[path::kMax];
       // APFS object 2 names the mount itself. Don't walk its contents.
       const char* known = a[3] == 2 ? mount_point(dev) : loader::known_path(fsid[0], a[3]);
-      if (!known && lookup_inode_path(dev, a[3], cached, sizeof cached)) {
+      bool have_cached = false;
+      if (!known && (have_cached = lookup_inode_path(dev, a[3], cached, sizeof cached))) {
         if (matches_live(cached)) {
           known = cached;
         } else if (lookup_local_inode_path(dev, a[3], local, sizeof local) &&
@@ -4166,7 +4176,9 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       // Foundation asks for a path by inode before replacing a file in place, and the answer
       // decides whether the replacement happens at all.
       char walked[path::kMax];
-      if (!known && find_inode_path(static_cast<int32_t>(fsid[0]), a[3], walked, sizeof walked)) {
+      if (!known &&
+          find_inode_path(static_cast<int32_t>(fsid[0]), a[3], walked, sizeof walked,
+                          have_cached ? cached : nullptr)) {
         known = walked;
       }
       if (!known) {

@@ -836,6 +836,7 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
   ILOG(kTrap, "  getattrlist %s common %#x vol %#x dir %#x file %#x fork %#x opts %#llx size %llu", guest_path, common,
        vol, dir, file, fork, (unsigned long long)options, (unsigned long long)size);
   const bool nofollow = !dir_only && (options & (kFsoptNoFollow | kFsoptNoFollowAny)) != 0;
+  const bool by_fd = fd >= 0;
   // A name can be replaced between stat and the document ID query. Pin
   // the same inode for both, including no-follow bulk directory entries.
   struct Pin {
@@ -920,9 +921,13 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
   if (sealed_sys) mnt.flags |= 0x1u | 0x40000000u;  // MNT_RDONLY | MNT_SNAPSHOT
   uint32_t flags = 0, document = 0;
   const bool need_size = !is_dir && ((rf & (0x2u | 0x4u | 0x200u | 0x400u)) || (rk & 0x8u) || (rc & 0x80000u));
-  if (d::g_macos_ssv && (rc & 0x100000)) {
+  if (rc & 0x100000) {
     AttrHold hold(st);
-    if (int e = document_flags(fd, &flags, &document)) return Sys::fail(e);
+    if (d::g_macos_ssv) {
+      if (int e = document_flags(fd, &flags, &document)) return Sys::fail(e);
+    } else {
+      d::read_guest_flags(fd >= 0 ? nullptr : host_path, fd, !nofollow, &flags, &document);
+    }
     if (((rc & 0x40000) || need_size) && (S_ISREG(st.st_mode) || is_dir)) {
       int64_t logical_size = st.st_size;
       int64_t alloc_blocks = st.st_blocks;
@@ -950,7 +955,7 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
   bool vol_root = strcmp(guest_path, mnt.on) == 0 || (!guest_path[0] && !mnt.on[1]);
   if (vol_root)
     st.st_ino = 2;
-  else
+  else if (st.st_nlink != 0 && !(by_fd && S_ISLNK(st.st_mode)))
     record_inode_path(devid, st.st_ino, guest_path, listed);
   uint64_t parent_ino = vol_root ? 1 : 2;
   if (!vol_root && (rc & (0x80u | 0x4000000u))) {
@@ -1016,8 +1021,11 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
         break;
       }
       case 0x100000:
-        dbg_docid = d::g_macos_ssv ? document
-                                   : d::get_guest_docid(fd >= 0 ? nullptr : host_path, fd, st.st_ino, !nofollow);
+        dbg_docid = document;
+        if (!d::g_macos_ssv && !dbg_docid && (flags & d::UF_TRACKED_)) {
+          uint32_t id = static_cast<uint32_t>(st.st_ino ^ (st.st_ino >> 32));
+          dbg_docid = id ? id : 1u;
+        }
         o.put32(dbg_docid);
         break;
       case 0x200000: o.put32(7); break;  // user access: R|W|X
@@ -1037,7 +1045,11 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
   }
   if (rv) {
     struct statfs hs{};
-    statfs(host_path, &hs);
+    if (fd >= 0) {
+      if (fstatfs(fd, &hs) != 0 && errno == EBADF) statfs(host_path, &hs);
+    } else {
+      statfs(host_path, &hs);
+    }
     uint64_t total = hs.f_blocks * hs.f_bsize, freeb = hs.f_bfree * hs.f_bsize, avail = hs.f_bavail * hs.f_bsize;
     if (!d::g_macos_ssv && strcmp(mnt.on, "/") == 0) {
       freeb = total;
@@ -1115,7 +1127,13 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
         case 0x1: o.put32(static_cast<uint32_t>(st.st_nlink)); break;
         case 0x2: {
           uint32_t n = 0;
-          if (DIR* dd = opendir(host_path)) {
+          char proc[32];
+          const char* dpath = host_path;
+          if (fd >= 0) {
+            path::format_proc_self_fd(proc, sizeof proc, fd);
+            dpath = proc;
+          }
+          if (DIR* dd = opendir(dpath)) {
             while (dirent* e = readdir(dd))
               if (strcmp(e->d_name, ".") && strcmp(e->d_name, "..")) ++n;
             closedir(dd);
@@ -1316,12 +1334,35 @@ Sys unlink_file(const char* name) {
   return host(path::unlink_file(name));
 }
 
+namespace {
+inline bool trace_wharf_path(const char* p) {
+  return p && (strstr(p, "wharf/") || strstr(p, "1383556"));
+}
+
+[[gnu::noinline]] void update_ino_cache_after_rename(const char* from, const char* to, unsigned flags) {
+  auto refresh = [](const char* host_path) {
+    char guest[path::kMax];
+    if (!path::strip_root(host_path, guest)) return;
+    struct stat st{};
+    if (lstat(host_path, &st) != 0) return;
+    int32_t dev = volume_dev(host_path);
+    if (dev >= 0) record_inode_path(dev, st.st_ino, guest);
+  };
+  refresh(to);
+  if (flags & 2u) refresh(from);  // RENAME_EXCHANGE
+}
+}  // namespace
+
 // A document ID follows an ordinary move. A safe save instead replaces
 // the contents behind an existing name: NSData uses rename, NSFileVersion
 // swaps a temporary file with the document. Keep the ID at that name.
 Sys rename_files(const char* from, const char* to, unsigned flags) {
   auto perform = [&] {
-    return host(flags ? syscall(SYS_renameat2, AT_FDCWD, from, AT_FDCWD, to, flags) : rename(from, to));
+    Sys r = host(flags ? syscall(SYS_renameat2, AT_FDCWD, from, AT_FDCWD, to, flags) : rename(from, to));
+    if (!r.err) update_ino_cache_after_rename(from, to, flags);
+    if (trace_wharf_path(from) || trace_wharf_path(to))
+      ILOG(kTrap, "  wharf rename %s -> %s flags %#x err %d", from, to, flags, r.err);
+    return r;
   };
   const bool swap = flags & 2u;  // RENAME_EXCHANGE
   if (!d::g_macos_ssv) return perform();
@@ -2376,6 +2417,7 @@ bool find_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap, const ch
   static const char* const kPriorityRoots[] = {
       "/private/var/mobile/Containers/Shared/AppGroup",
       "/private/var/mobile/Containers/Data/Application",
+      "/private/var/mobile/Library/Mobile Documents",
   };
   constexpr int kPriorityDepth = 3;
   constexpr int kPriorityBudget = 2048;
@@ -2702,6 +2744,8 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       *out = rmd ? host(rmdir(hp)) : unlink_file(hp);
       // A directory is not unlinked: XNU says EPERM of it, where Linux says EISDIR.
       if (!rmd && out->err == d::EISDIR_) *out = Sys::fail(d::EPERM_);
+      if (trace_wharf_path(hp))
+        ILOG(kTrap, "  wharf %s %s err %d", rmd ? "rmdir" : (n == B_delete ? "delete" : "unlink"), hp, out->err);
       return true;
     }
     case B_rename: case B_renameat: case B_renameatx_np: {
@@ -2889,16 +2933,24 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       if (d::is_read_only_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
       *out = checked_truncate(hp, static_cast<off_t>(a[1]));
       return true;
-    case B_ftruncate:
-      if (d::is_read_only_fd(static_cast<int>(a[0]))) { *out = Sys::fail(d::EROFS_); return true; }
-      if (is_log_file(static_cast<int>(a[0]))) {
-        logf("ikernel: pid %d (%s) truncates the kernel log (fd %d): refused", proc::self_pid(), g_exe_path,
-             static_cast<int>(a[0]));
+    case B_ftruncate: {
+      int fd = static_cast<int>(a[0]);
+      if (d::is_read_only_fd(fd)) { *out = Sys::fail(d::EROFS_); return true; }
+      if (is_log_file(fd)) {
+        logf("ikernel: pid %d (%s) truncates the kernel log (fd %d): refused", proc::self_pid(), g_exe_path, fd);
         *out = Sys::ok();
         return true;
       }
-      *out = host(ftruncate(static_cast<int>(a[0]), static_cast<off_t>(a[1])));
+      *out = host(ftruncate(fd, static_cast<off_t>(a[1])));
+      if (!out->err) {
+        struct stat st{};
+        if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
+          AttrHold hold(st);
+          d::clear_dataless_on_truncate(nullptr, fd, true);
+        }
+      }
       return true;
+    }
     // Same strategy as F_FULLFSYNC / F_BARRIERFSYNC in do_fcntl: keep SQLite and app
     // installs from stalling on host block-device flushes during boot.
     // A descriptor that is no file's (a pipe, a socket) has nothing to write out: EINVAL.
@@ -3681,7 +3733,11 @@ Sys unset_dataless_cmpfs_attrs(const char* hp, int fd, const struct stat& st, bo
   }
   int r = fd >= 0 ? fs_fd_removexattr(fd, d::kDecmpfsAttr)
                   : (follow ? removexattr(hp, d::kDecmpfsAttr) : lremovexattr(hp, d::kDecmpfsAttr));
-  if (r != 0 && errno != ENODATA && errno != ENOENT) return Sys::fail(d::err(errno));
+  int rm_err = r != 0 ? errno : 0;
+  if (trace_wharf_path(hp))
+    ILOG(kTrap, "  wharf decmpfs unset %s ino %llu cur_fl %#x rm_err %d", hp,
+         (unsigned long long)cur_st.st_ino, cur, rm_err);
+  if (rm_err != 0 && rm_err != ENODATA && rm_err != ENOENT) return Sys::fail(d::err(rm_err));
   return Sys::ok();
 }
 

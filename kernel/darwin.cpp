@@ -374,6 +374,21 @@ bool is_decmpfs_hidden(const char* host_path, int fd, bool follow) {
   return (flags & UF_COMPRESSED_) != 0u;
 }
 
+void clear_dataless_on_truncate(const char* host_path, int fd, bool follow) {
+  if (fd < 0 && !host_path) return;
+  if (fd >= 0 ? is_read_only_fd(fd) : is_read_only_host_path(host_path)) return;
+  struct ::stat st{};
+  int sr = fd >= 0 ? fstat(fd, &st) : (follow ? ::stat(host_path, &st) : lstat(host_path, &st));
+  if (sr != 0 || !S_ISREG(st.st_mode)) return;
+  uint32_t cur = 0;
+  if (read_guest_flags(fd >= 0 ? nullptr : host_path, fd, follow, &cur, nullptr) != 0) return;
+  if (!(cur & UF_COMPRESSED_)) return;
+  if (set_guest_flags(fd >= 0 ? nullptr : host_path, fd, cur & ~UF_COMPRESSED_, follow) != 0) return;
+  int r = fd >= 0 ? fd_removexattr(fd, kDecmpfsAttr)
+                  : (follow ? removexattr(host_path, kDecmpfsAttr) : lremovexattr(host_path, kDecmpfsAttr));
+  if (r != 0 && errno != ENODATA && errno != ENOENT) (void)r;
+}
+
 int compare_guest_flags(const char* file, uint32_t uid, uint32_t owner, uint32_t expected,
                         uint32_t desired, uint32_t* actual) {
   if (int e = read_guest_flags(file, -1, true, actual, nullptr)) return e;
@@ -629,12 +644,12 @@ int read_guest_flags(const char* host_path, int fd, bool follow, uint32_t* flags
   if (n < 0) return errno == ENODATA ? 0 : err(errno);
   if (n == sizeof(uint32_t)) {
     *flags = record.before.flags;
-    // Legacy Data trees can have a separate ID, or only UF_TRACKED.
-    if (!document || !g_macos_ssv || !(*flags & UF_TRACKED_)) return 0;
+    // Legacy Data trees (and iOS) can have a separate ID, or only UF_TRACKED.
+    if (!document || !(*flags & UF_TRACKED_)) return 0;
     uint32_t old;
     n = read(kDocumentAttr, &old, sizeof old);
-    if (n < 0) return errno == ENODATA ? 0 : err(errno);
-    if (n != sizeof old || !old) return EIO_;
+    if (n < 0) return errno == ENODATA ? 0 : (g_macos_ssv ? err(errno) : 0);
+    if (n != sizeof old || !old) return g_macos_ssv ? EIO_ : 0;
     *document = old;
     return 0;
   }
