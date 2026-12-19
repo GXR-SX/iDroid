@@ -19,7 +19,7 @@ import (
 
 // Bump whenever the pruning rules change so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v34\n"
+const launchdPruneVersion = "p1-2-v35\n"
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
@@ -240,7 +240,6 @@ var launchdDisabledLabels = []string{
 	"com.apple.remoteappintentsd",
 	"com.apple.contacts.postersyncd",
 	"com.apple.contacts.donation-agent",
-	"com.apple.assetsd.nebulad",
 }
 
 // On-demand Apple Account, iCloud, and Find My services restored on iOS and iPadOS;
@@ -360,6 +359,8 @@ var accountServiceLabels = []string{
 //	no such service the session is invalidated at once and Settings opens it again without
 //	a pause, some 60 times a second on its main thread, in the background too.
 var launchdReenabledLabels = append([]string{
+	// iCloud Photo Library (CPL) background sync daemon needed by Photos/photolibraryd.
+	"com.apple.assetsd.nebulad",
 	// GPUserExperienceProxy needs GamePolicy to complete gamecontrollerd's Home action.
 	"com.apple.gamepolicyd",
 	"com.apple.deviceaccessd",

@@ -3671,6 +3671,8 @@ rw_store_should_tee_appstore_diag(void)
 	    strcmp(g_proc, "bird") == 0 ||
 	    strcmp(g_proc, "com.apple.sbd") == 0 ||
 	    strcmp(g_proc, "ProtectedCloudKeySyncing") == 0 ||
+	    strcmp(g_proc, "cloudphotod") == 0 ||
+	    strcmp(g_proc, "photolibraryd") == 0 ||
 	    strcmp(g_proc, "iCloudDriveFileProvider") == 0 ||
 	    strcmp(g_proc, "com.apple.CloudDocs.iCloudDriveFileProvider") == 0 ||
 	    strcmp(g_proc, "familycircled") == 0 ||
@@ -23096,11 +23098,13 @@ redwood_store26_init(void)
 		}
 		bool is_sbd = (strcmp(g_proc, "com.apple.sbd") == 0);
 		bool is_pcs_sync = (strcmp(g_proc, "ProtectedCloudKeySyncing") == 0 || is_sbd);
+		bool is_photo_sync = (strcmp(g_proc, "cloudphotod") == 0 ||
+		    strcmp(g_proc, "photolibraryd") == 0);
 		if (g_is_cloudd) {
 			rw_install_nserror_diag_hooks();
 			install_cloudd_compat_hooks();
 			rw_cloudd_register_add_image_if_needed();
-		} else if (is_pcs_sync) {
+		} else if (is_pcs_sync || is_photo_sync) {
 			rw_install_nserror_diag_hooks();
 			if (is_sbd) {
 				install_anisette_hooks();
@@ -23140,7 +23144,7 @@ redwood_store26_init(void)
 				}
 			}
 		}
-		if (g_is_cloudd || is_pcs_sync ||
+		if (g_is_cloudd || is_pcs_sync || is_photo_sync ||
 		    rw_store_should_log_boot_banner(false, false, g_store_verbose)) {
 			rw_format_boot_hooks(hooks_buf, sizeof(hooks_buf));
 			rw_log("redwood_store[%s]: loaded (icloud_kc_only=1 kc=1 cloudd_compat=%d hooks=%s)\n",
