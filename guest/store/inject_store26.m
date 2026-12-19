@@ -3676,6 +3676,8 @@ rw_store_should_tee_appstore_diag(void)
 	    strcmp(g_proc, "ProtectedCloudKeySyncing") == 0 ||
 	    strcmp(g_proc, "cloudphotod") == 0 ||
 	    strcmp(g_proc, "photolibraryd") == 0 ||
+	    strcmp(g_proc, "assetsd") == 0 ||
+	    g_is_dasd ||
 	    strcmp(g_proc, "iCloudDriveFileProvider") == 0 ||
 	    strcmp(g_proc, "com.apple.CloudDocs.iCloudDriveFileProvider") == 0 ||
 	    strcmp(g_proc, "familycircled") == 0 ||
