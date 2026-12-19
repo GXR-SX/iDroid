@@ -1672,6 +1672,7 @@ bool is_protected_daemon(const char* path) {
       "fileproviderd",        "bird",                "appstored",            "installd",
       "cloudphotod",          "ckdiscretionaryd",    "ProtectedCloudKeySyncing", "accountsd",
       "appleaccountd",        "cdpd",                "iCloudDriveFileProvider",
+      "nsurlsessiond",        "identityservicesd",
       "com.apple.CloudDocs.iCloudDriveFileProvider",
       // macOS core session, input, display, directory, and sandbox daemons.
       "WindowServer",         "hidd",                "opendirectoryd",   "diskarbitrationd",

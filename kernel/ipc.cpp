@@ -1422,11 +1422,6 @@ bool copyin(uint32_t name, uint32_t disposition, uint32_t* id_out, uint8_t* righ
   return copyin_in(g_task, name, disposition, id_out, right_out);
 }
 
-uint32_t trailer_size(uint64_t options) {
-  static const uint32_t kSizes[8] = {8, 12, 20, 52, 60, 68, 68, 68};
-  return kSizes[(options >> 24) & 7];
-}
-
 uint32_t desc_size(uint8_t type) { return type == 0 ? 12 : 16; }
 
 // XNU osfmk/ipc/ipc_policy.h, IPC_KMSG_MAX_BODY_SPACE, with the
@@ -3863,6 +3858,7 @@ int port_set_attributes(uint32_t name, int32_t flavor, const int32_t* info, uint
     const uint32_t ql = static_cast<uint32_t>(info[0]);
     if (ql > kMaxQlimit) return 18;  // KERN_INVALID_VALUE
     Port& p = g->ports[e->port];
+    if (!p.qlimit_explicit && ql == kReportedDefaultQlimit) return 0;
     const uint32_t prev = p.qlimit;
     p.qlimit = ql;
     p.qlimit_explicit = true;
@@ -4287,6 +4283,11 @@ bool peek(uint32_t name, uint32_t* size, uint32_t* member_name, uint64_t key) {
     *member_name = idx ? name_of(idx) : name;
   }
   return true;
+}
+
+uint32_t trailer_size(uint64_t options) {
+  static const uint32_t kSizes[8] = {8, 12, 20, 52, 60, 68, 68, 68};
+  return kSizes[(options >> 24) & 7];
 }
 
 uint64_t receive_into(uint32_t name, uint64_t options, uint64_t buf, uint32_t size, uint32_t* out_size,

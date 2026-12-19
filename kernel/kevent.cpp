@@ -1598,11 +1598,15 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
           return false;
         }
         if (r == 0 && stack_data && !k.kev.ext[1] && data_top) {
-          uint32_t full = got + 68;
-          uint64_t dst = (*data_top - full) & ~7ull;
-          memmove(reinterpret_cast<void*>(dst), reinterpret_cast<void*>(buf), full);
-          buf = dst;
-          *data_top = dst;
+          uint64_t full = static_cast<uint64_t>(got) + ipc::trailer_size(opts);
+          uint64_t avail = *data_top - data_bottom;
+          if (full <= avail) {
+            uint64_t dst = (*data_top - full) & ~7ull;
+            if (dst < data_bottom) dst = data_bottom;
+            memmove(reinterpret_cast<void*>(dst), reinterpret_cast<void*>(buf), full);
+            buf = dst;
+            *data_top = dst;
+          }
         }
         if (r) ILOG(kMissing, "machport knote %#x: receive %#llx (cap %u got %u, stack %d, ext %#llx/%#llx)", name,
                     (unsigned long long)r, cap, got, stack_data, (unsigned long long)k.kev.ext[0], (unsigned long long)k.kev.ext[1]);
