@@ -1163,6 +1163,31 @@ static void test_dasd_coreduet_and_bgst_helpers() {
         "BGST matches com.apple.photos task");
   check(!rw_bgst_is_photo_sync_id("com.apple.backupd.sync"),
         "BGST ignores non-photo task");
+  check(rw_bgst_is_drive_sync_id("com.apple.bird.configuration-server-update"),
+        "BGST matches bird config update");
+  check(rw_bgst_is_drive_sync_id("com.apple.bird.reschedule-suspended-needs-upload-items"),
+        "BGST matches bird upload reschedule");
+  check(rw_bgst_is_drive_sync_id("com.apple.CloudKit.SyncEngine.30BD3801.sync"),
+        "BGST matches CloudKit SyncEngine");
+  check(rw_bgst_is_drive_sync_id("com.apple.cloudkit.tokenregistration"),
+        "BGST matches cloudkit tokenregistration");
+  check(rw_bgst_is_drive_sync_id("com.apple.fileproviderd.background-download"),
+        "BGST matches fileproviderd background-download");
+  check(rw_bgst_is_drive_sync_id("com.apple.fileproviderd.auto-resume"),
+        "BGST matches fileproviderd auto-resume");
+  check(!rw_bgst_is_drive_sync_id("com.apple.bird.analytics-report"),
+        "BGST ignores bird analytics-report");
+  check(!rw_bgst_is_drive_sync_id("com.apple.bird.stage.gc"),
+        "BGST ignores bird stage.gc");
+  check(rw_bgst_is_sync_id("com.apple.cloudphotod.sync.discretionary"),
+        "BGST sync matches photo task");
+  check(rw_bgst_is_sync_id("com.apple.fileproviderd.throttling-retry"),
+        "BGST sync matches drive task");
+  check(rw_proc_wants_bgst_sync("cloudphotod"), "BGST proc matches cloudphotod");
+  check(rw_proc_wants_bgst_sync("bird"), "BGST proc matches bird");
+  check(rw_proc_wants_bgst_sync("cloudd"), "BGST proc matches cloudd");
+  check(rw_proc_wants_bgst_sync("fileproviderd"), "BGST proc matches fileproviderd");
+  check(!rw_proc_wants_bgst_sync("Files"), "BGST proc excludes Files UI");
 }
 
 int main() {

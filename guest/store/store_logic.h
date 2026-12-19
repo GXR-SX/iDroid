@@ -1884,6 +1884,40 @@ rw_bgst_is_photo_sync_id(const char *ident)
 	       strstr(ident, "com.apple.photos") != NULL;
 }
 
+static inline bool
+rw_bgst_is_drive_sync_id(const char *ident)
+{
+	if (ident == NULL || ident[0] == '\0') {
+		return false;
+	}
+	return strstr(ident, "com.apple.bird.configuration-server-update") != NULL ||
+	       strstr(ident, "com.apple.bird.reschedule-suspended-needs-upload-items") != NULL ||
+	       strstr(ident, "com.apple.CloudKit.SyncEngine") != NULL ||
+	       strstr(ident, "com.apple.cloudkit.tokenregistration") != NULL ||
+	       strstr(ident, "com.apple.fileproviderd.background-download") != NULL ||
+	       strstr(ident, "com.apple.fileproviderd.background-upload") != NULL ||
+	       strstr(ident, "com.apple.fileproviderd.auto-resume") != NULL ||
+	       strstr(ident, "com.apple.fileproviderd.throttling-retry") != NULL;
+}
+
+static inline bool
+rw_bgst_is_sync_id(const char *ident)
+{
+	return rw_bgst_is_photo_sync_id(ident) || rw_bgst_is_drive_sync_id(ident);
+}
+
+static inline bool
+rw_proc_wants_bgst_sync(const char *proc)
+{
+	if (proc == NULL || proc[0] == '\0') {
+		return false;
+	}
+	return rw_proc_is_photo_sync(proc) ||
+	       strcmp(proc, "bird") == 0 ||
+	       strcmp(proc, "cloudd") == 0 ||
+	       strcmp(proc, "fileproviderd") == 0;
+}
+
 #ifdef __cplusplus
 }
 #endif
