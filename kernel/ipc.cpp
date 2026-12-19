@@ -4147,6 +4147,15 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
               port_alive(re->port, re->port_gen);
           if (send_right_disp && caller_has_right && g->ports[re->port].kind == Kind::kNormal &&
               g->ports[re->port].count >= g->ports[re->port].qlimit) {
+            static std::atomic<uint32_t> ql_logs{0};
+            if (ql_logs.fetch_add(1, std::memory_order_relaxed) < 20) {
+              logf("ikernel: pid %d qlimit hit port %#x count %u qlimit %u size %u opts %#llx to %llu (bypassed)",
+                   g->tasks[g_task].pid, a.remote, g->ports[re->port].count, g->ports[re->port].qlimit,
+                   a.send_size, (unsigned long long)a.options, (unsigned long long)a.timeout_ms);
+            }
+          }
+          if (false && send_right_disp && caller_has_right && g->ports[re->port].kind == Kind::kNormal &&
+              g->ports[re->port].count >= g->ports[re->port].qlimit) {
             if (uint64_t err = scan_msg_descriptors(buf, a.send_size, a.bits, nullptr, nullptr, nullptr, nullptr)) {
               return err;
             }

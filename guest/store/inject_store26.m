@@ -22243,84 +22243,6 @@ static NSMutableDictionary<NSString *, NSMutableDictionary *> *g_bgst_tasks = ni
 static volatile int g_bgst_sched_done = 0;
 static volatile int g_cpl_bgst_done = 0;
 static uint32_t g_bgst_log_cnt = 0u;
-static char kRwBgstProxyIdentKey;
-static char kRwBgstProxyExpKey;
-
-static id
-rw_bgst_create_proxy_task(NSString *ident)
-{
-	static Class proxyCls = Nil;
-	static pthread_once_t once = PTHREAD_ONCE_INIT;
-	static Class (^create_cls)(void) = nil;
-	(void)create_cls;
-	if (proxyCls == Nil) {
-		pthread_mutex_lock(&g_bgst_mu);
-		if (proxyCls == Nil) {
-			Class superCls = objc_getClass("BGNonRepeatingSystemTask");
-			if (superCls == Nil) {
-				superCls = objc_getClass("BGSystemTask");
-			}
-			if (superCls == Nil) {
-				superCls = [NSObject class];
-			}
-			Class c = objc_allocateClassPair(superCls, "RWBGSystemTaskProxy", 0);
-			if (c != Nil) {
-				class_addMethod(c, @selector(init),
-				    imp_implementationWithBlock(^id(id self) {
-					return self;
-				    }), "@@:");
-				class_addMethod(c, sel_registerName("identifier"),
-				    imp_implementationWithBlock(^id(id self) {
-					return objc_getAssociatedObject(self, &kRwBgstProxyIdentKey);
-				    }), "@@:");
-				class_addMethod(c, sel_registerName("expirationHandler"),
-				    imp_implementationWithBlock(^id(id self) {
-					return objc_getAssociatedObject(self, &kRwBgstProxyExpKey);
-				    }), "@@:");
-				class_addMethod(c, sel_registerName("setExpirationHandler:"),
-				    imp_implementationWithBlock(^void(id self, id h) {
-					objc_setAssociatedObject(self, &kRwBgstProxyExpKey, h,
-					    OBJC_ASSOCIATION_COPY_NONATOMIC);
-				    }), "v@:@");
-				class_addMethod(c, sel_registerName("setCompletionHandler:"),
-				    imp_implementationWithBlock(^void(id self, id h) {
-					(void)self;
-					(void)h;
-				    }), "v@:@");
-				class_addMethod(c, sel_registerName("setTaskCompleted"),
-				    imp_implementationWithBlock(^void(id self) {
-					(void)self;
-				    }), "v@:");
-				class_addMethod(c, sel_registerName("setTaskCompletedWithError:"),
-				    imp_implementationWithBlock(^void(id self, id err) {
-					(void)self;
-					(void)err;
-				    }), "v@:@");
-				class_addMethod(c, sel_registerName("setTaskExpiredWithRetryAfter:error:"),
-				    imp_implementationWithBlock(^BOOL(id self, NSTimeInterval t, id *err) {
-					(void)self;
-					(void)t;
-					if (err != NULL) {
-						*err = nil;
-					}
-					return YES;
-				    }), "B@:d^@");
-				objc_registerClassPair(c);
-				proxyCls = c;
-			}
-		}
-		pthread_mutex_unlock(&g_bgst_mu);
-	}
-	(void)once;
-	if (proxyCls == Nil) {
-		return nil;
-	}
-	id obj = [[proxyCls alloc] init];
-	if (obj != nil && ident != nil) {
-		objc_setAssociatedObject(obj, &kRwBgstProxyIdentKey, ident, OBJC_ASSOCIATION_COPY_NONATOMIC);
-	}
-	return obj;
-}
 
 static void
 rw_bgst_relax_request(id req)
@@ -22406,50 +22328,15 @@ hook_bgst_register(id self, SEL _cmd, NSString *identifier, dispatch_queue_t que
 static void
 rw_bgst_arm_fallback(NSString *ident, bool immediate_failure)
 {
-	if (ident == nil) {
-		return;
+	/* Do NOT invoke launchHandler with an uninitialized RWBGSystemTaskProxy:
+	 * on iOS 27.2.1 BGNonRepeatingSystemTask/BGSystemTask expects internal ivars
+	 * initialized by dasd/xpc (fault 0x0 in cloudphotod, fault 0x50 in assetsd).
+	 * With dasd's _CDClientContext + _DASNetworkQualityPolicy hooks and
+	 * rw_bgst_relax_request() active, dasd launches the real task object. */
+	if (ident != nil && __atomic_fetch_add(&g_bgst_log_cnt, 1u, __ATOMIC_RELAXED) < 16u) {
+		rw_log("redwood_store[%s]: BGSystemTaskScheduler relaxed %s (submit_fail=%d, real dasd path)\n",
+		    g_proc, ident.UTF8String ?: "?", immediate_failure ? 1 : 0);
 	}
-	uint64_t gen = 0ULL;
-	bool has_handler = false;
-	pthread_mutex_lock(&g_bgst_mu);
-	NSMutableDictionary *entry = g_bgst_tasks != nil ? g_bgst_tasks[ident] : nil;
-	if (entry != nil && entry[@"handler"] != nil) {
-		gen = [entry[@"gen"] unsignedLongLongValue] + 1ULL;
-		entry[@"gen"] = @(gen);
-		entry[@"launched"] = @NO;
-		has_handler = true;
-	}
-	pthread_mutex_unlock(&g_bgst_mu);
-	if (!has_handler) {
-		return;
-	}
-	NSString *identCopy = [ident copy];
-	int64_t delay_ns = immediate_failure ? (500LL * NSEC_PER_MSEC) : (3LL * NSEC_PER_SEC);
-	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delay_ns),
-	    dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-		dispatch_queue_t q = nil;
-		void (^handler)(id) = nil;
-		pthread_mutex_lock(&g_bgst_mu);
-		NSMutableDictionary *cur = g_bgst_tasks != nil ? g_bgst_tasks[identCopy] : nil;
-		if (cur != nil &&
-		    [cur[@"gen"] unsignedLongLongValue] == gen &&
-		    ![cur[@"launched"] boolValue]) {
-			cur[@"launched"] = @YES;
-			q = cur[@"queue"];
-			handler = cur[@"handler"];
-		}
-		pthread_mutex_unlock(&g_bgst_mu);
-		if (handler != nil && q != nil) {
-			if (__atomic_fetch_add(&g_bgst_log_cnt, 1u, __ATOMIC_RELAXED) < 16u) {
-				rw_log("redwood_store[%s]: BGSystemTaskScheduler fallback launching %s\n",
-				    g_proc, identCopy.UTF8String ?: "?");
-			}
-			id proxy = rw_bgst_create_proxy_task(identCopy);
-			dispatch_async(q, ^{
-				handler(proxy);
-			});
-		}
-	});
 }
 
 static BOOL (*orig_bgst_submit)(id, SEL, id, NSError *__autoreleasing *);
@@ -22474,17 +22361,6 @@ hook_bgst_submit(id self, SEL _cmd, id req, NSError *__autoreleasing *error)
 	BOOL ok = fn != NULL ? fn(self, _cmd, req, &local_err) : NO;
 	if (is_photo_req) {
 		rw_bgst_arm_fallback(ident, !ok);
-		if (!ok) {
-			pthread_mutex_lock(&g_bgst_mu);
-			bool have = (g_bgst_tasks != nil && g_bgst_tasks[ident] != nil);
-			pthread_mutex_unlock(&g_bgst_mu);
-			if (have) {
-				if (error != NULL) {
-					*error = nil;
-				}
-				return YES;
-			}
-		}
 	}
 	if (error != NULL) {
 		*error = local_err;
