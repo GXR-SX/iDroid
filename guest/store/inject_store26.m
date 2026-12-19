@@ -113,6 +113,7 @@ static bool g_is_mad = false;
 static bool g_is_installd = false;
 static bool g_is_cdpd = false;
 static bool g_is_cloudd = false;
+static bool g_is_bird = false;
 static bool g_is_icloud_kc_only = false;
 static bool g_is_apsd = false;
 static bool g_is_dasd = false;
@@ -22733,6 +22734,9 @@ install_bgst_photo_hooks(void)
 	}
 }
 
+static volatile int g_bird_reach_done = 0;
+static void install_bird_reachability_hooks(void);
+
 static volatile int g_photo_bgst_in_reg = 0;
 static void
 rw_photo_bgst_image_added(const struct mach_header *hdr, intptr_t slide)
@@ -22749,6 +22753,9 @@ rw_photo_bgst_image_added(const struct mach_header *hdr, intptr_t slide)
 	    (g_is_photo_sync && __atomic_load_n(&g_cpl_bgst_done, __ATOMIC_ACQUIRE) == 0)) {
 		install_bgst_photo_hooks();
 	}
+	if (g_is_bird && __atomic_load_n(&g_bird_reach_done, __ATOMIC_ACQUIRE) == 0) {
+		install_bird_reachability_hooks();
+	}
 }
 
 static void
@@ -22759,7 +22766,8 @@ rw_photo_bgst_register_add_image_if_needed(void)
 	}
 	if (__atomic_load_n(&g_cd_hooks_done, __ATOMIC_ACQUIRE) != 0 &&
 	    __atomic_load_n(&g_bgst_sched_done, __ATOMIC_ACQUIRE) != 0 &&
-	    (!g_is_photo_sync || __atomic_load_n(&g_cpl_bgst_done, __ATOMIC_ACQUIRE) != 0)) {
+	    (!g_is_photo_sync || __atomic_load_n(&g_cpl_bgst_done, __ATOMIC_ACQUIRE) != 0) &&
+	    (!g_is_bird || __atomic_load_n(&g_bird_reach_done, __ATOMIC_ACQUIRE) != 0)) {
 		return;
 	}
 	__atomic_store_n(&g_photo_bgst_in_reg, 1, __ATOMIC_RELEASE);
@@ -22767,6 +22775,9 @@ rw_photo_bgst_register_add_image_if_needed(void)
 	__atomic_store_n(&g_photo_bgst_in_reg, 0, __ATOMIC_RELEASE);
 	install_coreduet_context_hooks();
 	install_bgst_photo_hooks();
+	if (g_is_bird) {
+		install_bird_reachability_hooks();
+	}
 }
 
 /* ============================================================================
@@ -23532,14 +23543,41 @@ hook_pref_nwpath_status(id self, SEL _cmd)
 }
 
 static BOOL
-rw_pref_probe_os_reachable(uint32_t *sc_flags_out, unsigned *sc_ok_out, int *nw_st_out)
+rw_probe_os_reachable(uint32_t *sc_flags_out, unsigned *sc_ok_out, int *nw_st_out)
 {
 	typedef void *(*sc_create_fn_t)(CFAllocatorRef, const struct sockaddr *);
 	typedef Boolean (*sc_flags_fn_t)(void *, uint32_t *);
 	typedef void *(*nw_eval_fn_t)(void *, void *);
 	typedef void *(*nw_copy_path_fn_t)(void *);
 	typedef int (*nw_status_fn_t)(void *);
+	typedef void (*nw_cancel_fn_t)(void *);
 	typedef void (*nw_release_fn_t)(void *);
+
+	static pthread_mutex_t g_reach_probe_mu = PTHREAD_MUTEX_INITIALIZER;
+	static bool g_reach_probe_valid = false;
+	static uint64_t g_reach_probe_ns = 0u;
+	static BOOL g_reach_probe_val = NO;
+	static uint32_t g_reach_probe_sc_flags = 0u;
+	static unsigned g_reach_probe_sc_ok = 0u;
+	static int g_reach_probe_nw_st = -1;
+
+	struct timespec ts;
+	uint64_t now_ns = 0u;
+	bool have_now = (clock_gettime(CLOCK_MONOTONIC, &ts) == 0);
+	if (have_now) {
+		now_ns = (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+	}
+
+	pthread_mutex_lock(&g_reach_probe_mu);
+	if (g_reach_probe_valid && have_now && now_ns >= g_reach_probe_ns &&
+	    (now_ns - g_reach_probe_ns) < 2000000000ULL) {
+		if (sc_flags_out != NULL) *sc_flags_out = g_reach_probe_sc_flags;
+		if (sc_ok_out != NULL) *sc_ok_out = g_reach_probe_sc_ok;
+		if (nw_st_out != NULL) *nw_st_out = g_reach_probe_nw_st;
+		BOOL cached = g_reach_probe_val;
+		pthread_mutex_unlock(&g_reach_probe_mu);
+		return cached;
+	}
 
 	uint32_t flags = 0u;
 	Boolean sc_ok = 0;
@@ -23567,7 +23605,14 @@ rw_pref_probe_os_reachable(uint32_t *sc_flags_out, unsigned *sc_ok_out, int *nw_
 	if (nw_status == NULL) {
 		nw_status = (nw_status_fn_t)dlsym(RTLD_DEFAULT, "nw_path_get_status");
 	}
+	nw_cancel_fn_t nw_cancel = (nw_cancel_fn_t)dlsym(RTLD_DEFAULT, "nw_path_evaluator_cancel");
 	nw_release_fn_t nw_rel = (nw_release_fn_t)dlsym(RTLD_DEFAULT, "nw_release");
+	if (nw_rel == NULL) {
+		nw_rel = (nw_release_fn_t)dlsym(RTLD_DEFAULT, "os_release");
+	}
+	if (nw_rel == NULL) {
+		nw_rel = (nw_release_fn_t)dlsym(RTLD_DEFAULT, "objc_release");
+	}
 	if (nw_eval != NULL && nw_copy != NULL && nw_status != NULL && nw_rel != NULL) {
 		void *eval = nw_eval(NULL, NULL);
 		if (eval != NULL) {
@@ -23576,15 +23621,29 @@ rw_pref_probe_os_reachable(uint32_t *sc_flags_out, unsigned *sc_ok_out, int *nw_
 				nw_st = nw_status(path);
 				nw_rel(path);
 			}
+			if (nw_cancel != NULL) {
+				nw_cancel(eval);
+			}
 			nw_rel(eval);
 		}
 	}
 
+	BOOL sc_up = (sc_ok && (flags & 2u) != 0u && (flags & 4u) == 0u);
+	BOOL reachable = (sc_up || nw_st == 1);
+	if (have_now && (sc_ok || nw_st >= 0)) {
+		g_reach_probe_valid = true;
+		g_reach_probe_ns = now_ns;
+		g_reach_probe_val = reachable;
+		g_reach_probe_sc_flags = flags;
+		g_reach_probe_sc_ok = (unsigned)sc_ok;
+		g_reach_probe_nw_st = nw_st;
+	}
+	pthread_mutex_unlock(&g_reach_probe_mu);
+
 	if (sc_flags_out != NULL) *sc_flags_out = flags;
 	if (sc_ok_out != NULL) *sc_ok_out = (unsigned)sc_ok;
 	if (nw_st_out != NULL) *nw_st_out = nw_st;
-	BOOL sc_up = (sc_ok && (flags & 2u) != 0u && (flags & 4u) == 0u);
-	return sc_up || nw_st == 1;
+	return reachable;
 }
 
 static BOOL
@@ -23596,7 +23655,7 @@ hook_pref_ak_net_reach(id self, SEL _cmd)
 	unsigned sc_ok = 0u;
 	int nw_st = -1;
 	if (!r) {
-		eff = rw_pref_probe_os_reachable(&sc_flags, &sc_ok, &nw_st);
+		eff = rw_probe_os_reachable(&sc_flags, &sc_ok, &nw_st);
 	}
 	if (__atomic_fetch_add(&g_pref_reach_log_cnt, 1u, __ATOMIC_RELAXED) < 32u) {
 		char caller[128] = "unknown";
@@ -23605,6 +23664,54 @@ hook_pref_ak_net_reach(id self, SEL _cmd)
 		    r ? 1 : 0, eff ? 1 : 0, sc_ok, (unsigned)sc_flags, nw_st, caller);
 	}
 	return eff;
+}
+
+static BOOL (*orig_bird_is_net_reach)(id, SEL) = NULL;
+static uint32_t g_bird_reach_log_cnt = 0u;
+static volatile int g_bird_reach_busy = 0;
+
+static BOOL
+hook_bird_is_network_reachable(id self, SEL _cmd)
+{
+	BOOL (*orig)(id, SEL) = __atomic_load_n(&orig_bird_is_net_reach, __ATOMIC_ACQUIRE);
+	BOOL r = orig != NULL ? orig(self, _cmd) : NO;
+	BOOL eff = r;
+	uint32_t sc_flags = 0u;
+	unsigned sc_ok = 0u;
+	int nw_st = -1;
+	if (!r) {
+		eff = rw_probe_os_reachable(&sc_flags, &sc_ok, &nw_st);
+	}
+	if (__atomic_fetch_add(&g_bird_reach_log_cnt, 1u, __ATOMIC_RELAXED) < 16u) {
+		char caller[128] = "unknown";
+		rw_format_caller_frame(__builtin_return_address(0), caller, sizeof(caller));
+		rw_log("redwood_store[bird]: BRCSystemResourcesManager.isNetworkReachable=%d->%d sc=%u/%#x nw=%d caller=%s\n",
+		    r ? 1 : 0, eff ? 1 : 0, sc_ok, (unsigned)sc_flags, nw_st, caller);
+	}
+	return eff;
+}
+
+static void
+install_bird_reachability_hooks(void)
+{
+	if (!g_is_bird || __atomic_load_n(&g_bird_reach_done, __ATOMIC_ACQUIRE) != 0) {
+		return;
+	}
+	int expected = 0;
+	if (!__atomic_compare_exchange_n(&g_bird_reach_busy, &expected, 1, false,
+	        __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+		return;
+	}
+	if (__atomic_load_n(&g_bird_reach_done, __ATOMIC_ACQUIRE) == 0 &&
+	    objc_getClass("BRCSystemResourcesManager") != Nil) {
+		if (rw_hook_method("BRCSystemResourcesManager", "isNetworkReachable", false,
+		        (IMP)hook_bird_is_network_reachable, (IMP *)&orig_bird_is_net_reach)) {
+			__atomic_store_n(&g_bird_reach_done, 1, __ATOMIC_RELEASE);
+			rw_record_boot_hooks(RW_GRP_AA, 1);
+			rw_log("redwood_store[bird]: BRCSystemResourcesManager.isNetworkReachable hook armed\n");
+		}
+	}
+	__atomic_store_n(&g_bird_reach_busy, 0, __ATOMIC_RELEASE);
 }
 
 static BOOL
@@ -23910,6 +24017,7 @@ redwood_store26_init(void)
 	g_is_installd = (strcmp(g_proc, "installd") == 0 || strcmp(g_proc, "installcoordinationd") == 0);
 	g_is_cdpd = (strcmp(g_proc, "cdpd") == 0);
 	g_is_cloudd = rw_proc_is_cloudd_only(g_proc);
+	g_is_bird = (strcmp(g_proc, "bird") == 0);
 	g_is_icloud_kc_only = rw_proc_is_icloud_kc_only(g_proc);
 	g_is_apsd = rw_proc_is_apsd_only(g_proc);
 	g_is_dasd = rw_proc_is_dasd(g_proc);
@@ -23971,9 +24079,10 @@ redwood_store26_init(void)
 		g_needs_kc_compat = true;
 		install_akd_kc_hooks();
 		install_http3_session_hooks();
-		if (strcmp(g_proc, "bird") == 0) {
+		if (g_is_bird) {
 			rw_install_store_crash_diag();
 			rw_install_nserror_diag_hooks();
+			install_bird_reachability_hooks();
 			typedef int (*rw_sb_check_fn)(pid_t, const char *, int, ...);
 			rw_sb_check_fn sb_fn = (rw_sb_check_fn)dlsym(RTLD_DEFAULT, "sandbox_check");
 			int sb_res = sb_fn != NULL ? sb_fn(getpid(), NULL, 0) : -1;
