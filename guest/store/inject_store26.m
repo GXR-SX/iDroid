@@ -3025,7 +3025,8 @@ rw_proc_wants_icloud_identity_align(const char *proc)
 	       strcmp(proc, "Preferences") == 0 ||
 	       strcmp(proc, "ind") == 0 ||
 	       strcmp(proc, "familycircled") == 0 ||
-	       strcmp(proc, "cloudd") == 0;
+	       strcmp(proc, "cloudd") == 0 ||
+	       strcmp(proc, "com.apple.sbd") == 0;
 }
 
 /*
@@ -23162,6 +23163,48 @@ redwood_store26_init(void)
 	}
 	g_is_store_proc = g_is_appstore || g_is_accountsd || g_is_ams_ui_proc ||
 	    strcmp(g_proc, "appstored") == 0 ||
+	    strcmp(g_proc, "amsaccountsd") == 0 ||
+	    strcmp(g_proc, "amsengagementd") == 0 ||
+	    strcmp(g_proc, "storekitd") == 0 ||
+	    strcmp(g_proc, "jetpackassetd") == 0 ||
+	    strcmp(g_proc, "itunesstored") == 0;
+	if (rw_store_proc_needs_storefront(g_is_store_proc) || g_is_akd || g_is_appleaccountd) {
+		rw_load_storefront();
+	}
+	g_needs_kc_compat = g_is_akd || g_is_accountsd || g_is_appleaccountd ||
+	    g_is_appstore || g_is_ams_ui_proc || g_is_authkit_ui ||
+	    strcmp(g_proc, "itunesstored") == 0 ||
+	    strcmp(g_proc, "appstored") == 0 ||
+	    strcmp(g_proc, "amsaccountsd") == 0 ||
+	    strcmp(g_proc, "amsengagementd") == 0 ||
+	    strcmp(g_proc, "storekitd") == 0;
+
+	rw_install_store_crash_diag();
+	rw_install_all_objc_hooks();
+	if (g_is_authkit_ui || strcmp(g_proc, "familycircled") == 0) {
+		install_http3_session_hooks();
+	}
+	if (g_wants_vfx) {
+		try_hook_metal_vfx();
+	}
+	install_akd_kc_hooks();
+	install_fp_ipc_hooks();
+	install_store_compat_mg_hooks();
+	if (rw_store_should_log_boot_banner(g_is_appstored, g_is_appstore, g_store_verbose) ||
+	    rw_store_should_tee_appstore_diag()) {
+		rw_format_boot_hooks(hooks_buf, sizeof(hooks_buf));
+		NSString *bootSf = rw_get_storefront();
+		rw_log("redwood_store[%s]: loaded (store=%d appstore=%d akd=%d kc=%d sf=%s hooks=%s)\n",
+		    g_proc, g_is_store_proc ? 1 : 0, g_is_appstore ? 1 : 0, g_is_akd ? 1 : 0,
+		    g_needs_kc_compat ? 1 : 0, bootSf.UTF8String != NULL ? bootSf.UTF8String : DEFAULT_STOREFRONT,
+		    hooks_buf);
+	}
+	if (!rw_store_hooks_complete_for_proc() || g_wants_vfx) {
+		install_bundle_rehook();
+		rw_register_add_image_cb();
+	}
+}
+(g_proc, "appstored") == 0 ||
 	    strcmp(g_proc, "amsaccountsd") == 0 ||
 	    strcmp(g_proc, "amsengagementd") == 0 ||
 	    strcmp(g_proc, "storekitd") == 0 ||
