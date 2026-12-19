@@ -1092,8 +1092,14 @@ static void test_dasd_coreduet_and_bgst_helpers() {
         "dasd hooks buddy complete policy");
   check(rw_das_policy_class_should_hook("_DASUserRequestedBackupPolicy"),
         "dasd hooks user requested backup policy");
-  check(!rw_das_policy_class_should_hook("_DASThermalPolicy"),
-        "dasd ignores unrelated thermal policy");
+  check(rw_das_policy_class_should_hook("_DASThermalPolicy"),
+        "dasd inspects _DASThermalPolicy for MNP logging");
+  check(!rw_das_policy_class_should_hook("_DASPolicyResponse"),
+        "dasd skips _DASPolicyResponse helper class");
+  check(!rw_das_policy_class_should_hook("_DASPolicyManager"),
+        "dasd skips _DASPolicyManager helper class");
+  check(!rw_das_policy_class_should_hook("NSObject"),
+        "dasd ignores non-DAS class");
   check(rw_das_policy_mnp_should_override("{MNP, 0.00, [{buddyComplete = 0}]}", false),
         "dasd overrides buddyComplete = 0 MNP");
   check(rw_das_policy_mnp_should_override("{MNP, 0.00, [{eligibleForRunning == 0}]}", true),

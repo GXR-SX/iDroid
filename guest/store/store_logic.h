@@ -1786,15 +1786,17 @@ rw_das_policy_class_should_hook(const char *cls_name)
 	if (cls_name == NULL || cls_name[0] == '\0') {
 		return false;
 	}
-	if (strcmp(cls_name, "_DASNetworkQualityPolicy") == 0) {
-		return true;
-	}
 	if (strstr(cls_name, "DAS") == NULL || strstr(cls_name, "Policy") == NULL) {
 		return false;
 	}
-	return strstr(cls_name, "NetworkQuality") != NULL ||
-	       strstr(cls_name, "Buddy") != NULL ||
-	       strstr(cls_name, "Backup") != NULL;
+	if (strcmp(cls_name, "_DASPolicy") == 0 ||
+	    strcmp(cls_name, "_DASPolicyResponse") == 0 ||
+	    strcmp(cls_name, "_DASPolicyManager") == 0 ||
+	    strcmp(cls_name, "_DASPolicyResponseRationale") == 0 ||
+	    strcmp(cls_name, "_DASPolicyRequiredValueIndication") == 0) {
+		return false;
+	}
+	return true;
 }
 
 static inline bool

@@ -22134,7 +22134,7 @@ install_coreduet_context_hooks(void)
 }
 
 /* dasd Network Quality / Buddy Complete / User Requested Backup Policy hooks */
-#define RW_DAS_POLICY_MAX_HOOKS 16
+#define RW_DAS_POLICY_MAX_HOOKS 64
 typedef struct {
 	Class cls;
 	IMP orig_resp;
@@ -22145,6 +22145,7 @@ static rw_das_policy_slot_t g_das_pol_slots[RW_DAS_POLICY_MAX_HOOKS];
 static size_t g_das_pol_count = 0u;
 static volatile int g_dasd_nq_hooks_done = 0;
 static uint32_t g_dasd_nq_log_cnt = 0u;
+static uint32_t g_dasd_mnp_kept_log_cnt = 0u;
 
 static bool
 rw_das_activity_should_bypass_nq(id activity)
@@ -22185,9 +22186,10 @@ rw_das_activity_should_bypass_nq(id activity)
 static IMP
 rw_das_policy_find_orig(id self)
 {
+	size_t n = __atomic_load_n(&g_das_pol_count, __ATOMIC_ACQUIRE);
 	Class cls = object_getClass(self);
 	while (cls != Nil) {
-		for (size_t i = 0; i < g_das_pol_count; i++) {
+		for (size_t i = 0; i < n; i++) {
 			if (g_das_pol_slots[i].cls == cls) {
 				return g_das_pol_slots[i].orig_resp;
 			}
@@ -22221,9 +22223,11 @@ hook_das_policy_response(id self, SEL _cmd, id activity, id state)
 		return resp;
 	}
 	NSString *desc = [resp description];
+	if (desc == nil || desc.UTF8String == NULL) {
+		return resp;
+	}
 	bool is_sync = rw_das_activity_should_bypass_nq(activity);
-	if (desc != nil && desc.UTF8String != NULL &&
-	    rw_das_policy_mnp_should_override(desc.UTF8String, is_sync)) {
+	if (rw_das_policy_mnp_should_override(desc.UTF8String, is_sync)) {
 		SEL sel_rat = sel_registerName("rationale");
 		id rationale = [resp respondsToSelector:sel_rat]
 		    ? ((id (*)(id, SEL))objc_msgSend)(resp, sel_rat) : nil;
@@ -22251,6 +22255,20 @@ hook_das_policy_response(id self, SEL _cmd, id activity, id state)
 			}
 			return cp;
 		}
+	} else if (is_sync && strstr(desc.UTF8String, "MNP") != NULL &&
+	    __atomic_fetch_add(&g_dasd_mnp_kept_log_cnt, 1u, __ATOMIC_RELAXED) < 24u) {
+		NSString *aname = nil;
+		SEL s_name = sel_registerName("name");
+		if (activity != nil && [activity respondsToSelector:s_name]) {
+			id v = ((id (*)(id, SEL))objc_msgSend)(activity, s_name);
+			if ([v isKindOfClass:[NSString class]]) {
+				aname = (NSString *)v;
+			}
+		}
+		rw_log("redwood_store[dasd]: MNP kept by %s for %.120s: %.180s\n",
+		    class_getName(object_getClass(self)) ?: "policy",
+		    aname.UTF8String ?: "?",
+		    desc.UTF8String);
 	}
 	return resp;
 }
@@ -22272,11 +22290,12 @@ rw_das_hook_policy_class(Class cls)
 		return false;
 	}
 	pthread_mutex_lock(&g_das_pol_mu);
-	if (g_das_pol_count >= RW_DAS_POLICY_MAX_HOOKS) {
+	size_t n = g_das_pol_count;
+	if (n >= RW_DAS_POLICY_MAX_HOOKS) {
 		pthread_mutex_unlock(&g_das_pol_mu);
 		return false;
 	}
-	for (size_t i = 0; i < g_das_pol_count; i++) {
+	for (size_t i = 0; i < n; i++) {
 		if (g_das_pol_slots[i].cls == cls) {
 			pthread_mutex_unlock(&g_das_pol_mu);
 			return false;
@@ -22286,9 +22305,9 @@ rw_das_hook_policy_class(Class cls)
 	bool ok = rw_hook_method(name, "responseForActivity:withState:", false,
 	    (IMP)hook_das_policy_response, &orig_out);
 	if (ok && orig_out != NULL && orig_out != (IMP)hook_das_policy_response) {
-		g_das_pol_slots[g_das_pol_count].cls = cls;
-		g_das_pol_slots[g_das_pol_count].orig_resp = orig_out;
-		g_das_pol_count++;
+		g_das_pol_slots[n].cls = cls;
+		g_das_pol_slots[n].orig_resp = orig_out;
+		__atomic_store_n(&g_das_pol_count, n + 1u, __ATOMIC_RELEASE);
 		pthread_mutex_unlock(&g_das_pol_mu);
 		rw_log("redwood_store[dasd]: hooked policy %s\n", name);
 		return true;
