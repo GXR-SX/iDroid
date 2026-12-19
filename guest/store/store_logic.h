@@ -1702,6 +1702,7 @@ typedef enum {
 	RW_CD_KEY_BOOL_FALSE = 2,
 	RW_CD_KEY_INT_100 = 3,
 	RW_CD_KEY_INT_0 = 4,
+	RW_CD_KEY_INT_18447 = 5,
 } rw_cd_default_kind_t;
 
 static inline bool
@@ -1735,7 +1736,9 @@ rw_cd_default_for_keypath(const char *key_path)
 		return RW_CD_KEY_NONE;
 	}
 	if (strcmp(key_path, "/device/system/isPluggedIn") == 0 ||
-	    strcmp(key_path, "/device/system/userRequestedBackupTask") == 0) {
+	    strcmp(key_path, "/device/system/userRequestedBackupTask") == 0 ||
+	    strcmp(key_path, "/device/system/buddyComplete") == 0 ||
+	    strcmp(key_path, "/device/system/setupAssistantComplete") == 0) {
 		return RW_CD_KEY_BOOL_TRUE;
 	}
 	if (strcmp(key_path, "/device/system/batteryPercentage") == 0 ||
@@ -1754,9 +1757,11 @@ rw_cd_default_for_keypath(const char *key_path)
 		if (rw_cstr_has_suffix(key_path, "/isBlocked")) {
 			return RW_CD_KEY_BOOL_FALSE;
 		}
-		if (rw_cstr_has_suffix(key_path, "/isUnBlocked") ||
-		    rw_cstr_has_suffix(key_path, "/budgetOverride")) {
+		if (rw_cstr_has_suffix(key_path, "/isUnBlocked")) {
 			return RW_CD_KEY_BOOL_TRUE;
+		}
+		if (rw_cstr_has_suffix(key_path, "/budgetOverride")) {
+			return RW_CD_KEY_INT_18447;
 		}
 	}
 	return RW_CD_KEY_NONE;
@@ -1776,6 +1781,47 @@ rw_das_nq_response_is_missing_telemetry_mnp(const char *desc)
 }
 
 static inline bool
+rw_das_policy_class_should_hook(const char *cls_name)
+{
+	if (cls_name == NULL || cls_name[0] == '\0') {
+		return false;
+	}
+	if (strcmp(cls_name, "_DASNetworkQualityPolicy") == 0) {
+		return true;
+	}
+	if (strstr(cls_name, "DAS") == NULL || strstr(cls_name, "Policy") == NULL) {
+		return false;
+	}
+	return strstr(cls_name, "NetworkQuality") != NULL ||
+	       strstr(cls_name, "Buddy") != NULL ||
+	       strstr(cls_name, "Backup") != NULL;
+}
+
+static inline bool
+rw_das_policy_mnp_should_override(const char *desc, bool is_sync_activity)
+{
+	if (desc == NULL || desc[0] == '\0') {
+		return false;
+	}
+	if (rw_das_nq_response_is_missing_telemetry_mnp(desc)) {
+		return true;
+	}
+	if (strstr(desc, "MNP") == NULL) {
+		return false;
+	}
+	if (strstr(desc, "buddyComplete = 0") != NULL ||
+	    strstr(desc, "buddyComplete == 0") != NULL) {
+		return true;
+	}
+	if (is_sync_activity &&
+	    (strstr(desc, "eligibleForRunning == 0") != NULL ||
+	     strstr(desc, "eligibleForRunning = 0") != NULL)) {
+		return true;
+	}
+	return false;
+}
+
+static inline bool
 rw_das_activity_bypass_nq(const char *ident)
 {
 	if (ident == NULL || ident[0] == '\0') {
@@ -1785,6 +1831,7 @@ rw_das_activity_bypass_nq(const char *ident)
 	       strstr(ident, "photolibraryd") != NULL ||
 	       strstr(ident, "assetsd") != NULL ||
 	       strstr(ident, "com.apple.photos") != NULL ||
+	       strstr(ident, "com.apple.CloudKit.SyncEngine") != NULL ||
 	       strstr(ident, "appleaccountd") != NULL ||
 	       strstr(ident, "amsaccountsd") != NULL ||
 	       strstr(ident, "cloudd") != NULL ||

@@ -1104,6 +1104,40 @@ static void qlimit_and_send_timeout() {
   check(send_once_or_send(p, 19 /*COPY_SEND*/, 0x10 /*MACH_SEND_TIMEOUT*/, 0) == ipc::MACH_SEND_TIMED_OUT,
         "qlimit=2: third message times out");
 
+  // Default port reports MACH_PORT_QLIMIT_DEFAULT (5) so callers that read-modify-write
+  // (e.g. FigRPCRemoteClient) do not overflow MACH_PORT_QLIMIT_MAX (1024).
+  {
+    uint32_t dp = ipc::port_allocate(1 /*RECEIVE*/);
+    check(dp != 0, "default qlimit: allocate port");
+    int32_t dlim[1] = {-1};
+    uint32_t dlcnt = 1;
+    check(ipc::port_get_attributes(dp, 1, reinterpret_cast<uint64_t>(dlim),
+                                   reinterpret_cast<uint64_t>(&dlcnt)) == 0 &&
+              dlim[0] == 5,
+          "default qlimit: port_get_attributes(LIMITS_INFO) reports 5");
+    int32_t dstat[10] = {};
+    uint32_t dscnt = 10;
+    check(ipc::port_get_attributes(dp, 2, reinterpret_cast<uint64_t>(dstat),
+                                   reinterpret_cast<uint64_t>(&dscnt)) == 0 &&
+              dstat[3] == 5,
+          "default qlimit: port_get_attributes(RECEIVE_STATUS) reports 5");
+    check(ipc::port_insert_right(dp, dp, 20 /*MAKE_SEND*/) == 0,
+          "default qlimit: insert send right");
+    // Unconfigured default port still accepts > 5 messages without blocking existing daemons.
+    for (int i = 0; i < 6; ++i)
+      check(send_once_or_send(dp, 19, 0x10, 0) == ipc::MACH_MSG_SUCCESS,
+            "default qlimit: unconfigured port keeps internal capacity > 5");
+    int32_t raised = dlim[0] + 100;
+    check(ipc::port_set_attributes(dp, 1, &raised, 1) == 0,
+          "default qlimit: read-modify-write raise succeeds");
+    dlcnt = 1;
+    check(ipc::port_get_attributes(dp, 1, reinterpret_cast<uint64_t>(dlim),
+                                   reinterpret_cast<uint64_t>(&dlcnt)) == 0 &&
+              dlim[0] == 105,
+          "default qlimit: raised qlimit reported accurately");
+    check(ipc::port_destruct(dp, 0, 0) == 0, "default qlimit: destroy port");
+  }
+
   // Blocking sender wakes when receive frees a slot.
   struct BlockSend {
     uint32_t port;

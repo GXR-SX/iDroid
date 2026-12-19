@@ -41,6 +41,11 @@ enum : uint8_t {  // right types carried by messages (as the receiver sees them)
 };
 
 constexpr uint32_t kDead = UINT32_MAX;
+// XNU MACH_PORT_QLIMIT_DEFAULT is 5; keep kDefaultQlimit=1024 for internal
+// queue capacity so existing ports that never raise qlimit do not block,
+// while reporting 5 to callers that read-modify-write MACH_PORT_LIMITS_INFO
+// (e.g. CoreMedia FigRPCRemoteClient for HEIC VTDecompressionSessionRemote).
+constexpr uint32_t kReportedDefaultQlimit = 5;
 constexpr uint32_t kDefaultQlimit = 1024;
 constexpr uint32_t kMaxQlimit = 1024;
 
@@ -152,6 +157,7 @@ struct Port {
   Msg* tail;
   uint32_t count;
   uint32_t qlimit;
+  bool qlimit_explicit;  // set by MPO_QLIMIT or MACH_PORT_LIMITS_INFO
   uint32_t seqno;
   uint32_t sp_armed;  // count of armed pending MACH_NOTIFY_SEND_POSSIBLE entries on this port
   // Port sets. A port can be a member of several (CFRunLoop puts its wake-up port into
@@ -3276,7 +3282,10 @@ uint32_t port_construct(uint64_t options_ptr, uint64_t context, int* kr_out) {
   bind_new_recv_port(g_task, id, n);
   Entry* e = entry(n);
   g->ports[id].context = context;
-  if (flags & 0x02) g->ports[id].qlimit = qlimit;
+  if (flags & 0x02) {
+    g->ports[id].qlimit = qlimit;
+    g->ports[id].qlimit_explicit = true;
+  }
   if (flags & 0x10 /*MPO_INSERT_SEND_RIGHT*/) {
     e->send_urefs = 1;
     g->ports[id].srights++;
@@ -3826,7 +3835,9 @@ int port_get_attributes(uint32_t name, int32_t flavor, uint64_t info, uint64_t c
   int32_t out[10] = {};
   uint32_t n = 1;
   Port& p = g->ports[e->port == kDead ? 0 : e->port];
-  const int32_t ql = static_cast<int32_t>(e->port == kDead ? kDefaultQlimit : p.qlimit);
+  const int32_t ql = static_cast<int32_t>(
+      e->port == kDead ? kReportedDefaultQlimit
+                       : (p.qlimit_explicit ? p.qlimit : kReportedDefaultQlimit));
   switch (flavor) {
     case 1: out[0] = ql; break;
     case 2:
@@ -3854,6 +3865,7 @@ int port_set_attributes(uint32_t name, int32_t flavor, const int32_t* info, uint
     Port& p = g->ports[e->port];
     const uint32_t prev = p.qlimit;
     p.qlimit = ql;
+    p.qlimit_explicit = true;
     if (ql > prev && p.count < ql) on_queue_space(e->port);
   }
   return 0;
@@ -4146,15 +4158,6 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
               (remote_disp == 20 ? re->recv : re->send_urefs > 0) &&
               port_alive(re->port, re->port_gen);
           if (send_right_disp && caller_has_right && g->ports[re->port].kind == Kind::kNormal &&
-              g->ports[re->port].count >= g->ports[re->port].qlimit) {
-            static std::atomic<uint32_t> ql_logs{0};
-            if (ql_logs.fetch_add(1, std::memory_order_relaxed) < 20) {
-              logf("ikernel: pid %d qlimit hit port %#x count %u qlimit %u size %u opts %#llx to %llu (bypassed)",
-                   g->tasks[g_task].pid, a.remote, g->ports[re->port].count, g->ports[re->port].qlimit,
-                   a.send_size, (unsigned long long)a.options, (unsigned long long)a.timeout_ms);
-            }
-          }
-          if (false && send_right_disp && caller_has_right && g->ports[re->port].kind == Kind::kNormal &&
               g->ports[re->port].count >= g->ports[re->port].qlimit) {
             if (uint64_t err = scan_msg_descriptors(buf, a.send_size, a.bits, nullptr, nullptr, nullptr, nullptr)) {
               return err;

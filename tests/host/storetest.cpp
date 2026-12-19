@@ -1066,8 +1066,10 @@ static void test_dasd_coreduet_and_bgst_helpers() {
         "coreduet app/photos/isBlocked defaults to false");
   check(rw_cd_default_for_keypath("/device/app/photos/isUnBlocked") == RW_CD_KEY_BOOL_TRUE,
         "coreduet app/photos/isUnBlocked defaults to true");
-  check(rw_cd_default_for_keypath("/device/app/photos/budgetOverride") == RW_CD_KEY_BOOL_TRUE,
-        "coreduet app/photos/budgetOverride defaults to true");
+  check(rw_cd_default_for_keypath("/device/app/photos/budgetOverride") == RW_CD_KEY_INT_18447,
+        "coreduet app/photos/budgetOverride defaults to 18447");
+  check(rw_cd_default_for_keypath("/device/system/buddyComplete") == RW_CD_KEY_BOOL_TRUE,
+        "coreduet buddyComplete defaults to true");
   check(rw_cd_default_for_keypath("/device/unknown/key") == RW_CD_KEY_NONE,
         "coreduet unknown key returns NONE");
   check(rw_cd_default_for_keypath(nullptr) == RW_CD_KEY_NONE,
@@ -1084,8 +1086,25 @@ static void test_dasd_coreduet_and_bgst_helpers() {
             "{MNP, 0.00, [{[wifiQuality]: Required:50.00, Observed:25.00}]}"),
         "dasd NQ MNP with non-zero observed quality not flagged");
 
+  check(rw_das_policy_class_should_hook("_DASNetworkQualityPolicy"),
+        "dasd hooks _DASNetworkQualityPolicy");
+  check(rw_das_policy_class_should_hook("_DASRequiresBuddyCompletePolicy"),
+        "dasd hooks buddy complete policy");
+  check(rw_das_policy_class_should_hook("_DASUserRequestedBackupPolicy"),
+        "dasd hooks user requested backup policy");
+  check(!rw_das_policy_class_should_hook("_DASThermalPolicy"),
+        "dasd ignores unrelated thermal policy");
+  check(rw_das_policy_mnp_should_override("{MNP, 0.00, [{buddyComplete = 0}]}", false),
+        "dasd overrides buddyComplete = 0 MNP");
+  check(rw_das_policy_mnp_should_override("{MNP, 0.00, [{eligibleForRunning == 0}]}", true),
+        "dasd overrides eligibleForRunning == 0 MNP for sync activity");
+  check(!rw_das_policy_mnp_should_override("{MNP, 0.00, [{eligibleForRunning == 0}]}", false),
+        "dasd preserves eligibleForRunning == 0 MNP for unrelated activity");
+
   check(rw_das_activity_bypass_nq("com.apple.cloudphotod.sync.discretionary"),
         "dasd NQ bypasses cloudphotod activity");
+  check(rw_das_activity_bypass_nq("com.apple.CloudKit.SyncEngine.C571.user-requested-backup:C27B4D"),
+        "dasd NQ bypasses CloudKit SyncEngine activity");
   check(rw_das_activity_bypass_nq("com.apple.appleaccountd.sync"),
         "dasd NQ bypasses appleaccountd activity");
   check(rw_das_activity_bypass_nq("com.apple.amsaccountsd.bag"),

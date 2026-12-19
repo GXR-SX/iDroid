@@ -21919,7 +21919,28 @@ install_apsd_hooks(void)
 static pthread_mutex_t g_cd_mu = PTHREAD_MUTEX_INITIALIZER;
 static NSMutableDictionary<NSString *, id> *g_cd_local_store = nil;
 static volatile int g_cd_hooks_done = 0;
+static volatile int g_cd_xpc_absent = 0;
 static uint32_t g_cd_log_cnt = 0u;
+
+static bool
+rw_cd_probe_xpc_absent(void)
+{
+	uint32_t *bp = (uint32_t *)dlsym(RTLD_DEFAULT, "bootstrap_port");
+	if (bp == NULL || *bp == 0u) {
+		return true;
+	}
+	uint32_t sp = 0u;
+	if (rw_orig_bootstrap_look_up(*bp, "com.apple.coreduetd.context", &sp) != 0 || sp == 0u) {
+		return true;
+	}
+	uint32_t *self_task = (uint32_t *)dlsym(RTLD_DEFAULT, "mach_task_self_");
+	int (*dealloc_fn)(uint32_t, uint32_t) =
+	    (int (*)(uint32_t, uint32_t))dlsym(RTLD_DEFAULT, "mach_port_deallocate");
+	if (self_task != NULL && dealloc_fn != NULL) {
+		(void)dealloc_fn(*self_task, sp);
+	}
+	return false;
+}
 
 static NSString *
 rw_cd_extract_key_string(id keyPath)
@@ -21968,20 +21989,44 @@ rw_cd_fallback_object_for_key(NSString *keyStr)
 		return @100;
 	case RW_CD_KEY_INT_0:
 		return @0;
+	case RW_CD_KEY_INT_18447:
+		return @18447;
 	case RW_CD_KEY_NONE:
 	default:
 		return nil;
 	}
 }
 
+static BOOL
+rw_cd_store_local_object(id obj, NSString *ks)
+{
+	if (ks == nil || ks.UTF8String == NULL) {
+		return NO;
+	}
+	if (rw_cd_default_for_keypath(ks.UTF8String) != RW_CD_KEY_NONE ||
+	    rw_cstr_has_prefix(ks.UTF8String, "/device/")) {
+		pthread_mutex_lock(&g_cd_mu);
+		if (g_cd_local_store == nil) {
+			g_cd_local_store = [[NSMutableDictionary alloc] init];
+		}
+		g_cd_local_store[ks] = obj ?: [NSNull null];
+		pthread_mutex_unlock(&g_cd_mu);
+		return YES;
+	}
+	return NO;
+}
+
 static id (*orig_cd_obj_subscript)(id, SEL, id);
 static id
 hook_cd_obj_subscript(id self, SEL _cmd, id keyPath)
 {
-	id (*fn)(id, SEL, id) = __atomic_load_n(&orig_cd_obj_subscript, __ATOMIC_ACQUIRE);
-	id res = fn != NULL ? fn(self, _cmd, keyPath) : nil;
-	if (res != nil) {
-		return res;
+	id res = nil;
+	if (__atomic_load_n(&g_cd_xpc_absent, __ATOMIC_ACQUIRE) == 0) {
+		id (*fn)(id, SEL, id) = __atomic_load_n(&orig_cd_obj_subscript, __ATOMIC_ACQUIRE);
+		res = fn != NULL ? fn(self, _cmd, keyPath) : nil;
+		if (res != nil) {
+			return res;
+		}
 	}
 	NSString *ks = rw_cd_extract_key_string(keyPath);
 	id fb = rw_cd_fallback_object_for_key(ks);
@@ -21996,10 +22041,13 @@ static id (*orig_cd_obj_for_kp)(id, SEL, id);
 static id
 hook_cd_obj_for_kp(id self, SEL _cmd, id keyPath)
 {
-	id (*fn)(id, SEL, id) = __atomic_load_n(&orig_cd_obj_for_kp, __ATOMIC_ACQUIRE);
-	id res = fn != NULL ? fn(self, _cmd, keyPath) : nil;
-	if (res != nil) {
-		return res;
+	id res = nil;
+	if (__atomic_load_n(&g_cd_xpc_absent, __ATOMIC_ACQUIRE) == 0) {
+		id (*fn)(id, SEL, id) = __atomic_load_n(&orig_cd_obj_for_kp, __ATOMIC_ACQUIRE);
+		res = fn != NULL ? fn(self, _cmd, keyPath) : nil;
+		if (res != nil) {
+			return res;
+		}
 	}
 	NSString *ks = rw_cd_extract_key_string(keyPath);
 	id fb = rw_cd_fallback_object_for_key(ks);
@@ -22014,57 +22062,37 @@ static BOOL (*orig_cd_set_subscript)(id, SEL, id, id);
 static BOOL
 hook_cd_set_subscript(id self, SEL _cmd, id obj, id keyPath)
 {
-	BOOL (*fn)(id, SEL, id, id) = __atomic_load_n(&orig_cd_set_subscript, __ATOMIC_ACQUIRE);
-	BOOL ok = fn != NULL ? fn(self, _cmd, obj, keyPath) : NO;
-	if (ok) {
-		return YES;
-	}
-	NSString *ks = rw_cd_extract_key_string(keyPath);
-	if (ks != nil && ks.UTF8String != NULL &&
-	    (rw_cd_default_for_keypath(ks.UTF8String) != RW_CD_KEY_NONE ||
-	     rw_cstr_has_prefix(ks.UTF8String, "/device/"))) {
-		pthread_mutex_lock(&g_cd_mu);
-		if (g_cd_local_store == nil) {
-			g_cd_local_store = [[NSMutableDictionary alloc] init];
+	if (__atomic_load_n(&g_cd_xpc_absent, __ATOMIC_ACQUIRE) == 0) {
+		BOOL (*fn)(id, SEL, id, id) = __atomic_load_n(&orig_cd_set_subscript, __ATOMIC_ACQUIRE);
+		if (fn != NULL && fn(self, _cmd, obj, keyPath)) {
+			return YES;
 		}
-		g_cd_local_store[ks] = obj ?: [NSNull null];
-		pthread_mutex_unlock(&g_cd_mu);
-		return YES;
 	}
-	return NO;
+	return rw_cd_store_local_object(obj, rw_cd_extract_key_string(keyPath));
 }
 
 static BOOL (*orig_cd_set_for_kp)(id, SEL, id, id);
 static BOOL
 hook_cd_set_for_kp(id self, SEL _cmd, id obj, id keyPath)
 {
-	BOOL (*fn)(id, SEL, id, id) = __atomic_load_n(&orig_cd_set_for_kp, __ATOMIC_ACQUIRE);
-	BOOL ok = fn != NULL ? fn(self, _cmd, obj, keyPath) : NO;
-	if (ok) {
-		return YES;
-	}
-	NSString *ks = rw_cd_extract_key_string(keyPath);
-	if (ks != nil && ks.UTF8String != NULL &&
-	    (rw_cd_default_for_keypath(ks.UTF8String) != RW_CD_KEY_NONE ||
-	     rw_cstr_has_prefix(ks.UTF8String, "/device/"))) {
-		pthread_mutex_lock(&g_cd_mu);
-		if (g_cd_local_store == nil) {
-			g_cd_local_store = [[NSMutableDictionary alloc] init];
+	if (__atomic_load_n(&g_cd_xpc_absent, __ATOMIC_ACQUIRE) == 0) {
+		BOOL (*fn)(id, SEL, id, id) = __atomic_load_n(&orig_cd_set_for_kp, __ATOMIC_ACQUIRE);
+		if (fn != NULL && fn(self, _cmd, obj, keyPath)) {
+			return YES;
 		}
-		g_cd_local_store[ks] = obj ?: [NSNull null];
-		pthread_mutex_unlock(&g_cd_mu);
-		return YES;
 	}
-	return NO;
+	return rw_cd_store_local_object(obj, rw_cd_extract_key_string(keyPath));
 }
 
 static BOOL (*orig_cd_has_knowledge)(id, SEL, id);
 static BOOL
 hook_cd_has_knowledge(id self, SEL _cmd, id keyPath)
 {
-	BOOL (*fn)(id, SEL, id) = __atomic_load_n(&orig_cd_has_knowledge, __ATOMIC_ACQUIRE);
-	if (fn != NULL && fn(self, _cmd, keyPath)) {
-		return YES;
+	if (__atomic_load_n(&g_cd_xpc_absent, __ATOMIC_ACQUIRE) == 0) {
+		BOOL (*fn)(id, SEL, id) = __atomic_load_n(&orig_cd_has_knowledge, __ATOMIC_ACQUIRE);
+		if (fn != NULL && fn(self, _cmd, keyPath)) {
+			return YES;
+		}
 	}
 	NSString *ks = rw_cd_extract_key_string(keyPath);
 	if (ks == nil || ks.UTF8String == NULL) {
@@ -22085,6 +22113,9 @@ install_coreduet_context_hooks(void)
 	if (objc_getClass("_CDClientContext") == Nil) {
 		return;
 	}
+	if (rw_cd_probe_xpc_absent()) {
+		__atomic_store_n(&g_cd_xpc_absent, 1, __ATOMIC_RELEASE);
+	}
 	int cnt = 0;
 	cnt += rw_hook_method("_CDClientContext", "objectForKeyedSubscript:", false,
 	    (IMP)hook_cd_obj_subscript, (IMP *)&orig_cd_obj_subscript) ? 1 : 0;
@@ -22102,7 +22133,16 @@ install_coreduet_context_hooks(void)
 	}
 }
 
-/* dasd Network Quality Policy hooks */
+/* dasd Network Quality / Buddy Complete / User Requested Backup Policy hooks */
+#define RW_DAS_POLICY_MAX_HOOKS 16
+typedef struct {
+	Class cls;
+	IMP orig_resp;
+} rw_das_policy_slot_t;
+
+static pthread_mutex_t g_das_pol_mu = PTHREAD_MUTEX_INITIALIZER;
+static rw_das_policy_slot_t g_das_pol_slots[RW_DAS_POLICY_MAX_HOOKS];
+static size_t g_das_pol_count = 0u;
 static volatile int g_dasd_nq_hooks_done = 0;
 static uint32_t g_dasd_nq_log_cnt = 0u;
 
@@ -22112,7 +22152,9 @@ rw_das_activity_should_bypass_nq(id activity)
 	if (activity == nil) {
 		return false;
 	}
-	static const char *const kSels[] = { "name", "bundleId", "groupName", "launchReason" };
+	static const char *const kSels[] = {
+		"name", "bundleId", "groupName", "launchReason", "serviceName"
+	};
 	for (size_t i = 0; i < sizeof(kSels) / sizeof(kSels[0]); i++) {
 		SEL s = sel_registerName(kSels[i]);
 		if ([activity respondsToSelector:s]) {
@@ -22124,7 +22166,35 @@ rw_das_activity_should_bypass_nq(id activity)
 			}
 		}
 	}
+	SEL s_rel = sel_registerName("relatedApplications");
+	if ([activity respondsToSelector:s_rel]) {
+		id rel = ((id (*)(id, SEL))objc_msgSend)(activity, s_rel);
+		if ([rel isKindOfClass:[NSArray class]]) {
+			for (id item in (NSArray *)rel) {
+				if ([item isKindOfClass:[NSString class]] &&
+				    ((NSString *)item).UTF8String != NULL &&
+				    rw_das_activity_bypass_nq(((NSString *)item).UTF8String)) {
+					return true;
+				}
+			}
+		}
+	}
 	return false;
+}
+
+static IMP
+rw_das_policy_find_orig(id self)
+{
+	Class cls = object_getClass(self);
+	while (cls != Nil) {
+		for (size_t i = 0; i < g_das_pol_count; i++) {
+			if (g_das_pol_slots[i].cls == cls) {
+				return g_das_pol_slots[i].orig_resp;
+			}
+		}
+		cls = class_getSuperclass(cls);
+	}
+	return NULL;
 }
 
 static BOOL (*orig_das_nq_applies)(id, SEL, id);
@@ -22132,7 +22202,7 @@ static BOOL
 hook_das_nq_applies(id self, SEL _cmd, id activity)
 {
 	if (g_is_dasd && rw_das_activity_should_bypass_nq(activity)) {
-		if (__atomic_fetch_add(&g_dasd_nq_log_cnt, 1u, __ATOMIC_RELAXED) < 12u) {
+		if (__atomic_fetch_add(&g_dasd_nq_log_cnt, 1u, __ATOMIC_RELAXED) < 16u) {
 			rw_log("redwood_store[dasd]: _DASNetworkQualityPolicy bypassed for %s\n",
 			    [[activity description] UTF8String] ?: "activity");
 		}
@@ -22142,18 +22212,18 @@ hook_das_nq_applies(id self, SEL _cmd, id activity)
 	return fn != NULL ? fn(self, _cmd, activity) : NO;
 }
 
-static id (*orig_das_nq_response)(id, SEL, id, id);
 static id
-hook_das_nq_response(id self, SEL _cmd, id activity, id state)
+hook_das_policy_response(id self, SEL _cmd, id activity, id state)
 {
-	id (*fn)(id, SEL, id, id) = __atomic_load_n(&orig_das_nq_response, __ATOMIC_ACQUIRE);
-	id resp = fn != NULL ? fn(self, _cmd, activity, state) : nil;
+	IMP orig = rw_das_policy_find_orig(self);
+	id resp = orig != NULL ? ((id (*)(id, SEL, id, id))orig)(self, _cmd, activity, state) : nil;
 	if (!g_is_dasd || resp == nil) {
 		return resp;
 	}
 	NSString *desc = [resp description];
+	bool is_sync = rw_das_activity_should_bypass_nq(activity);
 	if (desc != nil && desc.UTF8String != NULL &&
-	    rw_das_nq_response_is_missing_telemetry_mnp(desc.UTF8String)) {
+	    rw_das_policy_mnp_should_override(desc.UTF8String, is_sync)) {
 		SEL sel_rat = sel_registerName("rationale");
 		id rationale = [resp respondsToSelector:sel_rat]
 		    ? ((id (*)(id, SEL))objc_msgSend)(resp, sel_rat) : nil;
@@ -22174,8 +22244,10 @@ hook_das_nq_response(id self, SEL _cmd, id activity, id state)
 			cp = resp;
 		}
 		if (cp != nil) {
-			if (__atomic_fetch_add(&g_dasd_nq_log_cnt, 1u, __ATOMIC_RELAXED) < 12u) {
-				rw_log("redwood_store[dasd]: _DASNetworkQualityPolicy MNP(Observed:0.00) -> CanProceed\n");
+			if (__atomic_fetch_add(&g_dasd_nq_log_cnt, 1u, __ATOMIC_RELAXED) < 24u) {
+				rw_log("redwood_store[dasd]: %s MNP -> CanProceed (%s)\n",
+				    class_getName(object_getClass(self)) ?: "policy",
+				    desc.UTF8String);
 			}
 			return cp;
 		}
@@ -22183,22 +22255,74 @@ hook_das_nq_response(id self, SEL _cmd, id activity, id state)
 	return resp;
 }
 
+static bool
+rw_das_hook_policy_class(Class cls)
+{
+	const char *name = class_getName(cls);
+	if (name == NULL || !rw_das_policy_class_should_hook(name)) {
+		return false;
+	}
+	SEL sel = sel_registerName("responseForActivity:withState:");
+	Method m = class_getInstanceMethod(cls, sel);
+	if (m == NULL) {
+		return false;
+	}
+	IMP cur = method_getImplementation(m);
+	if (cur == (IMP)hook_das_policy_response) {
+		return false;
+	}
+	pthread_mutex_lock(&g_das_pol_mu);
+	if (g_das_pol_count >= RW_DAS_POLICY_MAX_HOOKS) {
+		pthread_mutex_unlock(&g_das_pol_mu);
+		return false;
+	}
+	for (size_t i = 0; i < g_das_pol_count; i++) {
+		if (g_das_pol_slots[i].cls == cls) {
+			pthread_mutex_unlock(&g_das_pol_mu);
+			return false;
+		}
+	}
+	IMP orig_out = NULL;
+	bool ok = rw_hook_method(name, "responseForActivity:withState:", false,
+	    (IMP)hook_das_policy_response, &orig_out);
+	if (ok && orig_out != NULL && orig_out != (IMP)hook_das_policy_response) {
+		g_das_pol_slots[g_das_pol_count].cls = cls;
+		g_das_pol_slots[g_das_pol_count].orig_resp = orig_out;
+		g_das_pol_count++;
+		pthread_mutex_unlock(&g_das_pol_mu);
+		rw_log("redwood_store[dasd]: hooked policy %s\n", name);
+		return true;
+	}
+	pthread_mutex_unlock(&g_das_pol_mu);
+	return false;
+}
+
 static void
 install_dasd_policy_hooks(void)
 {
-	if (!g_is_dasd || __atomic_load_n(&g_dasd_nq_hooks_done, __ATOMIC_ACQUIRE) != 0) {
-		return;
-	}
-	if (objc_getClass("_DASNetworkQualityPolicy") == Nil) {
+	if (!g_is_dasd) {
 		return;
 	}
 	int cnt = 0;
-	cnt += rw_hook_method("_DASNetworkQualityPolicy", "appliesToActivity:", false,
-	    (IMP)hook_das_nq_applies, (IMP *)&orig_das_nq_applies) ? 1 : 0;
-	cnt += rw_hook_method("_DASNetworkQualityPolicy", "responseForActivity:withState:", false,
-	    (IMP)hook_das_nq_response, (IMP *)&orig_das_nq_response) ? 1 : 0;
+	if (__atomic_load_n(&g_dasd_nq_hooks_done, __ATOMIC_ACQUIRE) == 0 &&
+	    objc_getClass("_DASNetworkQualityPolicy") != Nil) {
+		cnt += rw_hook_method("_DASNetworkQualityPolicy", "appliesToActivity:", false,
+		    (IMP)hook_das_nq_applies, (IMP *)&orig_das_nq_applies) ? 1 : 0;
+		if (cnt > 0) {
+			__atomic_store_n(&g_dasd_nq_hooks_done, 1, __ATOMIC_RELEASE);
+		}
+	}
+	unsigned int num_classes = 0u;
+	Class *classes = objc_copyClassList(&num_classes);
+	if (classes != NULL) {
+		for (unsigned int i = 0u; i < num_classes; i++) {
+			if (rw_das_hook_policy_class(classes[i])) {
+				cnt++;
+			}
+		}
+		free(classes);
+	}
 	if (cnt > 0) {
-		__atomic_store_n(&g_dasd_nq_hooks_done, 1, __ATOMIC_RELEASE);
 		rw_record_boot_hooks(RW_GRP_AA, cnt);
 	}
 }
