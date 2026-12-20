@@ -4483,6 +4483,7 @@ rw_fp_log_json_fail(NSData *d, NSError *e, void *retaddr, const char *srcTag)
 
 static bool rw_fp_xattr_should_log(uint32_t tag, uintptr_t caller);
 static void rw_fp_install_c_rebinds(void);
+static void rw_fp_install_evict_diag_hooks(void);
 
 static id
 hook_fp_json_obj(id self, SEL _cmd, id data, NSUInteger opt, NSError *__autoreleasing *error)
@@ -4632,6 +4633,7 @@ rw_install_fpd_hooks(void)
 	}
 	if (g_is_fileproviderd) {
 		rw_fp_install_c_rebinds();
+		rw_fp_install_evict_diag_hooks();
 		static bool done_fp_nsdata = false;
 		if (!done_fp_nsdata && objc_getClass("NSData") != Nil) {
 			static id (*orig_fp_nsdata_url)(id, SEL, id, NSUInteger, NSError *__autoreleasing *);
@@ -6084,6 +6086,97 @@ RW_DYLD_INTERPOSE(rw_fp_interpose_flistxattr, flistxattr);
 RW_DYLD_INTERPOSE(rw_fp_interpose_read, read);
 RW_DYLD_INTERPOSE(rw_fp_interpose_pread, pread);
 
+typedef int (*rw_sqlite3_bind_int_fn)(void *, int, int);
+typedef int (*rw_sqlite3_bind_int64_fn)(void *, int, int64_t);
+typedef const char *(*rw_sqlite3_sql_fn)(void *);
+
+static rw_sqlite3_bind_int_fn g_orig_sqlite3_bind_int = NULL;
+static rw_sqlite3_bind_int64_fn g_orig_sqlite3_bind_int64 = NULL;
+static rw_sqlite3_sql_fn g_orig_sqlite3_sql = NULL;
+static uint32_t g_fp_sql_evict_cnt = 0u;
+static uint32_t g_fp_evict_objc_cnt = 0u;
+
+static bool
+rw_fp_contains_ci(const char *hay, const char *needle)
+{
+	if (hay == NULL || needle == NULL || needle[0] == '\0') {
+		return false;
+	}
+	size_t nlen = strlen(needle);
+	for (const char *p = hay; *p != '\0'; p++) {
+		size_t i = 0u;
+		while (i < nlen && p[i] != '\0' &&
+		    rw_dd_ascii_tolower((unsigned char)p[i]) == rw_dd_ascii_tolower((unsigned char)needle[i])) {
+			i++;
+		}
+		if (i == nlen) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static void
+rw_fp_log_sql_evict_bind(const char *fn, void *stmt, int idx, int64_t val)
+{
+	if (!g_is_fileproviderd || t_in_fp_xattr_diag > 0 || stmt == NULL ||
+	    g_orig_sqlite3_sql == NULL ||
+	    __atomic_load_n(&g_fp_sql_evict_cnt, __ATOMIC_RELAXED) >= 24u) {
+		return;
+	}
+	const char *sql = g_orig_sqlite3_sql(stmt);
+	if (sql == NULL ||
+	    !rw_fp_contains_ci(sql, "fs_snapshot") ||
+	    !rw_fp_contains_ci(sql, "evictable") ||
+	    (!rw_fp_contains_ci(sql, "insert") && !rw_fp_contains_ci(sql, "update"))) {
+		return;
+	}
+	if (__atomic_fetch_add(&g_fp_sql_evict_cnt, 1u, __ATOMIC_RELAXED) >= 24u) {
+		return;
+	}
+	t_in_fp_xattr_diag++;
+	void *bt[10];
+	int n = backtrace(bt, 10);
+	char frames[384] = "";
+	size_t pos = 0u;
+	for (int i = 1; i < n && i < 7 && pos + 16u < sizeof(frames); i++) {
+		char one[128] = "";
+		rw_format_caller_frame(bt[i], one, sizeof(one));
+		const char *s = one;
+		if (strncmp(s, " call=", 6u) == 0) {
+			s += 6u;
+		} else if (s[0] == ' ') {
+			s++;
+		}
+		if (s[0] == '\0') {
+			continue;
+		}
+		int w = snprintf(frames + pos, sizeof(frames) - pos, "%s%s",
+		    pos > 0u ? " <- " : "", s);
+		if (w <= 0 || pos + (size_t)w >= sizeof(frames)) {
+			break;
+		}
+		pos += (size_t)w;
+	}
+	rw_log("redwood_store[fileproviderd]: FP sql_bind fn=%s idx=%d val=%lld bt=[%s] sql=%.160s\n",
+	    fn, idx, (long long)val, frames[0] != '\0' ? frames : "none", sql);
+	t_in_fp_xattr_diag--;
+}
+
+static int
+rw_fp_hook_sqlite3_bind_int(void *stmt, int idx, int val)
+{
+	rw_fp_log_sql_evict_bind("bind_int", stmt, idx, (int64_t)val);
+	return g_orig_sqlite3_bind_int != NULL ? g_orig_sqlite3_bind_int(stmt, idx, val) : 0;
+}
+
+static int
+rw_fp_hook_sqlite3_bind_int64(void *stmt, int idx, int64_t val)
+{
+	rw_fp_log_sql_evict_bind("bind_int64", stmt, idx, val);
+	return g_orig_sqlite3_bind_int64 != NULL ? g_orig_sqlite3_bind_int64(stmt, idx, val) : 0;
+}
+
 static void
 rw_fp_install_c_rebinds(void)
 {
@@ -6092,11 +6185,215 @@ rw_fp_install_c_rebinds(void)
 		return;
 	}
 	done = true;
-	struct rebinding rebs[] = {
-		{ "exit", (void *)rw_fp_interpose_exit, NULL },
-		{ "_exit", (void *)rw_fp_interpose__exit, NULL },
+	g_orig_sqlite3_bind_int = (rw_sqlite3_bind_int_fn)dlsym(RTLD_DEFAULT, "sqlite3_bind_int");
+	g_orig_sqlite3_bind_int64 = (rw_sqlite3_bind_int64_fn)dlsym(RTLD_DEFAULT, "sqlite3_bind_int64");
+	g_orig_sqlite3_sql = (rw_sqlite3_sql_fn)dlsym(RTLD_DEFAULT, "sqlite3_sql");
+	struct rebinding rebs[4];
+	size_t n = 0u;
+	rebs[n++] = (struct rebinding){ "exit", (void *)rw_fp_interpose_exit, NULL };
+	rebs[n++] = (struct rebinding){ "_exit", (void *)rw_fp_interpose__exit, NULL };
+	if (g_orig_sqlite3_bind_int != NULL) {
+		rebs[n++] = (struct rebinding){ "sqlite3_bind_int", (void *)rw_fp_hook_sqlite3_bind_int, NULL };
+	}
+	if (g_orig_sqlite3_bind_int64 != NULL) {
+		rebs[n++] = (struct rebinding){ "sqlite3_bind_int64", (void *)rw_fp_hook_sqlite3_bind_int64, NULL };
+	}
+	int rc = rebind_symbols(rebs, n);
+	rw_log("redwood_store[fileproviderd]: FP c_rebinds rc=%d n=%lu bi=%d bi64=%d sql=%d\n",
+	    rc, (unsigned long)n,
+	    g_orig_sqlite3_bind_int != NULL ? 1 : 0,
+	    g_orig_sqlite3_bind_int64 != NULL ? 1 : 0,
+	    g_orig_sqlite3_sql != NULL ? 1 : 0);
+}
+
+static bool
+rw_fp_arg_is_kind(Method m, unsigned int idx, char want)
+{
+	char *t = method_copyArgumentType(m, idx);
+	if (t == NULL) {
+		return false;
+	}
+	bool ok = false;
+	if (want == '@') {
+		ok = (t[0] == '@');
+	} else if (want == 'b') {
+		ok = (t[0] == '@' && t[1] == '?');
+	} else if (want == 's') {
+		ok = (t[0] == 'Q' || t[0] == 'q' || t[0] == 'I' || t[0] == 'i' ||
+		    t[0] == 'B' || t[0] == 'c' || t[0] == 'C');
+	}
+	free(t);
+	return ok;
+}
+
+static void
+rw_fp_fmt_evict_target(id obj, char *out, size_t cap)
+{
+	if (out == NULL || cap == 0u) {
+		return;
+	}
+	if (obj == nil) {
+		strlcpy(out, "nil", cap);
+		return;
+	}
+	if ([obj isKindOfClass:[NSURL class]]) {
+		NSString *p = [(NSURL *)obj path];
+		char tail[96] = "nil";
+		rw_fp_sanitize_path_tail(p != nil ? p.UTF8String : NULL, tail, sizeof(tail));
+		snprintf(out, cap, "url=%.96s", tail);
+		return;
+	}
+	const char *cn = object_getClassName(obj);
+	snprintf(out, cap, "cls=%s", cn != NULL ? cn : "?");
+}
+
+static void (^rw_fp_wrap_evict_comp(const char *tag, unsigned long reason, id target,
+    void (^origComp)(id)))(id)
+{
+	if (__atomic_fetch_add(&g_fp_evict_objc_cnt, 1u, __ATOMIC_RELAXED) >= 24u) {
+		return origComp;
+	}
+	char tbuf[128] = "";
+	rw_fp_fmt_evict_target(target, tbuf, sizeof(tbuf));
+	rw_log("redwood_store[fileproviderd]: FP evict_call %s reason=%lu %s\n", tag, reason, tbuf);
+	if (origComp == nil) {
+		return nil;
+	}
+	void (^saved)(id) = [origComp copy];
+	return ^void(id err) {
+		if ([err isKindOfClass:[NSError class]]) {
+			NSError *e = (NSError *)err;
+			rw_log("redwood_store[fileproviderd]: FP evict_done %s err=%s:%ld\n",
+			    tag, e.domain.UTF8String != NULL ? e.domain.UTF8String : "?", (long)e.code);
+		} else {
+			rw_log("redwood_store[fileproviderd]: FP evict_done %s ok=1\n", tag);
+		}
+		saved(err);
 	};
-	(void)rebind_symbols(rebs, sizeof(rebs) / sizeof(rebs[0]));
+}
+
+static void
+rw_fp_install_evict_diag_hooks(void)
+{
+	static bool d_dom_id = false;
+	static bool d_xpc_id = false;
+	static bool d_xpc_url = false;
+	static bool d_ext_url = false;
+	static bool d_ext_id = false;
+	if (!g_is_fileproviderd) {
+		return;
+	}
+	Class c_dom = objc_getClass("FPDXPCDomainServicer");
+	if (!d_dom_id && c_dom != Nil) {
+		static void (*orig_fn)(id, SEL, id, id);
+		SEL sel = sel_registerName("evictItemWithIdentifier:completionHandler:");
+		Method m = class_getInstanceMethod(c_dom, sel);
+		if (m != NULL && method_getNumberOfArguments(m) == 4u &&
+		    rw_fp_arg_is_kind(m, 2u, '@') && rw_fp_arg_is_kind(m, 3u, 'b')) {
+			if (rw_hook_method("FPDXPCDomainServicer", "evictItemWithIdentifier:completionHandler:",
+			        false, imp_implementationWithBlock(^void(id self, id ident, void (^comp)(id)) {
+				        id wrapped = rw_fp_wrap_evict_comp("dom.id", 0UL, ident, comp);
+				        if (orig_fn != NULL) orig_fn(self, sel, ident, wrapped);
+			        }), (IMP *)&orig_fn)) {
+				d_dom_id = true;
+				rw_log("redwood_store[fileproviderd]: FP evict_diag armed dom.id\n");
+			}
+		} else if (m != NULL) {
+			d_dom_id = true;
+			rw_log("redwood_store[fileproviderd]: FP evict_diag skip dom.id enc=%s\n",
+			    method_getTypeEncoding(m) != NULL ? method_getTypeEncoding(m) : "?");
+		}
+	}
+	Class c_xpc = objc_getClass("FPDXPCServicer");
+	if (!d_xpc_id && c_xpc != Nil) {
+		static void (*orig_fn)(id, SEL, id, NSUInteger, id);
+		SEL sel = sel_registerName("evictItemWithID:evictionReason:completionHandler:");
+		Method m = class_getInstanceMethod(c_xpc, sel);
+		if (m != NULL && method_getNumberOfArguments(m) == 5u &&
+		    rw_fp_arg_is_kind(m, 2u, '@') && rw_fp_arg_is_kind(m, 3u, 's') &&
+		    rw_fp_arg_is_kind(m, 4u, 'b')) {
+			if (rw_hook_method("FPDXPCServicer", "evictItemWithID:evictionReason:completionHandler:",
+			        false, imp_implementationWithBlock(^void(id self, id itemID, NSUInteger reason, void (^comp)(id)) {
+				        id wrapped = rw_fp_wrap_evict_comp("xpc.id", (unsigned long)reason, itemID, comp);
+				        if (orig_fn != NULL) orig_fn(self, sel, itemID, reason, wrapped);
+			        }), (IMP *)&orig_fn)) {
+				d_xpc_id = true;
+				rw_log("redwood_store[fileproviderd]: FP evict_diag armed xpc.id\n");
+			}
+		} else if (m != NULL) {
+			d_xpc_id = true;
+			rw_log("redwood_store[fileproviderd]: FP evict_diag skip xpc.id enc=%s\n",
+			    method_getTypeEncoding(m) != NULL ? method_getTypeEncoding(m) : "?");
+		}
+	}
+	if (!d_xpc_url && c_xpc != Nil) {
+		static void (*orig_fn)(id, SEL, id, NSUInteger, id, NSUInteger, id);
+		SEL sel = sel_registerName("evictItemAtURL:evenIfEnumeratingFP:andClearACLForConsumer:evictionReason:completionHandler:");
+		Method m = class_getInstanceMethod(c_xpc, sel);
+		if (m != NULL && method_getNumberOfArguments(m) == 7u &&
+		    rw_fp_arg_is_kind(m, 2u, '@') && rw_fp_arg_is_kind(m, 3u, 's') &&
+		    rw_fp_arg_is_kind(m, 4u, '@') && rw_fp_arg_is_kind(m, 5u, 's') &&
+		    rw_fp_arg_is_kind(m, 6u, 'b')) {
+			if (rw_hook_method("FPDXPCServicer",
+			        "evictItemAtURL:evenIfEnumeratingFP:andClearACLForConsumer:evictionReason:completionHandler:",
+			        false, imp_implementationWithBlock(^void(id self, id url, NSUInteger evenIf, id consumer, NSUInteger reason, void (^comp)(id)) {
+				        id wrapped = rw_fp_wrap_evict_comp("xpc.url", (unsigned long)reason, url, comp);
+				        if (orig_fn != NULL) orig_fn(self, sel, url, evenIf, consumer, reason, wrapped);
+			        }), (IMP *)&orig_fn)) {
+				d_xpc_url = true;
+				rw_log("redwood_store[fileproviderd]: FP evict_diag armed xpc.url\n");
+			}
+		} else if (m != NULL) {
+			d_xpc_url = true;
+			rw_log("redwood_store[fileproviderd]: FP evict_diag skip xpc.url enc=%s\n",
+			    method_getTypeEncoding(m) != NULL ? method_getTypeEncoding(m) : "?");
+		}
+	}
+	Class c_ext = objc_getClass("FPDDomainExtensionBackend");
+	if (!d_ext_url && c_ext != Nil) {
+		static void (*orig_fn)(id, SEL, id, NSUInteger, id, id);
+		SEL sel = sel_registerName("evictItemAtURL:evictionReason:request:completionHandler:");
+		Method m = class_getInstanceMethod(c_ext, sel);
+		if (m != NULL && method_getNumberOfArguments(m) == 6u &&
+		    rw_fp_arg_is_kind(m, 2u, '@') && rw_fp_arg_is_kind(m, 3u, 's') &&
+		    rw_fp_arg_is_kind(m, 4u, '@') && rw_fp_arg_is_kind(m, 5u, 'b')) {
+			if (rw_hook_method("FPDDomainExtensionBackend",
+			        "evictItemAtURL:evictionReason:request:completionHandler:",
+			        false, imp_implementationWithBlock(^void(id self, id url, NSUInteger reason, id req, void (^comp)(id)) {
+				        id wrapped = rw_fp_wrap_evict_comp("ext.url", (unsigned long)reason, url, comp);
+				        if (orig_fn != NULL) orig_fn(self, sel, url, reason, req, wrapped);
+			        }), (IMP *)&orig_fn)) {
+				d_ext_url = true;
+				rw_log("redwood_store[fileproviderd]: FP evict_diag armed ext.url\n");
+			}
+		} else if (m != NULL) {
+			d_ext_url = true;
+			rw_log("redwood_store[fileproviderd]: FP evict_diag skip ext.url enc=%s\n",
+			    method_getTypeEncoding(m) != NULL ? method_getTypeEncoding(m) : "?");
+		}
+	}
+	if (!d_ext_id && c_ext != Nil) {
+		static void (*orig_fn)(id, SEL, id, NSUInteger, id, id);
+		SEL sel = sel_registerName("evictItemWithID:evictionReason:request:completionHandler:");
+		Method m = class_getInstanceMethod(c_ext, sel);
+		if (m != NULL && method_getNumberOfArguments(m) == 6u &&
+		    rw_fp_arg_is_kind(m, 2u, '@') && rw_fp_arg_is_kind(m, 3u, 's') &&
+		    rw_fp_arg_is_kind(m, 4u, '@') && rw_fp_arg_is_kind(m, 5u, 'b')) {
+			if (rw_hook_method("FPDDomainExtensionBackend",
+			        "evictItemWithID:evictionReason:request:completionHandler:",
+			        false, imp_implementationWithBlock(^void(id self, id itemID, NSUInteger reason, id req, void (^comp)(id)) {
+				        id wrapped = rw_fp_wrap_evict_comp("ext.id", (unsigned long)reason, itemID, comp);
+				        if (orig_fn != NULL) orig_fn(self, sel, itemID, reason, req, wrapped);
+			        }), (IMP *)&orig_fn)) {
+				d_ext_id = true;
+				rw_log("redwood_store[fileproviderd]: FP evict_diag armed ext.id\n");
+			}
+		} else if (m != NULL) {
+			d_ext_id = true;
+			rw_log("redwood_store[fileproviderd]: FP evict_diag skip ext.id enc=%s\n",
+			    method_getTypeEncoding(m) != NULL ? method_getTypeEncoding(m) : "?");
+		}
+	}
 }
 
 RW_DYLD_INTERPOSE(hook_fp_bootstrap_look_up, rw_orig_bootstrap_look_up);
