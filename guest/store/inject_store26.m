@@ -10090,8 +10090,6 @@ typedef id (*rw_nserror_init_fn_t)(__attribute__((ns_consumed)) id, SEL, id, NSI
 static rw_nserror_init_fn_t orig_nserror_init = NULL;
 static uint32_t g_nserror_diag_cnt = 0u;
 static uint32_t g_cloudd_real_err_cnt = 0u;
-static uint32_t g_bird_4355_bt_cnt = 0u;
-static uint32_t g_bird_sql12_bt_cnt = 0u;
 static uint32_t g_osstat_neg1_cnt = 0u;
 static uint32_t g_osstat_neg10814_cnt = 0u;
 static uint32_t g_osstat_neg10813_cnt = 0u;
@@ -10114,42 +10112,6 @@ rw_is_cloudd_noise_error(const char *ds, NSInteger code)
 		return true;
 	}
 	return false;
-}
-
-static void
-rw_log_symbol_bt_for_diag(const char *tag, int max_frames)
-{
-	void *bt[16];
-	if (max_frames > 16) {
-		max_frames = 16;
-	}
-	int nframes = backtrace(bt, max_frames);
-	for (int i = 1; i < nframes; i++) {
-		if (bt[i] == NULL) {
-			continue;
-		}
-		Dl_info di;
-		if (dladdr(bt[i], &di) != 0 && di.dli_fname != NULL) {
-			const char *b = strrchr(di.dli_fname, '/');
-			b = b != NULL ? b + 1 : di.dli_fname;
-			if (strcmp(b, "libidroid_store.dylib") == 0) {
-				continue;
-			}
-			unsigned long off = (di.dli_fbase != NULL)
-			    ? (unsigned long)((uintptr_t)bt[i] - (uintptr_t)di.dli_fbase) : 0UL;
-			if (di.dli_sname != NULL && di.dli_sname[0] != '\0') {
-				unsigned long soff = (di.dli_saddr != NULL)
-				    ? (unsigned long)((uintptr_t)bt[i] - (uintptr_t)di.dli_saddr) : 0UL;
-				rw_log("redwood_store[%s]: %s bt[%d]=%s+0x%lx (%s+0x%lx)\n",
-				    g_proc, tag, i, b, off, di.dli_sname, soff);
-			} else {
-				rw_log("redwood_store[%s]: %s bt[%d]=%s+0x%lx\n",
-				    g_proc, tag, i, b, off);
-			}
-		} else {
-			rw_log("redwood_store[%s]: %s bt[%d]=%p\n", g_proc, tag, i, bt[i]);
-		}
-	}
 }
 
 static void
@@ -10209,12 +10171,9 @@ hook_nserror_init(__attribute__((ns_consumed)) id self, SEL _cmd, id domain, NSI
 	bool is_bird = (strcmp(g_proc, "bird") == 0);
 	bool cloudd_may_have_room = g_is_cloudd &&
 	    __atomic_load_n(&g_cloudd_real_err_cnt, __ATOMIC_RELAXED) < 64u;
-	bool bird_bt_may_have_room = is_bird &&
-	    ((code == 4355 && __atomic_load_n(&g_bird_4355_bt_cnt, __ATOMIC_RELAXED) < 3u) ||
-	     (code == 12 && __atomic_load_n(&g_bird_sql12_bt_cnt, __ATOMIC_RELAXED) < 2u));
 	if (ret != nil && t_in_nserror_diag == 0 && domain != nil &&
 	    (__atomic_load_n(&g_nserror_diag_cnt, __ATOMIC_RELAXED) < 128u ||
-	     cloudd_may_have_room || bird_bt_may_have_room)) {
+	     cloudd_may_have_room)) {
 		t_in_nserror_diag++;
 		NSString *dom = [domain isKindOfClass:[NSString class]] ? (NSString *)domain : nil;
 		const char *ds = dom != nil ? dom.UTF8String : NULL;
@@ -10273,19 +10232,10 @@ hook_nserror_init(__attribute__((ns_consumed)) id self, SEL _cmd, id domain, NSI
 				    (strcmp(ds, "NSPOSIXErrorDomain") == 0 && code != 2 && code != 17));
 			}
 		}
-		bool emit_bird_4355_bt = false;
-		bool emit_bird_sql12_bt = false;
 		bool allow_emit = false;
 		if (emit) {
-			if (is_bird && ds != NULL && strcmp(ds, "NSCocoaErrorDomain") == 0 && code == 4355) {
-				emit_bird_4355_bt = (__atomic_fetch_add(&g_bird_4355_bt_cnt, 1u, __ATOMIC_RELAXED) < 3u);
-			} else if (is_bird && ds != NULL && strcmp(ds, "SqliteErrorDomain") == 0 && code == 12) {
-				emit_bird_sql12_bt = (__atomic_fetch_add(&g_bird_sql12_bt_cnt, 1u, __ATOMIC_RELAXED) < 2u);
-			}
 			if (cloudd_real) {
 				allow_emit = (__atomic_fetch_add(&g_cloudd_real_err_cnt, 1u, __ATOMIC_RELAXED) < 64u);
-			} else if (emit_bird_4355_bt || emit_bird_sql12_bt) {
-				allow_emit = true;
 			} else {
 				allow_emit = (__atomic_fetch_add(&g_nserror_diag_cnt, 1u, __ATOMIC_RELAXED) < 128u);
 			}
@@ -10338,11 +10288,6 @@ hook_nserror_init(__attribute__((ns_consumed)) id self, SEL _cmd, id domain, NSI
 			}
 			rw_log("redwood_store[%s]: NSError %s:%ld %.96s ui=[%s] p=%.120s dbg=%.240s%s%s%s %s\n",
 			    g_proc, ds, (long)code, ls, ukeys, ps, dbgs, ext_loc, ls_loc, caller_loc, detail);
-			if (emit_bird_4355_bt) {
-				rw_log_symbol_bt_for_diag("bird4355", 14);
-			} else if (emit_bird_sql12_bt) {
-				rw_log_symbol_bt_for_diag("birdsql12", 10);
-			}
 		}
 		t_in_nserror_diag--;
 	}

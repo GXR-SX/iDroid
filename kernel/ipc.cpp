@@ -4160,21 +4160,6 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
             }
             const bool timed_out =
                 send_nonblock || (has_send_timeout && a.timeout_ms > 0 && remaining_ns(send_deadline) <= 0);
-            const char* slash = strrchr(g_exe_path, '/');
-            const char* proc_base = slash ? slash + 1 : g_exe_path;
-            if (!strcmp(proc_base, "fileproviderd") || !strcmp(proc_base, "bird") ||
-                !strcmp(proc_base, "cloudd") || !strcmp(proc_base, "Files") ||
-                !strcmp(proc_base, "com.apple.CloudDocs.iCloudDriveFileProvider") ||
-                !strcmp(proc_base, "cloudphotod") || !strcmp(proc_base, "assetsd")) {
-              static std::atomic<uint32_t> fp_ql_logs{0};
-              if (fp_ql_logs.fetch_add(1, std::memory_order_relaxed) < 32) {
-                logf("ikernel: qlimit %s(%d) port %#x count %u/%u exp %d opts %#llx to %llu %s",
-                     proc_base, g->tasks[g_task].pid, a.remote, g->ports[re->port].count,
-                     g->ports[re->port].qlimit, g->ports[re->port].qlimit_explicit ? 1 : 0,
-                     (unsigned long long)a.options, (unsigned long long)a.timeout_ms,
-                     timed_out ? "TIMED_OUT" : "WAIT");
-              }
-            }
             if (timed_out) {
               if (send_notify) arm_send_possible_on_timeout(g_task, re, g->ports[re->port], a.remote);
               return MACH_SEND_TIMED_OUT;

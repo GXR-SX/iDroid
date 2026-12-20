@@ -984,7 +984,6 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
     }
   }
   auto ts = [&](const struct timespec& t) { int64_t v[2] = {t.tv_sec, t.tv_nsec}; o.put(v, 16); };
-  uint32_t dbg_gen = 0, dbg_docid = 0;
   for (int b = 0; b < 31; ++b) {
     if (!(rc & (1u << b))) continue;
     switch (1u << b) {
@@ -1021,18 +1020,18 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
                        static_cast<uint64_t>(st.st_mtim.tv_nsec) ^
                        (static_cast<uint64_t>(st.st_size) * 2654435761ULL);
         uint32_t gen = static_cast<uint32_t>(mix ^ (mix >> 32));
-        dbg_gen = gen ? gen : 1u;
-        o.put32(dbg_gen);
+        o.put32(gen ? gen : 1u);
         break;
       }
-      case 0x100000:
-        dbg_docid = document;
-        if (!d::g_macos_ssv && !dbg_docid && (flags & d::UF_TRACKED_)) {
+      case 0x100000: {
+        uint32_t docid = document;
+        if (!d::g_macos_ssv && !docid && (flags & d::UF_TRACKED_)) {
           uint32_t id = static_cast<uint32_t>(st.st_ino ^ (st.st_ino >> 32));
-          dbg_docid = id ? id : 1u;
+          docid = id ? id : 1u;
         }
-        o.put32(dbg_docid);
+        o.put32(docid);
         break;
+      }
       case 0x200000: o.put32(7); break;  // user access: R|W|X
       case 0x400000: o.ref("", 0); break;
       case 0x800000: case 0x1000000: { uint8_t z[16] = {}; o.put(z, 16); break; }
@@ -1223,11 +1222,6 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
   uint32_t total = o.var;
   if (o.overflow && !(options & 0x4 /*FSOPT_REPORT_FULLSIZE*/)) total = static_cast<uint32_t>(size);
   if (size >= 4) memcpy(gp<uint8_t>(buf), &total, 4);
-  if (strstr(guest_path, "wharf/wharf/propagate/"))
-    ILOG(kTrap, "  wharf attr ino %llu par %llu sz %lld blk %lld fl %#x gen %#x doc %u mt %ld ct %ld ovf %d",
-         (unsigned long long)st.st_ino, (unsigned long long)parent_ino, (long long)st.st_size,
-         (long long)st.st_blocks, flags, dbg_gen, dbg_docid, (long)st.st_mtim.tv_sec,
-         (long)st.st_ctim.tv_sec, o.overflow ? 1 : 0);
   return Sys::ok();
 }
 
@@ -1294,9 +1288,6 @@ Sys change_flags(int held, uint64_t arg, bool cas) {
     int e = cas ? d::compare_guest_flags(file, proc::cred().euid, st.st_uid,
                                          flags.expected, flags.desired, &flags.actual)
                 : d::set_guest_flags(file, -1, flags.desired);
-    if (cas)
-      ILOG(kTrap, "  cas_flags ino %llu exp %#x des %#x act %#x -> %d",
-           (unsigned long long)st.st_ino, flags.expected, flags.desired, flags.actual, e);
     if (e) return Sys::fail(e);
   }
   // Report the previous flags on both a match and a mismatch.
@@ -1340,10 +1331,6 @@ Sys unlink_file(const char* name) {
 }
 
 namespace {
-inline bool trace_wharf_path(const char* p) {
-  return p && (strstr(p, "wharf/") || strstr(p, "1383556"));
-}
-
 [[gnu::noinline]] void update_ino_cache_after_rename(const char* from, const char* to, unsigned flags) {
   auto refresh = [](const char* host_path) {
     char guest[path::kMax];
@@ -1365,8 +1352,6 @@ Sys rename_files(const char* from, const char* to, unsigned flags) {
   auto perform = [&] {
     Sys r = host(flags ? syscall(SYS_renameat2, AT_FDCWD, from, AT_FDCWD, to, flags) : rename(from, to));
     if (!r.err) update_ino_cache_after_rename(from, to, flags);
-    if (trace_wharf_path(from) || trace_wharf_path(to))
-      ILOG(kTrap, "  wharf rename %s -> %s flags %#x err %d", from, to, flags, r.err);
     return r;
   };
   const bool swap = flags & 2u;  // RENAME_EXCHANGE
@@ -1623,10 +1608,6 @@ Sys do_setattrlist(int held, uint64_t alist, uint64_t buf, uint64_t size, uint64
     // unless the same call gives the creation time (tests/abi/setattrlist.c).
     d::lower_guest_crtime(host_path, fd, before.st_ctim, follow);
   }
-  if (common & (0x200u | 0x400u | 0x20000u | 0x40000u))
-    ILOG(kTrap, "  setattr ino %llu cmn %#x old_fl %#x new_fl %#x hf %d hm %d mode %#o ct %ld mt %ld",
-         (unsigned long long)st.st_ino, common, old_flags, new_flags, has_flags ? 1 : 0,
-         has_mode ? 1 : 0, new_mode, (long)crtime.tv_sec, (long)ts[1].tv_sec);
   return Sys::ok();
 }
 
@@ -2749,8 +2730,6 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       *out = rmd ? host(rmdir(hp)) : unlink_file(hp);
       // A directory is not unlinked: XNU says EPERM of it, where Linux says EISDIR.
       if (!rmd && out->err == d::EISDIR_) *out = Sys::fail(d::EPERM_);
-      if (trace_wharf_path(hp))
-        ILOG(kTrap, "  wharf %s %s err %d", rmd ? "rmdir" : (n == B_delete ? "delete" : "unlink"), hp, out->err);
       return true;
     }
     case B_rename: case B_renameat: case B_renameatx_np: {
@@ -3758,14 +3737,6 @@ namespace {
       return fail_log("truncate", d::err(h_err), h_err, cur_st, klen);
     }
   }
-  uint32_t d_magic = 0, d_type = 0;
-  uint64_t d_size = 0;
-  memcpy(&d_magic, kbuf, 4);
-  memcpy(&d_type, kbuf + 4, 4);
-  memcpy(&d_size, kbuf + 8, 8);
-  ILOG(kTrap, "  decmpfs set ino %llu len %zu magic %#x type %#x sz %llu cur_fl %#x -> %#x",
-       (unsigned long long)cur_st.st_ino, klen, d_magic, d_type, (unsigned long long)d_size, cur,
-       cur | d::UF_COMPRESSED_);
   return Sys::ok();
 }
 
@@ -3791,9 +3762,6 @@ Sys unset_dataless_cmpfs_attrs(const char* hp, int fd, const struct stat& st, bo
   int r = fd >= 0 ? fs_fd_removexattr(fd, d::kDecmpfsAttr)
                   : (follow ? removexattr(hp, d::kDecmpfsAttr) : lremovexattr(hp, d::kDecmpfsAttr));
   int rm_err = r != 0 ? errno : 0;
-  if (trace_wharf_path(hp))
-    ILOG(kTrap, "  wharf decmpfs unset %s ino %llu cur_fl %#x rm_err %d", hp,
-         (unsigned long long)cur_st.st_ino, cur, rm_err);
   if (rm_err != 0 && rm_err != ENODATA && rm_err != ENOENT) return Sys::fail(d::err(rm_err));
   return Sys::ok();
 }
