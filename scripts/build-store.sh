@@ -167,7 +167,7 @@ codesign -f -s - "$O/redwood_bio_ctl"
 
 $CC -dynamiclib -Wl,-not_for_dyld_shared_cache -Wl,-install_name,/usr/libexec/libidroid_store.dylib \
   -Os -Wall -fobjc-arc -Iguest/store \
-  -framework Foundation -framework CoreFoundation -framework Security -lobjc \
+  -framework Foundation -framework CoreFoundation -framework Security -lobjc -lsqlite3 \
   -Wl,-U,_bootstrap_look_up -Wl,-U,_bootstrap_look_up2 \
   -Wl,-U,_xpc_connection_create_mach_service \
   -Wl,-U,_MGCopyAnswer -Wl,-U,_MobileInstallationCheckCapabilitiesMatch \

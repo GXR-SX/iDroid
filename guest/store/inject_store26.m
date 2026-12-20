@@ -57,6 +57,7 @@
 #include <sys/xattr.h>
 #include <time.h>
 #include <unistd.h>
+#include <sqlite3.h>
 
 #ifndef ENOATTR
 #define ENOATTR 93
@@ -6086,13 +6087,8 @@ RW_DYLD_INTERPOSE(rw_fp_interpose_flistxattr, flistxattr);
 RW_DYLD_INTERPOSE(rw_fp_interpose_read, read);
 RW_DYLD_INTERPOSE(rw_fp_interpose_pread, pread);
 
-typedef int (*rw_sqlite3_bind_int_fn)(void *, int, int);
-typedef int (*rw_sqlite3_bind_int64_fn)(void *, int, int64_t);
-typedef const char *(*rw_sqlite3_sql_fn)(void *);
-
-static rw_sqlite3_bind_int_fn g_orig_sqlite3_bind_int = NULL;
-static rw_sqlite3_bind_int64_fn g_orig_sqlite3_bind_int64 = NULL;
-static rw_sqlite3_sql_fn g_orig_sqlite3_sql = NULL;
+static uint32_t g_fp_sql_alive = 0u;
+static uint32_t g_fp_sql_prep_cnt = 0u;
 static uint32_t g_fp_sql_evict_cnt = 0u;
 static uint32_t g_fp_evict_objc_cnt = 0u;
 
@@ -6116,30 +6112,37 @@ rw_fp_contains_ci(const char *hay, const char *needle)
 	return false;
 }
 
-static void
-rw_fp_log_sql_evict_bind(const char *fn, void *stmt, int idx, int64_t val)
+static bool
+rw_fp_sql_is_evict_write(const char *sql)
 {
-	if (!g_is_fileproviderd || t_in_fp_xattr_diag > 0 || stmt == NULL ||
-	    g_orig_sqlite3_sql == NULL ||
-	    __atomic_load_n(&g_fp_sql_evict_cnt, __ATOMIC_RELAXED) >= 24u) {
+	if (sql == NULL) {
+		return false;
+	}
+	if (!rw_fp_contains_ci(sql, "insert") && !rw_fp_contains_ci(sql, "update")) {
+		return false;
+	}
+	if (rw_fp_contains_ci(sql, "fs_snapshot") &&
+	    (rw_fp_contains_ci(sql, "evictable") || rw_fp_contains_ci(sql, "content_policy"))) {
+		return true;
+	}
+	if (rw_fp_contains_ci(sql, "fp_snapshot") &&
+	    rw_fp_contains_ci(sql, "content_policy")) {
+		return true;
+	}
+	return false;
+}
+
+static void
+rw_fp_fmt_bt_short(char *frames, size_t cap)
+{
+	if (frames == NULL || cap == 0u) {
 		return;
 	}
-	const char *sql = g_orig_sqlite3_sql(stmt);
-	if (sql == NULL ||
-	    !rw_fp_contains_ci(sql, "fs_snapshot") ||
-	    !rw_fp_contains_ci(sql, "evictable") ||
-	    (!rw_fp_contains_ci(sql, "insert") && !rw_fp_contains_ci(sql, "update"))) {
-		return;
-	}
-	if (__atomic_fetch_add(&g_fp_sql_evict_cnt, 1u, __ATOMIC_RELAXED) >= 24u) {
-		return;
-	}
-	t_in_fp_xattr_diag++;
-	void *bt[10];
-	int n = backtrace(bt, 10);
-	char frames[384] = "";
+	frames[0] = '\0';
+	void *bt[12];
+	int n = backtrace(bt, 12);
 	size_t pos = 0u;
-	for (int i = 1; i < n && i < 7 && pos + 16u < sizeof(frames); i++) {
+	for (int i = 2; i < n && i < 8 && pos + 16u < cap; i++) {
 		char one[128] = "";
 		rw_format_caller_frame(bt[i], one, sizeof(one));
 		const char *s = one;
@@ -6151,31 +6154,108 @@ rw_fp_log_sql_evict_bind(const char *fn, void *stmt, int idx, int64_t val)
 		if (s[0] == '\0') {
 			continue;
 		}
-		int w = snprintf(frames + pos, sizeof(frames) - pos, "%s%s",
+		int w = snprintf(frames + pos, cap - pos, "%s%s",
 		    pos > 0u ? " <- " : "", s);
-		if (w <= 0 || pos + (size_t)w >= sizeof(frames)) {
+		if (w <= 0 || pos + (size_t)w >= cap) {
 			break;
 		}
 		pos += (size_t)w;
 	}
+}
+
+static void
+rw_fp_log_sql_prep(const char *fn, const char *zSql, int nByte)
+{
+	if (!g_is_fileproviderd || t_in_fp_xattr_diag > 0 || zSql == NULL) {
+		return;
+	}
+	if (__atomic_load_n(&g_fp_sql_alive, __ATOMIC_RELAXED) == 0u &&
+	    __atomic_exchange_n(&g_fp_sql_alive, 1u, __ATOMIC_RELAXED) == 0u) {
+		t_in_fp_xattr_diag++;
+		rw_log("redwood_store[fileproviderd]: FP sql_alive fn=%s\n", fn);
+		t_in_fp_xattr_diag--;
+	}
+	if (__atomic_load_n(&g_fp_sql_prep_cnt, __ATOMIC_RELAXED) >= 32u) {
+		return;
+	}
+	char sqlbuf[1024];
+	const char *sql = zSql;
+	if (nByte >= 0) {
+		size_t cp = (size_t)nByte < sizeof(sqlbuf) - 1u ? (size_t)nByte : sizeof(sqlbuf) - 1u;
+		memcpy(sqlbuf, zSql, cp);
+		sqlbuf[cp] = '\0';
+		sql = sqlbuf;
+	}
+	if (!rw_fp_sql_is_evict_write(sql)) {
+		return;
+	}
+	if (__atomic_fetch_add(&g_fp_sql_prep_cnt, 1u, __ATOMIC_RELAXED) >= 32u) {
+		return;
+	}
+	t_in_fp_xattr_diag++;
+	char frames[384] = "";
+	rw_fp_fmt_bt_short(frames, sizeof(frames));
+	rw_log("redwood_store[fileproviderd]: FP sql_prep fn=%s bt=[%s] sql=%.240s\n",
+	    fn, frames[0] != '\0' ? frames : "none", sql);
+	t_in_fp_xattr_diag--;
+}
+
+static void
+rw_fp_log_sql_evict_bind(const char *fn, sqlite3_stmt *stmt, int idx, int64_t val)
+{
+	if (!g_is_fileproviderd || t_in_fp_xattr_diag > 0 || stmt == NULL ||
+	    __atomic_load_n(&g_fp_sql_evict_cnt, __ATOMIC_RELAXED) >= 32u) {
+		return;
+	}
+	const char *sql = sqlite3_sql(stmt);
+	if (!rw_fp_sql_is_evict_write(sql)) {
+		return;
+	}
+	if (__atomic_fetch_add(&g_fp_sql_evict_cnt, 1u, __ATOMIC_RELAXED) >= 32u) {
+		return;
+	}
+	t_in_fp_xattr_diag++;
+	char frames[384] = "";
+	rw_fp_fmt_bt_short(frames, sizeof(frames));
 	rw_log("redwood_store[fileproviderd]: FP sql_bind fn=%s idx=%d val=%lld bt=[%s] sql=%.160s\n",
 	    fn, idx, (long long)val, frames[0] != '\0' ? frames : "none", sql);
 	t_in_fp_xattr_diag--;
 }
 
 static int
-rw_fp_hook_sqlite3_bind_int(void *stmt, int idx, int val)
+rw_fp_interpose_sqlite3_prepare_v2(sqlite3 *db, const char *zSql, int nByte,
+    sqlite3_stmt **ppStmt, const char **pzTail)
 {
-	rw_fp_log_sql_evict_bind("bind_int", stmt, idx, (int64_t)val);
-	return g_orig_sqlite3_bind_int != NULL ? g_orig_sqlite3_bind_int(stmt, idx, val) : 0;
+	rw_fp_log_sql_prep("prep_v2", zSql, nByte);
+	return sqlite3_prepare_v2(db, zSql, nByte, ppStmt, pzTail);
 }
 
 static int
-rw_fp_hook_sqlite3_bind_int64(void *stmt, int idx, int64_t val)
+rw_fp_interpose_sqlite3_prepare_v3(sqlite3 *db, const char *zSql, int nByte,
+    unsigned int prepFlags, sqlite3_stmt **ppStmt, const char **pzTail)
 {
-	rw_fp_log_sql_evict_bind("bind_int64", stmt, idx, val);
-	return g_orig_sqlite3_bind_int64 != NULL ? g_orig_sqlite3_bind_int64(stmt, idx, val) : 0;
+	rw_fp_log_sql_prep("prep_v3", zSql, nByte);
+	return sqlite3_prepare_v3(db, zSql, nByte, prepFlags, ppStmt, pzTail);
 }
+
+static int
+rw_fp_interpose_sqlite3_bind_int(sqlite3_stmt *stmt, int idx, int val)
+{
+	rw_fp_log_sql_evict_bind("bind_int", stmt, idx, (int64_t)val);
+	return sqlite3_bind_int(stmt, idx, val);
+}
+
+static int
+rw_fp_interpose_sqlite3_bind_int64(sqlite3_stmt *stmt, int idx, sqlite3_int64 val)
+{
+	rw_fp_log_sql_evict_bind("bind_int64", stmt, idx, (int64_t)val);
+	return sqlite3_bind_int64(stmt, idx, val);
+}
+
+RW_DYLD_INTERPOSE(rw_fp_interpose_sqlite3_prepare_v2, sqlite3_prepare_v2);
+RW_DYLD_INTERPOSE(rw_fp_interpose_sqlite3_prepare_v3, sqlite3_prepare_v3);
+RW_DYLD_INTERPOSE(rw_fp_interpose_sqlite3_bind_int, sqlite3_bind_int);
+RW_DYLD_INTERPOSE(rw_fp_interpose_sqlite3_bind_int64, sqlite3_bind_int64);
 
 static void
 rw_fp_install_c_rebinds(void)
@@ -6185,25 +6265,11 @@ rw_fp_install_c_rebinds(void)
 		return;
 	}
 	done = true;
-	g_orig_sqlite3_bind_int = (rw_sqlite3_bind_int_fn)dlsym(RTLD_DEFAULT, "sqlite3_bind_int");
-	g_orig_sqlite3_bind_int64 = (rw_sqlite3_bind_int64_fn)dlsym(RTLD_DEFAULT, "sqlite3_bind_int64");
-	g_orig_sqlite3_sql = (rw_sqlite3_sql_fn)dlsym(RTLD_DEFAULT, "sqlite3_sql");
-	struct rebinding rebs[4];
-	size_t n = 0u;
-	rebs[n++] = (struct rebinding){ "exit", (void *)rw_fp_interpose_exit, NULL };
-	rebs[n++] = (struct rebinding){ "_exit", (void *)rw_fp_interpose__exit, NULL };
-	if (g_orig_sqlite3_bind_int != NULL) {
-		rebs[n++] = (struct rebinding){ "sqlite3_bind_int", (void *)rw_fp_hook_sqlite3_bind_int, NULL };
-	}
-	if (g_orig_sqlite3_bind_int64 != NULL) {
-		rebs[n++] = (struct rebinding){ "sqlite3_bind_int64", (void *)rw_fp_hook_sqlite3_bind_int64, NULL };
-	}
-	int rc = rebind_symbols(rebs, n);
-	rw_log("redwood_store[fileproviderd]: FP c_rebinds rc=%d n=%lu bi=%d bi64=%d sql=%d\n",
-	    rc, (unsigned long)n,
-	    g_orig_sqlite3_bind_int != NULL ? 1 : 0,
-	    g_orig_sqlite3_bind_int64 != NULL ? 1 : 0,
-	    g_orig_sqlite3_sql != NULL ? 1 : 0);
+	struct rebinding rebs[] = {
+		{ "exit", (void *)rw_fp_interpose_exit, NULL },
+		{ "_exit", (void *)rw_fp_interpose__exit, NULL },
+	};
+	(void)rebind_symbols(rebs, sizeof(rebs) / sizeof(rebs[0]));
 }
 
 static bool
