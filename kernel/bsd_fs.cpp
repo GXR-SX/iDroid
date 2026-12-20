@@ -1226,6 +1226,16 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
         }
         case 0x200: { // ATTR_CMNEXT_EXT_FLAGS
           uint64_t ef = (is_dir && has_sync_root_xattr(host_path, fd, !nofollow)) ? 0x4ull /*EF_IS_SYNC_ROOT*/ : 0ull;
+          // TEMPORARY diagnostic test: report EF_IS_PURGEABLE (0x8) to fileproviderd for
+          // regular files inside a sync root under /private/var to test whether ef==0 causes
+          // FS_snapshot.metadata_is_evictable to reset to 0 and skips purgeable fsctl queries.
+          // Replace with real per-inode purgeable flag persistence if confirmed; remove if not.
+          if (!is_dir && S_ISREG(st.st_mode) && guest_path &&
+              std::string_view(guest_path).starts_with("/private/var/") &&
+              std::string_view(g_exe_path).ends_with("/fileproviderd") &&
+              find_sync_root_inode(guest_path, false) != 0) {
+            ef |= 0x8ull; /*EF_IS_PURGEABLE*/
+          }
           last_ef = ef;
           o.put64(ef);
           break;
