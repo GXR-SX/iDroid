@@ -425,10 +425,13 @@ int set_guest_flags(const char* host_path, int fd, uint32_t flags, bool follow) 
   if (flags == 0 && !g_macos_ssv) {
     rm_xattr(kFlagsAttr);
     rm_xattr(kDocumentAttr);
+    rm_xattr(kDecmpfsAttr);
     return 0;
   }
   if (g_macos_ssv) {
-    return write_flags(host_path, fd, follow, {flags, document});
+    int e = write_flags(host_path, fd, follow, {flags, document});
+    if (e == 0 && !(flags & UF_COMPRESSED_)) rm_xattr(kDecmpfsAttr);
+    return e;
   }
   r = fd >= 0 ? fd_setxattr(fd, kFlagsAttr, &flags, 4, 0)
               : (follow ? setxattr(host_path, kFlagsAttr, &flags, 4, 0)
@@ -448,6 +451,9 @@ int set_guest_flags(const char* host_path, int fd, uint32_t flags, bool follow) 
       }
     } else {
       rm_xattr(kDocumentAttr);
+    }
+    if (!(flags & UF_COMPRESSED_)) {
+      rm_xattr(kDecmpfsAttr);
     }
   }
   return 0;

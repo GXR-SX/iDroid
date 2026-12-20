@@ -194,7 +194,6 @@ var launchdDisabledLabels = []string{
 	"com.apple.adid",
 	"com.apple.watchlistd",
 	"com.apple.sportsd",
-	"com.apple.itunescloudd",
 	"com.apple.icloudmailagent",
 	"com.apple.atc",
 	"com.apple.biomesyncd",
@@ -271,7 +270,6 @@ var accountServiceLabels = []string{
 	"com.apple.icloud.findmydeviced",
 	"com.apple.icloud.searchpartyd",
 }
-
 
 // Daemons an earlier prune disabled that apps turned out to need: disableDaemons takes them
 // out of disabled.plist again on roots that have them there.
@@ -400,6 +398,7 @@ var launchdReenabledLabels = append([]string{
 	"com.apple.linkd",
 	"com.apple.appstored",
 	"com.apple.itunesstored",
+	"com.apple.itunescloudd",
 	"com.apple.ind",
 	"com.apple.familycircled",
 	"com.apple.amsaccountsd",
