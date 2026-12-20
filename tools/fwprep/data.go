@@ -79,8 +79,10 @@ func prepareData(root, ikernel string, lockscreen bool, islandFill string) error
 		return err
 	}
 	for _, d := range []string{"tmp", "vm", "boot", "containers/Shared/SystemGroup", "containers/Data/System",
-		"containers/Bundle/Application", "mobile/Library/Preferences", "mobile/Library/Caches",
-		"mobile/Media", "root/Library/Preferences", "root/Library/Caches", "db/timezone",
+		"containers/Bundle/Application", "mobile/Containers/Shared/AppGroup",
+		"mobile/Library/Preferences", "mobile/Library/Caches",
+		"mobile/Media", "mobile/Media/iTunes_Control/iTunes",
+		"root/Library/Preferences", "root/Library/Caches", "db/timezone",
 		"run/lockdown", "logs/CrashReporter", "installd/Library/Caches", "keybags"} {
 		if err := os.MkdirAll(filepath.Join(v, d), 0o755); err != nil {
 			return err

@@ -3313,6 +3313,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       while (true) {
         off_t pos = lseek(dfd, 0, SEEK_CUR);
         long nb = syscall(SYS_getdents64, dfd, dbuf, sizeof dbuf);
+        if (nb < 0 && errno == ENOTDIR) { *out = Sys::fail(d::ENOTDIR_); return true; }
         if (nb <= 0) break;
         bool full = false;
         for (long i = 0; i < nb;) {
@@ -3373,8 +3374,8 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       if ((e = xattr_name(gstr(a[1]), nm, sizeof nm))) { *out = Sys::fail(e); return true; }
       const bool no_links = (a[5] & 0x40) != 0;
       const bool follow = !no_links && !(a[5] & 1);
+      const bool beneath = (a[5] & 0x80) != 0;
       const bool show_compression = (a[5] & 0x20) != 0;  // XATTR_SHOWCOMPRESSION
-      if (n == B_getxattr && (a[5] & 0x80)) { *out = Sys::fail(d::ENOTSUP_); return true; }
       ssize_t r;
       if (n == B_fgetxattr) {
         if (!show_compression && !strcmp(nm, d::kDecmpfsAttr) &&
@@ -3385,7 +3386,8 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         r = fs_fd_getxattr(static_cast<int>(a[0]), nm, gp<void>(a[2]), a[3]);
       } else {
         if ((e = copy_in_path(a[0], gpath)) ||
-            (e = path::resolve(gpath, follow, hp, nullptr, nullptr, no_links))) {
+            (e = beneath ? resolve_beneath(d::AT_FDCWD_, gpath, follow, no_links, hp)
+                         : path::resolve(gpath, follow, hp, nullptr, nullptr, no_links))) {
           *out = Sys::fail(e);
           return true;
         }
@@ -3411,10 +3413,10 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       // Darwin sys/xattr.h: CREATE and REPLACE are 2 and 4. Let the
       // host check existence in the same operation that writes the value.
       if ((a[5] & 6) == 6) { *out = Sys::fail(d::EINVAL_); return true; }
-      if (n == B_setxattr && (a[5] & 0x80)) { *out = Sys::fail(d::ENOTSUP_); return true; }
       if (!(a[5] & 0x20) && !strcmp(nm, d::kDecmpfsAttr)) { *out = Sys::fail(d::ENOTSUP_); return true; }
       const bool no_links = (a[5] & 0x40) != 0;
       const bool follow = !no_links && !(a[5] & 1);
+      const bool beneath = (a[5] & 0x80) != 0;
       int flags = (a[5] & 2) ? XATTR_CREATE : (a[5] & 4) ? XATTR_REPLACE : 0;
       int r;
       if (n == B_fsetxattr) {
@@ -3422,7 +3424,8 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         r = fs_fd_setxattr(static_cast<int>(a[0]), nm, gp<void>(a[2]), a[3], flags);
       } else {
         if ((e = copy_in_path(a[0], gpath)) ||
-            (e = path::resolve(gpath, follow, hp, nullptr, nullptr, no_links))) {
+            (e = beneath ? resolve_beneath(d::AT_FDCWD_, gpath, follow, no_links, hp)
+                         : path::resolve(gpath, follow, hp, nullptr, nullptr, no_links))) {
           *out = Sys::fail(e);
           return true;
         }
@@ -3441,8 +3444,8 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       if ((e = xattr_name(gstr(a[1]), nm, sizeof nm))) { *out = Sys::fail(e); return true; }
       const bool no_links = (a[2] & 0x40) != 0;
       const bool follow = !no_links && !(a[2] & 1);
+      const bool beneath = (a[2] & 0x80) != 0;
       const bool show_compression = (a[2] & 0x20) != 0;  // XATTR_SHOWCOMPRESSION
-      if (n == B_removexattr && (a[2] & 0x80)) { *out = Sys::fail(d::ENOTSUP_); return true; }
       int r;
       if (n == B_fremovexattr) {
         if (d::is_read_only_fd(static_cast<int>(a[0]))) { *out = Sys::fail(d::EROFS_); return true; }
@@ -3455,7 +3458,8 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       } else {
         // (path, name, options): XATTR_NOFOLLOW 0x1 asks for the link itself.
         if ((e = copy_in_path(a[0], gpath)) ||
-            (e = path::resolve(gpath, follow, hp, nullptr, nullptr, no_links))) {
+            (e = beneath ? resolve_beneath(d::AT_FDCWD_, gpath, follow, no_links, hp)
+                         : path::resolve(gpath, follow, hp, nullptr, nullptr, no_links))) {
           *out = Sys::fail(e);
           return true;
         }
@@ -3481,11 +3485,12 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       // XATTR_RESOLVE_BENEATH. As for getattrlist, don't weaken a restricted lookup.
       bool no_links = a[3] & 0x40;
       bool follow = !no_links && !(a[3] & 1);
+      const bool beneath = (a[3] & 0x80) != 0;
       const bool show_compression = (a[3] & 0x20) != 0;  // XATTR_SHOWCOMPRESSION
-      if (n == B_listxattr && (a[3] & 0x80)) { *out = Sys::fail(d::ENOTSUP_); return true; }
       if (n == B_listxattr &&
           ((e = copy_in_path(a[0], gpath)) ||
-           (e = path::resolve(gpath, follow, hp, nullptr, nullptr, no_links)))) {
+           (e = beneath ? resolve_beneath(d::AT_FDCWD_, gpath, follow, no_links, hp)
+                        : path::resolve(gpath, follow, hp, nullptr, nullptr, no_links)))) {
         *out = Sys::fail(e);
         return true;
       }
@@ -3785,17 +3790,12 @@ Sys fsctl_call(int n, const uint64_t* a) {
     case 0x80084a02u:  // APFSIOC_MAINTAIN_DIR_STATS
     case 0x80104a39u:  // APFSIOC_SET_DATALESS_CMPFS_ATTRS
     case 0x80044a7au:  // APFSIOC_UNSET_DATALESS_CMPFS_ATTRS
+    case 0xc0084a44u:  // APFSIOC_MARK_PURGEABLE
     case 0xc0184a4fu:  // APFSIOC_UPDATE_PURGENCY_RESTORE
     case 0xc0304a6fu:  // APFSIOC_SET_PURGEABLE_EXT
     case kCasBsdFlags:   // FSIOC_CAS_BSDFLAGS
       break;
     case 0x80104102u:  // FSIOC_SET_PACKAGE_EXTS
-      return Sys::ok();
-    case 0xc0084a44u:  // APFSIOC_MARK_PURGEABLE
-      if (data && len) {
-        if (!vm::range_in_guest(data, len)) return Sys::fail(d::EFAULT_);
-        memset(gp<uint8_t>(data), 0, len);
-      }
       return Sys::ok();
     default: {
       const bool pure_ior = (req & 0xc0000000u) == 0x40000000u;
@@ -3838,11 +3838,13 @@ Sys fsctl_call(int n, const uint64_t* a) {
       if (flag) {
         uint32_t v = 1;
         int r = fd >= 0 ? fs_fd_setxattr(fd, kSyncRootXattr, &v, sizeof v, 0)
-                        : lsetxattr(hp, kSyncRootXattr, &v, sizeof v, 0);
+                        : (follow ? setxattr(hp, kSyncRootXattr, &v, sizeof v, 0)
+                                  : lsetxattr(hp, kSyncRootXattr, &v, sizeof v, 0));
         if (r != 0) return Sys::fail(d::err(errno));
       } else {
         int r = fd >= 0 ? fs_fd_removexattr(fd, kSyncRootXattr)
-                        : lremovexattr(hp, kSyncRootXattr);
+                        : (follow ? removexattr(hp, kSyncRootXattr)
+                                  : lremovexattr(hp, kSyncRootXattr));
         if (r != 0 && errno != ENODATA && errno != ENOENT) return Sys::fail(d::err(errno));
       }
       return Sys::ok();
@@ -3900,6 +3902,11 @@ Sys fsctl_call(int n, const uint64_t* a) {
     case 0x80044a7au:  // APFSIOC_UNSET_DATALESS_CMPFS_ATTRS
       if (int e = check_buf(4)) return Sys::fail(e);
       return unset_dataless_cmpfs_attrs(hp, fd, st, follow);
+    case 0xc0084a44u:  // APFSIOC_MARK_PURGEABLE
+      if (int e = check_buf(8)) return Sys::fail(e);
+      if (fd >= 0 ? d::is_read_only_fd(fd) : d::is_read_only_host_path(hp))
+        return Sys::fail(d::EROFS_);
+      return Sys::ok();
     case 0xc0184a4fu:  // APFSIOC_UPDATE_PURGENCY_RESTORE
       if (int e = check_buf(24)) return Sys::fail(e);
       if (fd >= 0 ? d::is_read_only_fd(fd) : d::is_read_only_host_path(hp))
