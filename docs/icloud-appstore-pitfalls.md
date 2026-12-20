@@ -67,7 +67,8 @@
 | 3 | `fileproviderd` 崩溃循环（`Non matching personas` / `Code=18`） | `ikernel` 未按 XNU `AUTO_REDEEM` 重置收到的 `persona 200` voucher；早期修复又引入 `proc/ipc` 锁序死锁卡开机 | 按 XNU 语义实现 `AUTO_REDEEM` 与 `BANK_PERSONA_ADOPT_ANY`（`f091220f`），并引入无锁 `proc::self_persona()` 消除死锁（`213dbeef`） |
 | 4 | PCS / Keychain 写失败、云盘身份 401 | 无 SEP 下 `akpu` 写失败；`com.apple.sbd` 未就绪或身份未对齐 | `cdpd` / `com.apple.sbd` 兼容与 `kCore` 豁免、对齐 `sbd` iCloud 身份与 BAA opt-out（`cba86d23` / `bebe78f5` / `7de9ae8e` / `7b651ceb`） |
 | 5 | 远程文件落地报 `DocumentWharfError.itemChangedInWharfDuringUnload` / `POSIX 70`（旧的 NFS 文件处理） | 缺少 APFS dataless `cmpfs` ioctls / `SF_DATALESS` / `FSIOC_CAS_BSDFLAGS` 语义；且 dataless 占位文件仍上报非零 `st_blocks`、`GET_DIR_STATS` 对普通文件未返回 `ENOTDIR` | 实现 dataless `cmpfs` ioctls 与 `delete(2)`（`da98e799`）；dataless 文件 `st_blocks=0` 且 `GET_DIR_STATS` 返回 `ENOTDIR`（`1e09ad89`）；补 `O_TRUNC`/`ftruncate` 清 dataless、`rename` 刷 inode 缓存、`getattrlist`/`fgetattrlist` 加锁（`a479b8d8`）—— **已实机验证占位符全部落地，`wharf/propagate` 与 `wharf/delete` 清空** |
-| 6 | **Files 列表可见文件，但点开下载提示“无法下载，你的设备未能连接服务器”（`NSCocoaErrorDomain:4355` → `NSFileProviderErrorDomain:-1004`）** | 对设备 `dyld_shared_cache` 反汇编 `iCloudDriveCore` 实锤：`-[BRCFileProvidingRequestOperation _provideDocument:]` 调 `startDownloadInTask:` 返回 `NO`、`isCancelled` 返回 `NO` 后，调用 **`[[BRCSystemResourcesManager manager] isNetworkReachable]`** 返回 `NO`，直接抛裸 `NSError(NSCocoaErrorDomain, 4355, nil)`（与 `Preferences` 中 `AKNetworkObserver.isNetworkReachable` 同源） | 共享并加固 [`rw_probe_os_reachable`](../guest/store/inject_store26.m#L23545-L23648)（`SCNetworkReachability` + `nw_path_evaluator` 实时探测、2s 缓存、`nw_release`→`os_release`→`objc_release` 回退、`nw_path_evaluator_cancel`），hook `-[BRCSystemResourcesManager isNetworkReachable]`（含延迟加载 `add_image` 回调），仅在原返回 `NO` 且实时可达时翻转为 `YES`（`a9925f21`，待 CI 新包实机验证） |
+| 6 | **Files 列表可见文件，但点开下载提示“无法下载，你的设备未能连接服务器”（`NSCocoaErrorDomain:4355` → `NSFileProviderErrorDomain:-1004`）** | `iCloudDriveCore` 反汇编实锤两处：① `-[BRCFileProvidingRequestOperation _provideDocument:]` 调 `[[BRCSystemResourcesManager manager] isNetworkReachable]` 返回 `NO`（`0x1b4a60`）；② `addReachabilityObserver:`（`0x1b4c4c`）直接读取内部原始 `BOOL` ivar `+0x30 = 0` 并同步派发 `networkReachabilityChanged:NO`（`0x1b5044`），取消已入队下载 | 共享 [`rw_probe_os_reachable`](../guest/store/inject_store26.m#L23545-L23648)（`SCNetworkReachability` + `nw_path` 实时探测、2s 缓存、`nw_release` 回退），同步 `NetworkReachable` ivar 并 hook `addReachabilityObserver:` / `_setNetworkReachable:` / `reachabilityMonitor:didChangeReachabilityStatusTo:` / `networkReachabilityChanged:` / `BRReachabilityMonitor.isNetworkReachable`（`a9925f21` + `ae2677a4`，**已实机验证 `4355` 消除，预览图与文件大小已可见**） |
+| 7 | **下载可见预览图与文件大小，但打开提示“文件已损坏”且变 `0 KB`（`CKInternalErrorDomain:3003 generation counter mismatch`）** | `kernel/bsd_fs.cpp` 计算 `ATTR_CMN_GEN_COUNT` (`0x80000`) 时混入了 Linux `st_ctim`；Linux 上 `setxattr`/`chmod`/`chflags`/`fsctl` 等纯元数据操作都会推进 `st_ctim.tv_nsec`（实机三组 `old ^ new` 末字节全为 `0x00`，与 Android 4ms tick 对齐），导致 CloudKit 在 `CKAsset` 校验阶段误判文件被改写而中止并清空目标文件 | 从 `ATTR_CMN_GEN_COUNT` 移除 `st_ctim`，仅基于 `st_mtim` 与 `st_size` 计算（与 APFS 写世代语义一致，待实机验证） |
 
 ### 容易误导排查的“噪音 / 陈旧残留”
 以下日志/文件已逐一排除，不要被带偏：
@@ -97,8 +98,16 @@
 
 ---
 
-## 七、当前待验证与收尾事项
+## 七、当前待验证与后续规划
 
-1. **验证 `a9925f21` 实机效果**：装包后在 Files 点击 `Apply-Host-DNS.command` / `327F750F-...jpeg`，确认下载成功、文件非零、`SF_DATALESS` 清除且可正常预览。
-2. **验证实时推送唤醒**：对旧设备 rootfs 重新执行 `fwprep` 裁剪 `launchd.plist`（携带 `LaunchEvents`），确认 APNs 到达后 Drive 可自动唤醒；若仍卡住，再排查 `cloudd` 的 `PDS -202 / cd:-400` 与内核未实现的 `EVFILT_VNODE (-4)`。
-3. **清理临时诊断日志**：下载与同步验证通过后，移除 `kernel/ipc.cpp` 中的 `fp_ql_logs`、`kernel/bsd_fs.cpp` 中的 `wharf kTrap` 日志、以及 `guest/store/inject_store26.m` 中的 `bird4355` / `birdsql12` 回溯日志。
+1. **验证 `ATTR_CMN_GEN_COUNT` 修复实机效果**：装包后在 Files 点击 `Apply-Host-DNS.command` / `327F750F-...jpeg`，确认 `CKInternalErrorDomain:3003` 消失、文件非零、`SF_DATALESS` 清除且可正常打开。
+2. **长期根治（内核/系统层统一修复异步可达性通知，避免逐个守护进程打补丁）**：
+   - **背景**：`Files`/`bird`（`BRCSystemResourcesManager`）与“设置”（`AKNetworkObserver`）都表现为“同步查询 `SCNetworkReachabilityGetFlags(0.0.0.0)` 返回 `sc=1/0x2` 可达、`cloudd` 也能正常联网，但守护进程内部 `_isNetworkReachable` 却一直停在 `0`”。根因是 `ikernel` 缺少异步网络状态变更事件通道：
+     - `PF_ROUTE`（`kernel/bsd_net.cpp` `open_route_socket`）仅是连向自身的 `AF_UNIX` 应答队列，不会下发真实 `RTM_ADD` / `RTM_NEWADDR` 事件；
+     - `PF_SYSTEM`（`kernel/bsd_net.cpp:2566`）注释已注明 `configd needs an event socket even when no events arrive`，`configd` / `SCDynamicStore` 拿不到真实网络切换通知；
+     - `necp` 仅实现了 `B_necp_open` / `B_necp_client_action` 的部分子命令（其余 `ENOTSUP`，未接 `necp_session_*`）；
+     - 守护进程启动早期若早于 `network-v4` / `network-dns.lock` 就绪，或依赖 `nw_path` / `configd` 异步回调更新状态，就会永久卡在 `0`（例如 `bird` 在 `addReachabilityObserver:` 时读原始 ivar `+0x30 = 0` 并回调 `networkReachabilityChanged:NO` 取消已入队下载）；同时 `rw_probe_os_reachable` 中 `nw_path_evaluator_create_for_endpoint(NULL, NULL)` 在 `bird` 返回 `nw=-1` 也需一并核查。
+   - **后续方向**：顺着 `BRCSystemResourcesManager` / `BRReachabilityMonitor` 实际监听的 API（`SCNetworkReachability`、`SCDynamicStore`、`NWPathMonitor`、`necp`）核对缺失的状态查询与事件投递，在 `ikernel` / `configd` 侧补齐初始可达性状态与路由变更事件推送，后续逐步收敛并移除针对单个守护进程（`bird`、`Preferences` 等）的可达性 hook。
+3. **验证实时推送唤醒**：对旧设备 rootfs 重新执行 `fwprep` 裁剪 `launchd.plist`（携带 `LaunchEvents`），确认 APNs 到达后 Drive 可自动唤醒；若仍卡住，再排查 `cloudd` 的 `PDS -202 / cd:-400` 与内核未实现的 `EVFILT_VNODE (-4)`。
+4. **PowerShell 写入 `files/ikernel.args` 陷阱**：`Set-Content -Encoding UTF8` 或 here-string 管道可能写入 UTF-8 BOM（`ef bb bf`），导致 `ikernel` 报 `cannot load /--log: errno 2`；PowerShell 5.1 也会剥掉 `adb shell '...'` 里的内层双引号。统一改用 `[IO.File]::WriteAllText(..., [Text.UTF8Encoding]::new($false))`（纯 LF）+ `adb push` + `run-as cp` 并用 `xxd` 确认首字节为 `2d2d`。
+5. **清理临时诊断日志**：下载与同步验证通过后，移除 `kernel/ipc.cpp` 中的 `fp_ql_logs`、`kernel/bsd_fs.cpp` 中的 `wharf kTrap` 日志、以及 `guest/store/inject_store26.m` 中的 `bird4355` / `birdsql12` 回溯日志。

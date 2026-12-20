@@ -1010,11 +1010,11 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
       case 0x20000: o.put32(st.st_mode & 0177777); break;  // ACCESSMASK: va_mode, type bits included
       case 0x40000: o.put32(flags); break;
       case 0x80000: {
-        uint64_t mix = static_cast<uint64_t>(st.st_ctim.tv_sec) * 1000000007ULL ^
-                       static_cast<uint64_t>(st.st_ctim.tv_nsec) ^
-                       (static_cast<uint64_t>(st.st_mtim.tv_sec) << 17) ^
+        // APFS write generation count reflects content changes, not metadata-only
+        // updates (xattr/chmod/chflags/fsctl) that bump Linux st_ctim.
+        uint64_t mix = static_cast<uint64_t>(st.st_mtim.tv_sec) * 1000000007ULL ^
                        static_cast<uint64_t>(st.st_mtim.tv_nsec) ^
-                       static_cast<uint64_t>(st.st_size);
+                       (static_cast<uint64_t>(st.st_size) * 2654435761ULL);
         uint32_t gen = static_cast<uint32_t>(mix ^ (mix >> 32));
         dbg_gen = gen ? gen : 1u;
         o.put32(dbg_gen);
