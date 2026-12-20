@@ -3711,12 +3711,22 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         if (!copy_in(args, a[2], sizeof args)) return Sys::fail(d::EFAULT_);
         const int32_t target_pid = static_cast<int32_t>(args[1]);
         uint64_t result = 0;
+        char op[64] = "";
+        auto log_fpd_sb = [&](const char* sop, int32_t pid, uint64_t res, int err) {
+          if (!std::string_view(g_exe_path).ends_with("/fileproviderd")) return;
+          static std::atomic<uint32_t> n_fpd_sb{0};
+          if (n_fpd_sb.load(std::memory_order_relaxed) < 16u &&
+              n_fpd_sb.fetch_add(1, std::memory_order_relaxed) < 16u) {
+            // Unconditional logf(): g_log_mask defaults to 0 on device without --log.
+            logf("ikernel: fpd sandbox_check op=%s target_pid=%d result=%llu err=%d",
+                 sop[0] ? sop : "(none)", pid, static_cast<unsigned long long>(res), err);
+          }
+        };
         if (!args[2]) {
           bool ls_peer = target_pid != proc::self_pid() &&
                          (!strcmp(g_exe_path, "/usr/libexec/lsd") || !strcmp(g_exe_path, "/usr/libexec/pkd"));
           result = (!ls_peer && proc::sandboxed(target_pid)) ? 1 : 0;
         } else {
-          char op[64];
           if (int e = copy_in_str(args[2], op, sizeof op)) return Sys::fail(e);
           const bool is_read = strncmp(op, "file-read", 9) == 0;
           const bool is_write = strncmp(op, "file-write", 10) == 0;
@@ -3737,14 +3747,17 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
                     result = 1;
                     break;
                   case sandbox::CheckResult::kNoSuchProcess:
+                    log_fpd_sb(op, target_pid, 0, d::ESRCH_);
                     return Sys::fail(d::ESRCH_);
                   case sandbox::CheckResult::kUnsupported:
+                    log_fpd_sb(op, target_pid, 0, d::ENOTSUP_);
                     return Sys::fail(d::ENOTSUP_);
                 }
               }
             }
           }
         }
+        if (result != 0 && op[0] != '\0') log_fpd_sb(op, target_pid, result, 0);
         if (!copy_out(args[0], &result, sizeof result)) return Sys::fail(d::EFAULT_);
         return Sys::ok();
       }

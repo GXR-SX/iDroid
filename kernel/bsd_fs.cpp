@@ -924,7 +924,8 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
   const int32_t devid = firmlink_mount(guest_path) ? kMacMounts[0].fsid : mnt.fsid;  // one mount snapshot
   bool sealed_sys = strcmp(mnt.on, "/") == 0 && d::is_macos_sealed_guest_path(guest_path);
   if (sealed_sys) mnt.flags |= 0x1u | 0x40000000u;  // MNT_RDONLY | MNT_SNAPSHOT
-  uint32_t flags = 0, document = 0;
+  uint32_t flags = 0, document = 0, last_gen = 0, last_docid = 0;
+  uint64_t last_ef = 0;
   const bool need_size = !is_dir && ((rf & (0x2u | 0x4u | 0x200u | 0x400u)) || (rk & 0x8u) || (rc & 0x80000u));
   if (rc & 0x100000) {
     AttrHold hold(st);
@@ -1020,7 +1021,8 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
                        static_cast<uint64_t>(st.st_mtim.tv_nsec) ^
                        (static_cast<uint64_t>(st.st_size) * 2654435761ULL);
         uint32_t gen = static_cast<uint32_t>(mix ^ (mix >> 32));
-        o.put32(gen ? gen : 1u);
+        last_gen = gen ? gen : 1u;
+        o.put32(last_gen);
         break;
       }
       case 0x100000: {
@@ -1029,6 +1031,7 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
           uint32_t id = static_cast<uint32_t>(st.st_ino ^ (st.st_ino >> 32));
           docid = id ? id : 1u;
         }
+        last_docid = docid;
         o.put32(docid);
         break;
       }
@@ -1210,6 +1213,7 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
         }
         case 0x200: { // ATTR_CMNEXT_EXT_FLAGS
           uint64_t ef = (is_dir && has_sync_root_xattr(host_path, fd, !nofollow)) ? 0x4ull /*EF_IS_SYNC_ROOT*/ : 0ull;
+          last_ef = ef;
           o.put64(ef);
           break;
         }
@@ -1222,6 +1226,17 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
   uint32_t total = o.var;
   if (o.overflow && !(options & 0x4 /*FSOPT_REPORT_FULLSIZE*/)) total = static_cast<uint32_t>(size);
   if (size >= 4) memcpy(gp<uint8_t>(buf), &total, 4);
+  if (!is_dir && common == 0xce1ec60bu && fork == 0x200u &&
+      std::string_view(g_exe_path).ends_with("/fileproviderd")) {
+    static std::atomic<uint32_t> n_fpd_ga{0};
+    if (n_fpd_ga.load(std::memory_order_relaxed) < 16u &&
+        n_fpd_ga.fetch_add(1, std::memory_order_relaxed) < 16u) {
+      // Unconditional logf(): g_log_mask defaults to 0 on device without --log.
+      logf("ikernel: fpd getattrlist flags=%#x docid=%u gen=%u size=%lld blocks=%lld ef=%#llx",
+           flags, last_docid, last_gen, static_cast<long long>(st.st_size),
+           static_cast<long long>(st.st_blocks), static_cast<unsigned long long>(last_ef));
+    }
+  }
   return Sys::ok();
 }
 
@@ -3819,7 +3834,7 @@ Sys fsctl_call(int n, const uint64_t* a) {
     fd = static_cast<int>(a[0]);
     follow = (a[3] & 1 /*FSOPT_NOFOLLOW*/) == 0;
     if (fstat(fd, &st) != 0) return Sys::fail(d::err(errno));
-    if (fd_guest_path(fd, gpth_resolved)) (void)path::resolve(gpth_resolved, follow, hp);
+    if (fd_guest_path(fd, gpth_resolved) == 0) (void)path::resolve(gpth_resolved, follow, hp);
   } else {
     const char* gpth = gstr(a[0]);
     if (!gpth) return Sys::fail(d::EFAULT_);
@@ -3859,7 +3874,18 @@ Sys fsctl_call(int n, const uint64_t* a) {
     case 0x40084a73u: {  // APFSIOC_GET_SYNC_ROOT
       if (int e = check_buf(8)) return Sys::fail(e);
       const bool include_self = (req == 0x40084a73u);
-      uint64_t root_id = gpth_resolved[0] ? find_sync_root_inode(gpth_resolved, include_self) : 0;
+      const bool has_path = gpth_resolved[0] != '\0';
+      uint64_t root_id = has_path ? find_sync_root_inode(gpth_resolved, include_self) : 0;
+      if (std::string_view(g_exe_path).ends_with("/fileproviderd")) {
+        static std::atomic<uint32_t> n_fpd_sr{0};
+        if (n_fpd_sr.load(std::memory_order_relaxed) < 16u &&
+            n_fpd_sr.fetch_add(1, std::memory_order_relaxed) < 16u) {
+          // Unconditional logf(): g_log_mask defaults to 0 on device without --log.
+          logf("ikernel: fpd sync_root req=%#x root_id=%llu include_self=%d has_path=%d",
+               req, static_cast<unsigned long long>(root_id), include_self ? 1 : 0,
+               has_path ? 1 : 0);
+        }
+      }
       memcpy(gp<uint8_t>(data), &root_id, 8);
       return Sys::ok();
     }

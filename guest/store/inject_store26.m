@@ -121,6 +121,7 @@ static bool g_is_dasd = false;
 static bool g_is_photo_sync = false;
 static bool g_is_bgst_sync = false;
 static bool g_is_fp_diag_only = false;
+static bool g_is_findmy_diag_only = false;
 static bool g_needs_kc_compat = false;
 static bool g_fp_force_probe = false;
 static volatile int g_itunescloudd_all_done = 0;
@@ -3680,7 +3681,7 @@ static bool
 rw_store_should_tee_appstore_diag(void)
 {
 	return g_is_appstore || g_is_appstored || g_is_ams_ui_proc || g_is_authkit_ui ||
-	    g_is_fp_diag_only || g_is_accountsd || g_is_akd ||
+	    g_is_fp_diag_only || g_is_findmy_diag_only || g_is_accountsd || g_is_akd ||
 	    g_is_preferences || g_is_appleaccountd ||
 	    g_is_cloudd || g_is_cdpd || g_is_apsd ||
 	    strcmp(g_proc, "bird") == 0 ||
@@ -4665,6 +4666,55 @@ rw_install_fpd_hooks(void)
 				done_fp_nsdata = true;
 			}
 		}
+		static bool done_fp_dpc = false;
+		if (!done_fp_dpc && objc_getClass("NSError") != Nil) {
+			static id (*orig_fp_dpc_cls)(id, SEL, int);
+			static id (*orig_fp_dpc_inst)(id, SEL, int);
+			static uint32_t g_fp_dpc_cnt = 0u;
+			SEL dpc_sel = sel_registerName("fp_errorForDataProtectionClass:");
+			Class nse_cls = objc_getClass("NSError");
+			int dpc_hooks = 0;
+			if (class_getClassMethod(nse_cls, dpc_sel) != NULL &&
+			    rw_hook_method("NSError", "fp_errorForDataProtectionClass:", true,
+			        imp_implementationWithBlock(^id(id self, int dpc) {
+				void *ra = __builtin_return_address(0);
+				id res = orig_fp_dpc_cls != NULL ? orig_fp_dpc_cls(self, dpc_sel, dpc) : nil;
+				if (__atomic_fetch_add(&g_fp_dpc_cnt, 1u, __ATOMIC_RELAXED) < 16u) {
+					char cloc[160] = "";
+					rw_format_caller_frame(ra, cloc, sizeof(cloc));
+					NSError *eo = [res isKindOfClass:[NSError class]] ? (NSError *)res : nil;
+					rw_log("redwood_store[fileproviderd]: fp_errorForDataProtectionClass(+)=%d -> %s:%ld%s\n",
+					    dpc,
+					    (eo != nil && eo.domain.UTF8String != NULL) ? eo.domain.UTF8String : "nil",
+					    eo != nil ? (long)eo.code : 0L, cloc);
+				}
+				return res;
+			        }), (IMP *)&orig_fp_dpc_cls)) {
+				dpc_hooks++;
+			}
+			if (class_getInstanceMethod(nse_cls, dpc_sel) != NULL &&
+			    rw_hook_method("NSError", "fp_errorForDataProtectionClass:", false,
+			        imp_implementationWithBlock(^id(id self, int dpc) {
+				void *ra = __builtin_return_address(0);
+				id res = orig_fp_dpc_inst != NULL ? orig_fp_dpc_inst(self, dpc_sel, dpc) : nil;
+				if (__atomic_fetch_add(&g_fp_dpc_cnt, 1u, __ATOMIC_RELAXED) < 16u) {
+					char cloc[160] = "";
+					rw_format_caller_frame(ra, cloc, sizeof(cloc));
+					NSError *eo = [res isKindOfClass:[NSError class]] ? (NSError *)res : nil;
+					rw_log("redwood_store[fileproviderd]: fp_errorForDataProtectionClass(-)=%d -> %s:%ld%s\n",
+					    dpc,
+					    (eo != nil && eo.domain.UTF8String != NULL) ? eo.domain.UTF8String : "nil",
+					    eo != nil ? (long)eo.code : 0L, cloc);
+				}
+				return res;
+			        }), (IMP *)&orig_fp_dpc_inst)) {
+				dpc_hooks++;
+			}
+			if (dpc_hooks > 0) {
+				done_fp_dpc = true;
+				rw_log("redwood_store[fileproviderd]: fp_dpc diag armed (%d)\n", dpc_hooks);
+			}
+		}
 	}
 	if (!done_fpm && objc_getClass("NSFileProviderManager") != Nil) {
 		int cnt = 0;
@@ -4899,13 +4949,13 @@ rw_sync_http_request(NSURLSession *sess, NSURLRequest *req, int64_t timeout_sec,
 }
 
 static NSData *
-rw_sapd_sign_once(NSData *data, long *status_out)
+rw_sapd_sign_once_ex(NSData *data, long *status_out, bool allow_empty)
 {
 	if (status_out != NULL) {
 		*status_out = 0;
 	}
 	if (t_in_sapd_sign > 0 || data == nil || ![data isKindOfClass:[NSData class]] ||
-	    data.length == 0 || data.length > 4 * 1024 * 1024) {
+	    (!allow_empty && data.length == 0) || data.length > 4 * 1024 * 1024) {
 		return nil;
 	}
 	if (rw_cb_is_open(&g_sapd_cb_mu, &g_sapd_cb)) {
@@ -4936,10 +4986,16 @@ rw_sapd_sign_once(NSData *data, long *status_out)
 }
 
 static NSData *
-rw_sapd_sign(NSData *data)
+rw_sapd_sign_once(NSData *data, long *status_out)
+{
+	return rw_sapd_sign_once_ex(data, status_out, false);
+}
+
+static NSData *
+rw_sapd_sign_ex(NSData *data, bool allow_empty)
 {
 	long status = 0;
-	NSData *body = rw_sapd_sign_once(data, &status);
+	NSData *body = rw_sapd_sign_once_ex(data, &status, allow_empty);
 	if (body.length > 0) {
 		return body;
 	}
@@ -4949,7 +5005,7 @@ rw_sapd_sign(NSData *data)
 		for (int i = 0; i < max_tries; i++) {
 			usleep((status == 503) ? 750000u : 300000u);
 			status = 0;
-			body = rw_sapd_sign_once(data, &status);
+			body = rw_sapd_sign_once_ex(data, &status, allow_empty);
 			if (body.length > 0) {
 				return body;
 			}
@@ -4967,6 +5023,12 @@ rw_sapd_sign(NSData *data)
 		}
 	}
 	return nil;
+}
+
+static NSData *
+rw_sapd_sign(NSData *data)
+{
+	return rw_sapd_sign_ex(data, false);
 }
 
 static void
@@ -10178,7 +10240,7 @@ hook_nserror_init(__attribute__((ns_consumed)) id self, SEL _cmd, id domain, NSI
 	bool is_findmy = (strcmp(g_proc, "findmydeviced") == 0 ||
 	    strcmp(g_proc, "findmylocated") == 0 ||
 	    strcmp(g_proc, "searchpartyd") == 0);
-	bool is_media_fm = (g_is_itunescloudd || g_is_music || is_findmy);
+	bool is_media_fm = (g_is_itunescloudd || g_is_music || is_findmy || g_is_findmy_diag_only);
 	bool cloudd_may_have_room = g_is_cloudd &&
 	    __atomic_load_n(&g_cloudd_real_err_cnt, __ATOMIC_RELAXED) < 64u;
 	bool media_fm_may_have_room = is_media_fm &&
@@ -10362,7 +10424,7 @@ static void
 rw_install_nserror_diag_hooks(void)
 {
 	static bool done_err = false;
-	bool want = g_is_fp_diag_only || g_is_akd || g_is_preferences || g_is_appleaccountd ||
+	bool want = g_is_fp_diag_only || g_is_findmy_diag_only || g_is_akd || g_is_preferences || g_is_appleaccountd ||
 	    g_is_cloudd || g_is_cdpd || g_is_apsd || g_is_itunescloudd || g_is_music ||
 	    strcmp(g_proc, "bird") == 0 ||
 	    strcmp(g_proc, "ProtectedCloudKeySyncing") == 0 ||
@@ -24915,7 +24977,12 @@ rw_media_align_and_log_req(const char *tag, NSURLRequest *req)
 			    bodyData.length > 0u && hostC != NULL && pathC != NULL &&
 			    (rw_is_mzpurchase_daap_url(hostC, pathC) ||
 			     strcasecmp(hostC, "se2.itunes.apple.com") == 0));
-			if (needTok || needDsid || needAdsid || needAmd || needMd || needCk || needGuid || wantsPostSig) {
+			bool wantsGetSig = (origSig.length == 0u &&
+			    methodStr != nil && [methodStr caseInsensitiveCompare:@"GET"] == NSOrderedSame &&
+			    hostC != NULL &&
+			    (strcasecmp(hostC, "sync.itunes.apple.com") == 0 ||
+			     strcasecmp(hostC, "radio.itunes.apple.com") == 0));
+			if (needTok || needDsid || needAdsid || needAmd || needMd || needCk || needGuid || wantsPostSig || wantsGetSig) {
 				NSMutableURLRequest *mreq = [req mutableCopy];
 				if (mreq != nil) {
 					if (needTok || needDsid || needAdsid || needCk || needGuid) {
@@ -24947,10 +25014,11 @@ rw_media_align_and_log_req(const char *tag, NSURLRequest *req)
 							injMask |= 0x10;
 						}
 						if (cfgCk.length > 0u && (needCk || usedCfgTok)) {
+							mreq.HTTPShouldHandleCookies = NO;
 							rw_auth_req_set_header_ci(mreq, @"Cookie", cfgCk);
 							injMask |= 0x40;
 						}
-						if (needGuid && cfgGuid.length > 0u) {
+						if (cfgGuid.length > 0u && (needGuid || usedCfgTok)) {
 							rw_auth_req_set_header_ci(mreq, @"X-Guid", cfgGuid);
 							injMask |= 0x80;
 						}
@@ -24995,8 +25063,10 @@ rw_media_align_and_log_req(const char *tag, NSURLRequest *req)
 							}
 						}
 					}
-					if (wantsPostSig) {
-						NSData *sig = rw_sapd_sign(bodyData);
+					if (wantsPostSig || wantsGetSig) {
+						NSData *sig = wantsPostSig
+						    ? rw_sapd_sign(bodyData)
+						    : rw_sapd_sign_ex([NSData data], true);
 						if (sig.length > 0u) {
 							NSString *sigB64 = [sig base64EncodedStringWithOptions:0];
 							if (sigB64.length > 0u) {
@@ -25025,11 +25095,14 @@ rw_media_align_and_log_req(const char *tag, NSURLRequest *req)
 				    rw_auth_req_header_ci(fh, @"X-Apple-MD").length > 0u) ? 1 : 0;
 				int hadAmd = (rw_auth_req_header_ci(fh, @"X-Apple-AMD").length > 0u) ? 1 : 0;
 				int hadCk = (rw_auth_req_header_ci(fh, @"Cookie").length > 0u) ? 1 : 0;
+				int hadGuid = (rw_auth_req_header_ci(fh, @"X-Guid").length > 0u) ? 1 : 0;
+				int shc = outReq.HTTPShouldHandleCookies ? 1 : 0;
+				int hasBs = (outReq.HTTPBodyStream != nil) ? 1 : 0;
 				unsigned long bodyLen = (unsigned long)outReq.HTTPBody.length;
 				NSString *mObj = outReq.HTTPMethod;
 				const char *m = (mObj != nil && mObj.UTF8String != NULL) ? mObj.UTF8String : "GET";
-				rw_log("redwood_store[%s]: media_req %s %s path=%s tok=%d(%s) dsid=%d sf=%d sig=%d md=%d amd=%d ck=%d bl=%lu inj=%#x\n",
-				    g_proc, tag, m, safePath, hadTok, tokSrc, hadDsid, hadSf, hadSig, hadMd, hadAmd, hadCk, bodyLen, injMask);
+				rw_log("redwood_store[%s]: media_req %s %s path=%s tok=%d(%s) dsid=%d sf=%d sig=%d md=%d amd=%d ck=%d g=%d shc=%d bs=%d bl=%lu inj=%#x\n",
+				    g_proc, tag, m, safePath, hadTok, tokSrc, hadDsid, hadSf, hadSig, hadMd, hadAmd, hadCk, hadGuid, shc, hasBs, bodyLen, injMask);
 			}
 		}
 	} @finally {
@@ -25047,7 +25120,7 @@ static void
 rw_media_log_http_resp(NSURL *url, NSInteger statusCode, NSDictionary *hdrs)
 {
 	if (t_in_media_http_diag != 0 ||
-	    __atomic_load_n(&g_media_http_resp_cnt, __ATOMIC_RELAXED) >= 40u ||
+	    __atomic_load_n(&g_media_http_resp_cnt, __ATOMIC_RELAXED) >= 64u ||
 	    ![url isKindOfClass:[NSURL class]]) {
 		return;
 	}
@@ -25059,7 +25132,7 @@ rw_media_log_http_resp(NSURL *url, NSInteger statusCode, NSDictionary *hdrs)
 	char safePath[104];
 	rw_gsa_format_safe_path(u, safePath, sizeof(safePath));
 	if (safePath[0] == '\0' ||
-	    __atomic_fetch_add(&g_media_http_resp_cnt, 1u, __ATOMIC_RELAXED) >= 40u) {
+	    __atomic_fetch_add(&g_media_http_resp_cnt, 1u, __ATOMIC_RELAXED) >= 64u) {
 		return;
 	}
 	t_in_media_http_diag++;
@@ -25104,7 +25177,7 @@ hook_media_http_resp_init_cf(__attribute__((ns_consumed)) id self, SEL _cmd, voi
 	    __atomic_load_n(&orig_media_http_resp_init_cf, __ATOMIC_ACQUIRE);
 	id ret = orig_fn != NULL ? orig_fn(self, _cmd, cfResp) : nil;
 	if (ret != nil && t_in_media_http_diag == 0 &&
-	    __atomic_load_n(&g_media_http_resp_cnt, __ATOMIC_RELAXED) < 40u &&
+	    __atomic_load_n(&g_media_http_resp_cnt, __ATOMIC_RELAXED) < 64u &&
 	    [ret isKindOfClass:[NSHTTPURLResponse class]]) {
 		NSHTTPURLResponse *hr = (NSHTTPURLResponse *)ret;
 		rw_media_log_http_resp(hr.URL, hr.statusCode, hr.allHeaderFields);
@@ -25228,7 +25301,16 @@ redwood_store26_init(void)
 	g_is_photo_sync = rw_proc_is_photo_sync(g_proc);
 	g_is_bgst_sync = rw_proc_wants_bgst_sync(g_proc);
 	g_is_fp_diag_only = rw_fp_diag_proc_match(g_proc);
+	g_is_findmy_diag_only = (strcmp(g_proc, "FindMy") == 0 ||
+	    strcmp(g_proc, "identityservicesd") == 0);
 	g_wants_vfx = rw_store_proc_wants_vfx(g_proc);
+	if (g_is_findmy_diag_only) {
+		rw_install_nserror_diag_hooks();
+		int rcnt = rw_install_nshttp_resp_diag();
+		rw_log("redwood_store[%s]: loaded (findmy_diag_only=1 kc=0 ani=0 resp=%d)\n",
+		    g_proc, rcnt);
+		return;
+	}
 	if (g_is_dasd) {
 		install_coreduet_context_hooks();
 		install_dasd_policy_hooks();
