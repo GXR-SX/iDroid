@@ -23667,8 +23667,85 @@ hook_pref_ak_net_reach(id self, SEL _cmd)
 }
 
 static BOOL (*orig_bird_is_net_reach)(id, SEL) = NULL;
+static void (*orig_bird_srm_add_obs)(id, SEL, id) = NULL;
+static void (*orig_bird_srm_set_reach)(id, SEL, BOOL) = NULL;
+static void (*orig_bird_srm_rm_did_change)(id, SEL, id, BOOL) = NULL;
+static void (*orig_bird_fpro_net_reach)(id, SEL, BOOL) = NULL;
+static BOOL (*orig_bird_brrm_net_reach)(id, SEL) = NULL;
 static uint32_t g_bird_reach_log_cnt = 0u;
+static uint32_t g_bird_obs_log_cnt = 0u;
+static uint32_t g_bird_fpro_log_cnt = 0u;
+static volatile int g_bird_ivar_logged = 0;
 static volatile int g_bird_reach_busy = 0;
+static volatile int g_bird_srm_done = 0;
+static volatile int g_bird_fpro_done = 0;
+static volatile int g_bird_brrm_done = 0;
+
+static bool
+rw_bird_hook_inst_nargs(const char *cls_name, const char *sel_name, unsigned int want_nargs,
+    IMP replacement, IMP *orig_out)
+{
+	Class cls = objc_getClass(cls_name);
+	if (cls == Nil) {
+		return false;
+	}
+	Method m = class_getInstanceMethod(cls, sel_registerName(sel_name));
+	if (m == NULL || method_getNumberOfArguments(m) != want_nargs) {
+		return false;
+	}
+	return rw_hook_method(cls_name, sel_name, false, replacement, orig_out);
+}
+
+static bool
+rw_bird_sync_srm_reach_ivar(id srm)
+{
+	if (srm == nil) {
+		return false;
+	}
+	Class cls = object_getClass(srm);
+	if (cls == Nil) {
+		return false;
+	}
+	unsigned int count = 0u;
+	Ivar *ivars = class_copyIvarList(cls, &count);
+	if (ivars == NULL) {
+		return false;
+	}
+	bool do_log = (__atomic_exchange_n(&g_bird_ivar_logged, 1, __ATOMIC_RELAXED) == 0);
+	bool updated = false;
+	uintptr_t base = (uintptr_t)(__bridge void *)srm;
+	for (unsigned int i = 0u; i < count; i++) {
+		const char *name = ivar_getName(ivars[i]);
+		const char *type = ivar_getTypeEncoding(ivars[i]);
+		ptrdiff_t off = ivar_getOffset(ivars[i]);
+		if (name == NULL || type == NULL) {
+			continue;
+		}
+		bool is_byte_bool = ((type[0] == 'B' || type[0] == 'c') && off > 0 && off < 4096);
+		if (do_log && (strstr(name, "Reach") != NULL || strstr(name, "reach") != NULL ||
+		        strstr(name, "Network") != NULL || strstr(name, "network") != NULL)) {
+			unsigned val = is_byte_bool
+			    ? (unsigned)__atomic_load_n((uint8_t *)(base + (size_t)off), __ATOMIC_RELAXED)
+			    : 0u;
+			rw_log("redwood_store[bird]: SRM ivar %s type=%s off=%#zx val=%u\n",
+			    name, type, (size_t)off, val);
+		}
+		if (is_byte_bool &&
+		    (strstr(name, "NetworkReachable") != NULL || strstr(name, "networkReachable") != NULL) &&
+		    strstr(name, "Cell") == NULL && strstr(name, "cell") == NULL &&
+		    strstr(name, "Observer") == NULL) {
+			uint8_t *slot = (uint8_t *)(base + (size_t)off);
+			uint8_t oldv = __atomic_exchange_n(slot, 1u, __ATOMIC_RELEASE);
+			updated = true;
+			if (oldv == 0u || do_log) {
+				rw_log("redwood_store[bird]: SRM ivar %s (off=%#zx) %u->1\n",
+				    name, (size_t)off, (unsigned)oldv);
+			}
+		}
+	}
+	free(ivars);
+	return updated;
+}
 
 static BOOL
 hook_bird_is_network_reachable(id self, SEL _cmd)
@@ -23681,12 +23758,96 @@ hook_bird_is_network_reachable(id self, SEL _cmd)
 	int nw_st = -1;
 	if (!r) {
 		eff = rw_probe_os_reachable(&sc_flags, &sc_ok, &nw_st);
+		if (eff) {
+			(void)rw_bird_sync_srm_reach_ivar(self);
+		}
 	}
 	if (__atomic_fetch_add(&g_bird_reach_log_cnt, 1u, __ATOMIC_RELAXED) < 16u) {
 		char caller[128] = "unknown";
 		rw_format_caller_frame(__builtin_return_address(0), caller, sizeof(caller));
 		rw_log("redwood_store[bird]: BRCSystemResourcesManager.isNetworkReachable=%d->%d sc=%u/%#x nw=%d caller=%s\n",
 		    r ? 1 : 0, eff ? 1 : 0, sc_ok, (unsigned)sc_flags, nw_st, caller);
+	}
+	return eff;
+}
+
+static void
+hook_bird_srm_add_obs(id self, SEL _cmd, id observer)
+{
+	bool synced = false;
+	BOOL reachable = rw_probe_os_reachable(NULL, NULL, NULL);
+	if (reachable) {
+		synced = rw_bird_sync_srm_reach_ivar(self);
+	}
+	if (__atomic_fetch_add(&g_bird_obs_log_cnt, 1u, __ATOMIC_RELAXED) < 8u) {
+		rw_log("redwood_store[bird]: SRM.addReachabilityObserver reach=%d synced=%d\n",
+		    reachable ? 1 : 0, synced ? 1 : 0);
+	}
+	void (*orig)(id, SEL, id) = __atomic_load_n(&orig_bird_srm_add_obs, __ATOMIC_ACQUIRE);
+	if (orig != NULL) {
+		orig(self, _cmd, observer);
+	}
+}
+
+static void
+hook_bird_srm_set_reach(id self, SEL _cmd, BOOL reachable)
+{
+	BOOL eff = reachable;
+	if (!reachable && rw_probe_os_reachable(NULL, NULL, NULL)) {
+		eff = YES;
+	}
+	void (*orig)(id, SEL, BOOL) = __atomic_load_n(&orig_bird_srm_set_reach, __ATOMIC_ACQUIRE);
+	if (orig != NULL) {
+		orig(self, _cmd, eff);
+	}
+}
+
+static void
+hook_bird_srm_rm_did_change(id self, SEL _cmd, id monitor, BOOL reachable)
+{
+	BOOL eff = reachable;
+	if (!reachable && rw_probe_os_reachable(NULL, NULL, NULL)) {
+		eff = YES;
+	}
+	if (__atomic_fetch_add(&g_bird_obs_log_cnt, 1u, __ATOMIC_RELAXED) < 8u) {
+		rw_log("redwood_store[bird]: SRM.reachabilityMonitor:didChange=%d->%d\n",
+		    reachable ? 1 : 0, eff ? 1 : 0);
+	}
+	void (*orig)(id, SEL, id, BOOL) = __atomic_load_n(&orig_bird_srm_rm_did_change, __ATOMIC_ACQUIRE);
+	if (orig != NULL) {
+		orig(self, _cmd, monitor, eff);
+	}
+}
+
+static void
+hook_bird_fpro_net_reach(id self, SEL _cmd, BOOL reachable)
+{
+	BOOL eff = reachable;
+	if (!reachable && rw_probe_os_reachable(NULL, NULL, NULL)) {
+		eff = YES;
+	}
+	if (__atomic_fetch_add(&g_bird_fpro_log_cnt, 1u, __ATOMIC_RELAXED) < 8u) {
+		rw_log("redwood_store[bird]: FPRO.networkReachabilityChanged=%d->%d\n",
+		    reachable ? 1 : 0, eff ? 1 : 0);
+	}
+	void (*orig)(id, SEL, BOOL) = __atomic_load_n(&orig_bird_fpro_net_reach, __ATOMIC_ACQUIRE);
+	if (orig != NULL) {
+		orig(self, _cmd, eff);
+	}
+}
+
+static BOOL
+hook_bird_brrm_net_reach(id self, SEL _cmd)
+{
+	BOOL (*orig)(id, SEL) = __atomic_load_n(&orig_bird_brrm_net_reach, __ATOMIC_ACQUIRE);
+	BOOL r = orig != NULL ? orig(self, _cmd) : NO;
+	BOOL eff = r;
+	if (!r && rw_probe_os_reachable(NULL, NULL, NULL)) {
+		eff = YES;
+	}
+	if (__atomic_fetch_add(&g_bird_reach_log_cnt, 1u, __ATOMIC_RELAXED) < 16u) {
+		rw_log("redwood_store[bird]: BRReachabilityMonitor.isNetworkReachable=%d->%d\n",
+		    r ? 1 : 0, eff ? 1 : 0);
 	}
 	return eff;
 }
@@ -23702,14 +23863,51 @@ install_bird_reachability_hooks(void)
 	        __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
 		return;
 	}
-	if (__atomic_load_n(&g_bird_reach_done, __ATOMIC_ACQUIRE) == 0 &&
+	int total = 0;
+	if (__atomic_load_n(&g_bird_srm_done, __ATOMIC_ACQUIRE) == 0 &&
 	    objc_getClass("BRCSystemResourcesManager") != Nil) {
-		if (rw_hook_method("BRCSystemResourcesManager", "isNetworkReachable", false,
-		        (IMP)hook_bird_is_network_reachable, (IMP *)&orig_bird_is_net_reach)) {
-			__atomic_store_n(&g_bird_reach_done, 1, __ATOMIC_RELEASE);
-			rw_record_boot_hooks(RW_GRP_AA, 1);
-			rw_log("redwood_store[bird]: BRCSystemResourcesManager.isNetworkReachable hook armed\n");
+		int cnt = 0;
+		cnt += rw_bird_hook_inst_nargs("BRCSystemResourcesManager", "isNetworkReachable", 2u,
+		    (IMP)hook_bird_is_network_reachable, (IMP *)&orig_bird_is_net_reach) ? 1 : 0;
+		cnt += rw_bird_hook_inst_nargs("BRCSystemResourcesManager", "addReachabilityObserver:", 3u,
+		    (IMP)hook_bird_srm_add_obs, (IMP *)&orig_bird_srm_add_obs) ? 1 : 0;
+		cnt += rw_bird_hook_inst_nargs("BRCSystemResourcesManager", "_setNetworkReachable:", 3u,
+		    (IMP)hook_bird_srm_set_reach, (IMP *)&orig_bird_srm_set_reach) ? 1 : 0;
+		cnt += rw_bird_hook_inst_nargs("BRCSystemResourcesManager",
+		    "reachabilityMonitor:didChangeReachabilityStatusTo:", 4u,
+		    (IMP)hook_bird_srm_rm_did_change, (IMP *)&orig_bird_srm_rm_did_change) ? 1 : 0;
+		if (cnt > 0) {
+			__atomic_store_n(&g_bird_srm_done, 1, __ATOMIC_RELEASE);
+			total += cnt;
+			rw_log("redwood_store[bird]: BRCSystemResourcesManager reachability hooks armed (%d)\n", cnt);
 		}
+	}
+	if (__atomic_load_n(&g_bird_fpro_done, __ATOMIC_ACQUIRE) == 0 &&
+	    objc_getClass("BRCFileProvidingRequestOperation") != Nil) {
+		if (rw_bird_hook_inst_nargs("BRCFileProvidingRequestOperation",
+		        "networkReachabilityChanged:", 3u,
+		        (IMP)hook_bird_fpro_net_reach, (IMP *)&orig_bird_fpro_net_reach)) {
+			__atomic_store_n(&g_bird_fpro_done, 1, __ATOMIC_RELEASE);
+			total += 1;
+			rw_log("redwood_store[bird]: FPRO.networkReachabilityChanged hook armed\n");
+		}
+	}
+	if (__atomic_load_n(&g_bird_brrm_done, __ATOMIC_ACQUIRE) == 0 &&
+	    objc_getClass("BRReachabilityMonitor") != Nil) {
+		if (rw_bird_hook_inst_nargs("BRReachabilityMonitor", "isNetworkReachable", 2u,
+		        (IMP)hook_bird_brrm_net_reach, (IMP *)&orig_bird_brrm_net_reach)) {
+			__atomic_store_n(&g_bird_brrm_done, 1, __ATOMIC_RELEASE);
+			total += 1;
+			rw_log("redwood_store[bird]: BRReachabilityMonitor.isNetworkReachable hook armed\n");
+		}
+	}
+	if (total > 0) {
+		rw_record_boot_hooks(RW_GRP_AA, total);
+	}
+	if (__atomic_load_n(&g_bird_srm_done, __ATOMIC_ACQUIRE) != 0 &&
+	    __atomic_load_n(&g_bird_fpro_done, __ATOMIC_ACQUIRE) != 0 &&
+	    __atomic_load_n(&g_bird_brrm_done, __ATOMIC_ACQUIRE) != 0) {
+		__atomic_store_n(&g_bird_reach_done, 1, __ATOMIC_RELEASE);
 	}
 	__atomic_store_n(&g_bird_reach_busy, 0, __ATOMIC_RELEASE);
 }
