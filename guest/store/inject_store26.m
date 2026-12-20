@@ -8773,7 +8773,7 @@ rw_sess_create_exec_with_retry(
 		if (want_dd_cap && result != nil) {
 			rw_dd_capture_response_cookies(result);
 		}
-		if (g_is_store_proc && rh != nil) {
+		if ((g_is_store_proc || g_is_itunescloudd || g_is_music) && rh != nil) {
 			for (id rk in rh) {
 				if ([rk isKindOfClass:[NSString class]] &&
 				    [(NSString *)rk caseInsensitiveCompare:@"X-Set-Apple-Store-Front"] == NSOrderedSame) {
@@ -10091,6 +10091,7 @@ typedef id (*rw_nserror_init_fn_t)(__attribute__((ns_consumed)) id, SEL, id, NSI
 static rw_nserror_init_fn_t orig_nserror_init = NULL;
 static uint32_t g_nserror_diag_cnt = 0u;
 static uint32_t g_cloudd_real_err_cnt = 0u;
+static uint32_t g_media_fm_err_cnt = 0u;
 static uint32_t g_osstat_neg1_cnt = 0u;
 static uint32_t g_osstat_neg10814_cnt = 0u;
 static uint32_t g_osstat_neg10813_cnt = 0u;
@@ -10170,16 +10171,23 @@ hook_nserror_init(__attribute__((ns_consumed)) id self, SEL _cmd, id domain, NSI
 	void *retaddr = __builtin_return_address(0);
 	id ret = orig(self, _cmd, domain, code, userInfo);
 	bool is_bird = (strcmp(g_proc, "bird") == 0);
+	bool is_findmy = (strcmp(g_proc, "findmydeviced") == 0 ||
+	    strcmp(g_proc, "findmylocated") == 0 ||
+	    strcmp(g_proc, "searchpartyd") == 0);
+	bool is_media_fm = (g_is_itunescloudd || g_is_music || is_findmy);
 	bool cloudd_may_have_room = g_is_cloudd &&
 	    __atomic_load_n(&g_cloudd_real_err_cnt, __ATOMIC_RELAXED) < 64u;
+	bool media_fm_may_have_room = is_media_fm &&
+	    __atomic_load_n(&g_media_fm_err_cnt, __ATOMIC_RELAXED) < 64u;
 	if (ret != nil && t_in_nserror_diag == 0 && domain != nil &&
 	    (__atomic_load_n(&g_nserror_diag_cnt, __ATOMIC_RELAXED) < 128u ||
-	     cloudd_may_have_room)) {
+	     cloudd_may_have_room || media_fm_may_have_room)) {
 		t_in_nserror_diag++;
 		NSString *dom = [domain isKindOfClass:[NSString class]] ? (NSString *)domain : nil;
 		const char *ds = dom != nil ? dom.UTF8String : NULL;
 		bool emit = false;
 		bool cloudd_real = false;
+		bool media_fm_emit = false;
 		if (ds != NULL) {
 			bool is_pcs_daemon = g_is_cdpd ||
 			    strcmp(g_proc, "ProtectedCloudKeySyncing") == 0 ||
@@ -10198,6 +10206,28 @@ hook_nserror_init(__attribute__((ns_consumed)) id self, SEL _cmd, id domain, NSI
 				         (code == -10814 && __atomic_fetch_add(&g_osstat_neg10814_cnt, 1u, __ATOMIC_RELAXED) >= 2u) ||
 				         (code == -10813 && __atomic_fetch_add(&g_osstat_neg10813_cnt, 1u, __ATOMIC_RELAXED) >= 2u)));
 				cloudd_real = g_is_cloudd && !ignore && !rw_is_cloudd_noise_error(ds, code);
+				emit = !ignore;
+			} else if (is_media_fm) {
+				bool is_ct_4099 = false;
+				if (strcmp(ds, "NSCocoaErrorDomain") == 0 && code == 4099 &&
+				    [userInfo isKindOfClass:[NSDictionary class]]) {
+					id dd = ((NSDictionary *)userInfo)[@"NSDebugDescription"];
+					if ([dd isKindOfClass:[NSString class]] &&
+					    [(NSString *)dd rangeOfString:@"coretelephony"
+					        options:NSCaseInsensitiveSearch].location != NSNotFound) {
+						is_ct_4099 = true;
+					}
+				}
+				bool ignore = (strcmp(ds, "NSPOSIXErrorDomain") == 0 && (code == 2 || code == 17)) ||
+				    (strcmp(ds, "NSCocoaErrorDomain") == 0 && (code == 4 || code == 260 || code == 516)) ||
+				    is_ct_4099 ||
+				    (strcmp(ds, "NSURLErrorDomain") == 0 && code == -999) ||
+				    (strcmp(ds, "com.apple.Gestures") == 0) ||
+				    (strcmp(ds, "TRIPBCodedInputStreamErrorDomain") == 0 && code == -103) ||
+				    (strcmp(ds, "NSOSStatusErrorDomain") == 0 &&
+				        ((code == -10814 && __atomic_fetch_add(&g_osstat_neg10814_cnt, 1u, __ATOMIC_RELAXED) >= 2u) ||
+				         (code == -10813 && __atomic_fetch_add(&g_osstat_neg10813_cnt, 1u, __ATOMIC_RELAXED) >= 2u)));
+				media_fm_emit = !ignore;
 				emit = !ignore;
 			} else if (is_store_auth) {
 				bool ignore = (strcmp(ds, "NSPOSIXErrorDomain") == 0 && (code == 2 || code == 17)) ||
@@ -10237,6 +10267,8 @@ hook_nserror_init(__attribute__((ns_consumed)) id self, SEL _cmd, id domain, NSI
 		if (emit) {
 			if (cloudd_real) {
 				allow_emit = (__atomic_fetch_add(&g_cloudd_real_err_cnt, 1u, __ATOMIC_RELAXED) < 64u);
+			} else if (media_fm_emit) {
+				allow_emit = (__atomic_fetch_add(&g_media_fm_err_cnt, 1u, __ATOMIC_RELAXED) < 64u);
 			} else {
 				allow_emit = (__atomic_fetch_add(&g_nserror_diag_cnt, 1u, __ATOMIC_RELAXED) < 128u);
 			}
@@ -24582,12 +24614,29 @@ rw_install_sbd_fm_nsurl_hooks(bool is_findmy, const char *alignTag)
 				return res;
 			}
 			bool is_ic = rw_url_is_icloud_host(urlCStr);
+			int reqAuth = ([req valueForHTTPHeaderField:@"Authorization"].length > 0u) ? 1 : 0;
+			int origRes = [res isKindOfClass:[NSDictionary class]] ? 1 : 0;
+			int origAuth = 0;
+			int origMD = 0;
+			if (origRes) {
+				NSDictionary *rd = (NSDictionary *)res;
+				for (id k in rd) {
+					if (![k isKindOfClass:[NSString class]]) continue;
+					id v = rd[k];
+					if (![v isKindOfClass:[NSString class]] || [(NSString *)v length] == 0u) continue;
+					if ([(NSString *)k caseInsensitiveCompare:@"Authorization"] == NSOrderedSame) {
+						origAuth = 1;
+					} else if ([(NSString *)k caseInsensitiveCompare:@"X-Apple-I-MD"] == NSOrderedSame) {
+						origMD = 1;
+					}
+				}
+			}
 			int aniOk = 0;
 			int applied = 0;
 			t_in_sbd_fm_align++;
 			@try {
 				if (is_ic) {
-					NSMutableDictionary *outDict = [res isKindOfClass:[NSDictionary class]]
+					NSMutableDictionary *outDict = origRes
 					    ? [(NSDictionary *)res mutableCopy] : [NSMutableDictionary dictionary];
 					NSDictionary *hdrs = rw_fetch_anisette_headers_ex(true);
 					if (hdrs != nil) {
@@ -24633,8 +24682,9 @@ rw_install_sbd_fm_nsurl_hooks(bool is_findmy, const char *alignTag)
 				if (__atomic_fetch_add(&g_fm_ak_hdr_diag_cnt, 1u, __ATOMIC_RELAXED) < 12u) {
 					char safePath[104];
 					rw_gsa_format_safe_path(urlCStr, safePath, sizeof(safePath));
-					rw_log("redwood_store[%s]: fm_ak_hdr ic=%d path=%s aniOk=%d applied=%d\n",
-					    g_proc, is_ic ? 1 : 0, safePath[0] != '\0' ? safePath : "other", aniOk, applied);
+					rw_log("redwood_store[%s]: fm_ak_hdr ic=%d path=%s reqAuth=%d origRes=%d origAuth=%d origMD=%d aniOk=%d applied=%d\n",
+					    g_proc, is_ic ? 1 : 0, safePath[0] != '\0' ? safePath : "other",
+					    reqAuth, origRes, origAuth, origMD, aniOk, applied);
 				}
 			} @finally {
 				t_in_sbd_fm_align--;

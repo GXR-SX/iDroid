@@ -1492,6 +1492,25 @@ Sys do_fcntl(const uint64_t* a) {
       return Sys::ok(4);  // NSFileProtectionNone... class D
     case 64:   // F_SETPROTECTIONCLASS
       return Sys::ok();
+    case 52: { // F_PATHPKG_CHECK: returns index of first package component, or -1 if none.
+      struct stat st;
+      if (fstat(fd, &st) != 0) return Sys::fail(d::EBADF_);
+      if (S_ISSOCK(st.st_mode) || (S_ISFIFO(st.st_mode) && anonymous_pipe(fd)))
+        return Sys::fail(d::EBADF_);
+      char pathbuf[1024];
+      size_t len = 0;
+      while (len < sizeof pathbuf) {
+        size_t chunk = std::min<size_t>(sizeof pathbuf - len, 4096 - ((arg + len) & 4095));
+        if (!copy_in(pathbuf + len, arg + len, chunk)) return Sys::fail(d::EFAULT_);
+        if (memchr(pathbuf + len, 0, chunk)) break;
+        len += chunk;
+      }
+      if (len == sizeof pathbuf) return Sys::fail(d::ENAMETOOLONG_);
+      if (pathbuf[0] != '/') return Sys::fail(d::EINVAL_);
+      // No kernel package-extension table is registered here; match XNU's
+      // vn_path_package_check() "not a package" result (error 0, retval -1).
+      return Sys::ok(static_cast<uint64_t>(static_cast<int64_t>(-1)));
+    }
     case 53:   // F_FREEZE_FS: writes to the file system wait until F_THAW_FS (a live fsck
     case 54:   // reads the disk meanwhile). Nothing writes to a disk's image, so nothing waits.
       return Sys::ok();
