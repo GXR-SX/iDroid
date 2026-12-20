@@ -107,6 +107,7 @@ static bool g_is_appleaccountd = false;
 static bool g_is_preferences = false;
 static bool g_is_passd = false;
 static bool g_is_itunescloudd = false;
+static bool g_is_music = false;
 static bool g_is_fp_guard_only = false;
 static bool g_is_akd = false;
 static bool g_is_mad = false;
@@ -1771,6 +1772,7 @@ rw_proc_is_fp_guard_only(const char *proc)
 {
 	static const char *const k_procs[] = {
 		"itunescloudd",
+		"Music",
 		"amsondevicestoraged",
 		"adprivacyd",
 		"promotedcontentd",
@@ -3035,7 +3037,10 @@ rw_proc_wants_icloud_identity_align(const char *proc)
 	       strcmp(proc, "ind") == 0 ||
 	       strcmp(proc, "familycircled") == 0 ||
 	       strcmp(proc, "cloudd") == 0 ||
-	       strcmp(proc, "com.apple.sbd") == 0;
+	       strcmp(proc, "com.apple.sbd") == 0 ||
+	       strcmp(proc, "findmydeviced") == 0 ||
+	       strcmp(proc, "findmylocated") == 0 ||
+	       strcmp(proc, "searchpartyd") == 0;
 }
 
 /*
@@ -3690,7 +3695,12 @@ rw_store_should_tee_appstore_diag(void)
 	    strcmp(g_proc, "amsaccountsd") == 0 ||
 	    strcmp(g_proc, "amsengagementd") == 0 ||
 	    strcmp(g_proc, "storekitd") == 0 ||
-	    strcmp(g_proc, "itunesstored") == 0;
+	    strcmp(g_proc, "itunesstored") == 0 ||
+	    g_is_itunescloudd ||
+	    g_is_music ||
+	    strcmp(g_proc, "findmydeviced") == 0 ||
+	    strcmp(g_proc, "findmylocated") == 0 ||
+	    strcmp(g_proc, "searchpartyd") == 0;
 }
 
 static void
@@ -6391,7 +6401,8 @@ install_mescal_hooks(void)
 			}
 		}
 	}
-	if (!done_ssv && g_is_store_proc && objc_getClass("SSVFairPlaySAPSession") != Nil) {
+	if (!done_ssv && (g_is_store_proc || g_is_itunescloudd || g_is_music) &&
+	    objc_getClass("SSVFairPlaySAPSession") != Nil) {
 		int cnt = 0;
 		cnt += rw_hook_method("SSVFairPlaySAPSession", "signatureWithData:error:", false,
 		    (IMP)hook_ssv_sig_err, (IMP *)&orig_ssv_sig_err) ? 1 : 0;
@@ -10343,7 +10354,7 @@ rw_install_nserror_diag_hooks(void)
 {
 	static bool done_err = false;
 	bool want = g_is_fp_diag_only || g_is_akd || g_is_preferences || g_is_appleaccountd ||
-	    g_is_cloudd || g_is_cdpd || g_is_apsd || g_is_itunescloudd ||
+	    g_is_cloudd || g_is_cdpd || g_is_apsd || g_is_itunescloudd || g_is_music ||
 	    strcmp(g_proc, "bird") == 0 ||
 	    strcmp(g_proc, "ProtectedCloudKeySyncing") == 0 ||
 	    strcmp(g_proc, "com.apple.sbd") == 0 ||
@@ -23227,7 +23238,11 @@ rw_install_all_objc_hooks(void)
 		return;
 	}
 	if (g_is_fp_guard_only) {
-		install_fp_guard_hooks();
+		if (g_is_itunescloudd || g_is_music) {
+			install_mescal_hooks();
+		} else {
+			install_fp_guard_hooks();
+		}
 		pthread_mutex_unlock(&g_store_hook_lock);
 		return;
 	}
@@ -24215,6 +24230,7 @@ redwood_store26_init(void)
 	g_is_preferences = rw_proc_is_preferences_only(g_proc);
 	g_is_passd = rw_proc_is_passd_only(g_proc);
 	g_is_itunescloudd = rw_proc_is_itunescloudd_only(g_proc);
+	g_is_music = (strcmp(g_proc, "Music") == 0);
 	g_is_fp_guard_only = rw_proc_is_fp_guard_only(g_proc);
 	g_is_akd = (strcmp(g_proc, "akd") == 0);
 	g_is_mad = (strcmp(g_proc, "mobileactivationd") == 0);
@@ -24304,11 +24320,13 @@ redwood_store26_init(void)
 			rw_cloudd_register_add_image_if_needed();
 		} else if (is_pcs_sync || is_photo_sync || is_findmy) {
 			rw_install_nserror_diag_hooks();
-			if (is_sbd) {
+			if (is_sbd || is_findmy) {
 				install_anisette_hooks();
 				if (objc_getClass("NSURLSession") != Nil) {
+					const char *alignTag = is_sbd ? "sbd_nsurl" : "fm_nsurl";
 					static id (*orig_sbd_dt_req)(id, SEL, NSURLRequest *) = NULL;
 					static id (*orig_sbd_dt_req_cb)(id, SEL, NSURLRequest *, id) = NULL;
+					static id (*orig_sbd_ut_req_cb)(id, SEL, NSURLRequest *, NSData *, id) = NULL;
 					id (^align_sbd_req)(NSURLRequest *) = ^id(NSURLRequest *req) {
 						if (![req isKindOfClass:[NSURLRequest class]] ||
 						    req.URL.absoluteString == nil ||
@@ -24318,7 +24336,7 @@ redwood_store26_init(void)
 						NSMutableURLRequest *mreq = [req isKindOfClass:[NSMutableURLRequest class]]
 						    ? (NSMutableURLRequest *)req : [req mutableCopy];
 						if (mreq != nil) {
-							rw_apply_gsa_identity_to_mreq(mreq, nil, "sbd_nsurl");
+							rw_apply_gsa_identity_to_mreq(mreq, nil, alignTag);
 							return mreq;
 						}
 						return req;
@@ -24333,11 +24351,18 @@ redwood_store26_init(void)
 						return orig_sbd_dt_req_cb != NULL
 						    ? orig_sbd_dt_req_cb(self, @selector(dataTaskWithRequest:completionHandler:), aligned, cb) : nil;
 					});
+					IMP imp3 = imp_implementationWithBlock(^id(id self, NSURLRequest *req, NSData *data, id cb) {
+						NSURLRequest *aligned = align_sbd_req(req);
+						return orig_sbd_ut_req_cb != NULL
+						    ? orig_sbd_ut_req_cb(self, @selector(uploadTaskWithRequest:fromData:completionHandler:), aligned, data, cb) : nil;
+					});
 					int scnt = 0;
 					scnt += rw_hook_method("NSURLSession", "dataTaskWithRequest:", false,
 					    imp1, (IMP *)&orig_sbd_dt_req) ? 1 : 0;
 					scnt += rw_hook_method("NSURLSession", "dataTaskWithRequest:completionHandler:", false,
 					    imp2, (IMP *)&orig_sbd_dt_req_cb) ? 1 : 0;
+					scnt += rw_hook_method("NSURLSession", "uploadTaskWithRequest:fromData:completionHandler:", false,
+					    imp3, (IMP *)&orig_sbd_ut_req_cb) ? 1 : 0;
 					rw_record_boot_hooks(RW_GRP_AA, scnt);
 				}
 			}
@@ -24378,14 +24403,23 @@ redwood_store26_init(void)
 		return;
 	}
 	if (g_is_fp_guard_only) {
-		if (g_is_itunescloudd) {
+		if (g_is_itunescloudd || g_is_music) {
+			g_needs_kc_compat = true;
+			install_akd_kc_hooks();
+			install_http3_session_hooks();
+			rw_load_storefront();
 			rw_install_nserror_diag_hooks();
+			if (g_is_itunescloudd) {
+				install_anisette_hooks();
+			}
 		}
 		rw_install_all_objc_hooks();
 		install_fp_ipc_hooks();
-		if (g_is_itunescloudd || rw_store_should_log_boot_banner(false, false, g_store_verbose)) {
+		if (g_is_itunescloudd || g_is_music ||
+		    rw_store_should_log_boot_banner(false, false, g_store_verbose)) {
 			rw_format_boot_hooks(hooks_buf, sizeof(hooks_buf));
-			rw_log("redwood_store[%s]: loaded (fp_guard_only=1 hooks=%s)\n", g_proc, hooks_buf);
+			rw_log("redwood_store[%s]: loaded (fp_guard_only=1 kc=%d hooks=%s)\n",
+			    g_proc, g_needs_kc_compat ? 1 : 0, hooks_buf);
 		}
 		if (!rw_store_hooks_complete_for_proc()) {
 			install_bundle_rehook();

@@ -3442,6 +3442,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       // host check existence in the same operation that writes the value.
       if ((a[5] & 6) == 6) { *out = Sys::fail(d::EINVAL_); return true; }
       if (n == B_setxattr && (a[5] & 0x80)) { *out = Sys::fail(d::ENOTSUP_); return true; }
+      if (!(a[5] & 0x20) && !strcmp(nm, d::kDecmpfsAttr)) { *out = Sys::fail(d::ENOTSUP_); return true; }
       const bool no_links = (a[5] & 0x40) != 0;
       const bool follow = !no_links && !(a[5] & 1);
       int flags = (a[5] & 2) ? XATTR_CREATE : (a[5] & 4) ? XATTR_REPLACE : 0;

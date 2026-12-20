@@ -368,10 +368,8 @@ void apply_dataless_stat(const char* host_path, int fd, bool follow, bool is_reg
   }
 }
 
-bool is_decmpfs_hidden(const char* host_path, int fd, bool follow) {
-  uint32_t flags = 0;
-  if (read_guest_flags(host_path, fd, follow, &flags, nullptr) != 0) return false;
-  return (flags & UF_COMPRESSED_) != 0u;
+bool is_decmpfs_hidden(const char* /*host_path*/, int /*fd*/, bool /*follow*/) {
+  return true;
 }
 
 void clear_dataless_on_truncate(const char* host_path, int fd, bool follow) {
