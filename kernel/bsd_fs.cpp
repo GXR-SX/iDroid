@@ -3819,7 +3819,7 @@ Sys fsctl_call(int n, const uint64_t* a) {
     fd = static_cast<int>(a[0]);
     follow = (a[3] & 1 /*FSOPT_NOFOLLOW*/) == 0;
     if (fstat(fd, &st) != 0) return Sys::fail(d::err(errno));
-    if (fd_guest_path(fd, gpth_resolved) == 0) (void)path::resolve(gpth_resolved, follow, hp);
+    if (fd_guest_path(fd, gpth_resolved)) (void)path::resolve(gpth_resolved, follow, hp);
   } else {
     const char* gpth = gstr(a[0]);
     if (!gpth) return Sys::fail(d::EFAULT_);
