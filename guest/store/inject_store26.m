@@ -4665,6 +4665,55 @@ rw_install_fpd_hooks(void)
 				done_fp_nsdata = true;
 			}
 		}
+		static bool done_fp_dpc = false;
+		if (!done_fp_dpc && objc_getClass("NSError") != Nil) {
+			static id (*orig_fp_dpc_cls)(id, SEL, int);
+			static id (*orig_fp_dpc_inst)(id, SEL, int);
+			static uint32_t g_fp_dpc_cnt = 0u;
+			SEL dpc_sel = sel_registerName("fp_errorForDataProtectionClass:");
+			Class nse_cls = objc_getClass("NSError");
+			int dpc_hooks = 0;
+			if (class_getClassMethod(nse_cls, dpc_sel) != NULL &&
+			    rw_hook_method("NSError", "fp_errorForDataProtectionClass:", true,
+			        imp_implementationWithBlock(^id(id self, int dpc) {
+				void *ra = __builtin_return_address(0);
+				id res = orig_fp_dpc_cls != NULL ? orig_fp_dpc_cls(self, dpc_sel, dpc) : nil;
+				if (__atomic_fetch_add(&g_fp_dpc_cnt, 1u, __ATOMIC_RELAXED) < 16u) {
+					char cloc[160] = "";
+					rw_format_caller_frame(ra, cloc, sizeof(cloc));
+					NSError *eo = [res isKindOfClass:[NSError class]] ? (NSError *)res : nil;
+					rw_log("redwood_store[fileproviderd]: fp_errorForDataProtectionClass(+)=%d -> %s:%ld%s\n",
+					    dpc,
+					    (eo != nil && eo.domain.UTF8String != NULL) ? eo.domain.UTF8String : "nil",
+					    eo != nil ? (long)eo.code : 0L, cloc);
+				}
+				return res;
+			        }), (IMP *)&orig_fp_dpc_cls)) {
+				dpc_hooks++;
+			}
+			if (class_getInstanceMethod(nse_cls, dpc_sel) != NULL &&
+			    rw_hook_method("NSError", "fp_errorForDataProtectionClass:", false,
+			        imp_implementationWithBlock(^id(id self, int dpc) {
+				void *ra = __builtin_return_address(0);
+				id res = orig_fp_dpc_inst != NULL ? orig_fp_dpc_inst(self, dpc_sel, dpc) : nil;
+				if (__atomic_fetch_add(&g_fp_dpc_cnt, 1u, __ATOMIC_RELAXED) < 16u) {
+					char cloc[160] = "";
+					rw_format_caller_frame(ra, cloc, sizeof(cloc));
+					NSError *eo = [res isKindOfClass:[NSError class]] ? (NSError *)res : nil;
+					rw_log("redwood_store[fileproviderd]: fp_errorForDataProtectionClass(-)=%d -> %s:%ld%s\n",
+					    dpc,
+					    (eo != nil && eo.domain.UTF8String != NULL) ? eo.domain.UTF8String : "nil",
+					    eo != nil ? (long)eo.code : 0L, cloc);
+				}
+				return res;
+			        }), (IMP *)&orig_fp_dpc_inst)) {
+				dpc_hooks++;
+			}
+			if (dpc_hooks > 0) {
+				done_fp_dpc = true;
+				rw_log("redwood_store[fileproviderd]: fp_dpc diag armed (%d)\n", dpc_hooks);
+			}
+		}
 	}
 	if (!done_fpm && objc_getClass("NSFileProviderManager") != Nil) {
 		int cnt = 0;
@@ -24925,16 +24974,62 @@ rw_media_align_and_log_req(const char *tag, NSURLRequest *req)
 				int hadMd = (rw_auth_req_header_ci(fh, @"X-Apple-I-MD").length > 0u ||
 				    rw_auth_req_header_ci(fh, @"X-Apple-MD").length > 0u) ? 1 : 0;
 				int hadAmd = (rw_auth_req_header_ci(fh, @"X-Apple-AMD").length > 0u) ? 1 : 0;
+				int hadCk = (rw_auth_req_header_ci(fh, @"Cookie").length > 0u) ? 1 : 0;
+				unsigned long bodyLen = (unsigned long)outReq.HTTPBody.length;
 				NSString *mObj = outReq.HTTPMethod;
 				const char *m = (mObj != nil && mObj.UTF8String != NULL) ? mObj.UTF8String : "GET";
-				rw_log("redwood_store[%s]: media_req %s %s path=%s tok=%d(%s) dsid=%d sf=%d sig=%d md=%d amd=%d inj=%#x\n",
-				    g_proc, tag, m, safePath, hadTok, tokSrc, hadDsid, hadSf, hadSig, hadMd, hadAmd, injMask);
+				rw_log("redwood_store[%s]: media_req %s %s path=%s tok=%d(%s) dsid=%d sf=%d sig=%d md=%d amd=%d ck=%d bl=%lu inj=%#x\n",
+				    g_proc, tag, m, safePath, hadTok, tokSrc, hadDsid, hadSf, hadSig, hadMd, hadAmd, hadCk, bodyLen, injMask);
 			}
 		}
 	} @finally {
 		t_in_media_http_diag--;
 	}
 	return outReq;
+}
+
+typedef id (*rw_media_http_resp_init_cf_fn_t)(
+    __attribute__((ns_consumed)) id, SEL, void *)
+    __attribute__((ns_returns_retained));
+static rw_media_http_resp_init_cf_fn_t orig_media_http_resp_init_cf = NULL;
+
+static void
+rw_media_log_http_resp(NSURL *url, NSInteger statusCode, NSDictionary *hdrs)
+{
+	if (t_in_media_http_diag != 0 ||
+	    __atomic_load_n(&g_media_http_resp_cnt, __ATOMIC_RELAXED) >= 40u ||
+	    ![url isKindOfClass:[NSURL class]]) {
+		return;
+	}
+	NSString *urlStr = url.absoluteString;
+	const char *u = (urlStr != nil) ? urlStr.UTF8String : NULL;
+	if (rw_media_url_should_skip(u)) {
+		return;
+	}
+	char safePath[104];
+	rw_gsa_format_safe_path(u, safePath, sizeof(safePath));
+	if (safePath[0] == '\0' ||
+	    __atomic_fetch_add(&g_media_http_resp_cnt, 1u, __ATOMIC_RELAXED) >= 40u) {
+		return;
+	}
+	t_in_media_http_diag++;
+	@try {
+		char cl[32] = "none";
+		const char *ri = "0";
+		const char *wa = "0";
+		if ([hdrs isKindOfClass:[NSDictionary class]]) {
+			NSString *clv = rw_auth_req_header_ci(hdrs, @"Content-Length");
+			if (clv.length > 0u && clv.UTF8String != NULL) {
+				strlcpy(cl, clv.UTF8String, sizeof(cl));
+			}
+			if (rw_auth_req_header_ci(hdrs, @"X-Responding-Instance").length > 0u) ri = "1";
+			if (rw_auth_req_header_ci(hdrs, @"WWW-Authenticate").length > 0u) wa = "1";
+		}
+		rw_log("redwood_store[%s]: media_resp path=%s http=%ld cl=%s ri=%s wa=%s\n",
+		    g_proc, safePath, (long)statusCode, cl, ri, wa);
+	} @finally {
+		t_in_media_http_diag--;
+	}
 }
 
 __attribute__((ns_returns_retained))
@@ -24945,34 +25040,44 @@ hook_media_http_resp_init(__attribute__((ns_consumed)) id self, SEL _cmd,
 	rw_media_http_resp_init_fn_t orig_fn =
 	    __atomic_load_n(&orig_media_http_resp_init, __ATOMIC_ACQUIRE);
 	id ret = orig_fn != NULL ? orig_fn(self, _cmd, url, statusCode, httpVer, hdrs) : nil;
-	if (ret != nil && t_in_media_http_diag == 0 &&
-	    __atomic_load_n(&g_media_http_resp_cnt, __ATOMIC_RELAXED) < 32u &&
-	    [url isKindOfClass:[NSURL class]]) {
-		NSString *urlStr = url.absoluteString;
-		const char *u = (urlStr != nil) ? urlStr.UTF8String : NULL;
-		if (!rw_media_url_should_skip(u)) {
-			char safePath[104];
-			rw_gsa_format_safe_path(u, safePath, sizeof(safePath));
-			if (safePath[0] != '\0' &&
-			    __atomic_fetch_add(&g_media_http_resp_cnt, 1u, __ATOMIC_RELAXED) < 32u) {
-				t_in_media_http_diag++;
-				char cl[32] = "none";
-				const char *ri = "0";
-				if ([hdrs isKindOfClass:[NSDictionary class]]) {
-					NSString *clv = rw_auth_req_header_ci(hdrs, @"Content-Length");
-					if (clv.length > 0u && clv.UTF8String != NULL) {
-						strlcpy(cl, clv.UTF8String, sizeof(cl));
-					}
-					NSString *riv = rw_auth_req_header_ci(hdrs, @"X-Responding-Instance");
-					if (riv.length > 0u) ri = "1";
-				}
-				rw_log("redwood_store[%s]: media_resp path=%s http=%ld cl=%s ri=%s\n",
-				    g_proc, safePath, (long)statusCode, cl, ri);
-				t_in_media_http_diag--;
-			}
-		}
+	if (ret != nil) {
+		rw_media_log_http_resp(url, statusCode, hdrs);
 	}
 	return ret;
+}
+
+__attribute__((ns_returns_retained))
+static id
+hook_media_http_resp_init_cf(__attribute__((ns_consumed)) id self, SEL _cmd, void *cfResp)
+{
+	rw_media_http_resp_init_cf_fn_t orig_fn =
+	    __atomic_load_n(&orig_media_http_resp_init_cf, __ATOMIC_ACQUIRE);
+	id ret = orig_fn != NULL ? orig_fn(self, _cmd, cfResp) : nil;
+	if (ret != nil && t_in_media_http_diag == 0 &&
+	    __atomic_load_n(&g_media_http_resp_cnt, __ATOMIC_RELAXED) < 40u &&
+	    [ret isKindOfClass:[NSHTTPURLResponse class]]) {
+		NSHTTPURLResponse *hr = (NSHTTPURLResponse *)ret;
+		rw_media_log_http_resp(hr.URL, hr.statusCode, hr.allHeaderFields);
+	}
+	return ret;
+}
+
+static int
+rw_install_nshttp_resp_diag(void)
+{
+	static bool s_resp_done = false;
+	if (s_resp_done || objc_getClass("NSHTTPURLResponse") == Nil) {
+		return 0;
+	}
+	s_resp_done = true;
+	int rcnt = 0;
+	rcnt += rw_hook_method("NSHTTPURLResponse",
+	    "initWithURL:statusCode:HTTPVersion:headerFields:", false,
+	    (IMP)hook_media_http_resp_init, (IMP *)&orig_media_http_resp_init) ? 1 : 0;
+	rcnt += rw_hook_method("NSHTTPURLResponse",
+	    "_initWithCFURLResponse:", false,
+	    (IMP)hook_media_http_resp_init_cf, (IMP *)&orig_media_http_resp_init_cf) ? 1 : 0;
+	return rcnt;
 }
 
 static void
@@ -25023,11 +25128,7 @@ rw_install_media_http_diag(void)
 			return orig_fn != NULL ? orig_fn(self, sel_cb, aligned, cb) : nil;
 		    }), (IMP *)&orig_media_loc_dt_cb) ? 1 : 0;
 	}
-	if (objc_getClass("NSHTTPURLResponse") != Nil) {
-		cnt += rw_hook_method("NSHTTPURLResponse",
-		    "initWithURL:statusCode:HTTPVersion:headerFields:", false,
-		    (IMP)hook_media_http_resp_init, (IMP *)&orig_media_http_resp_init) ? 1 : 0;
-	}
+	cnt += rw_install_nshttp_resp_diag();
 	if (cnt > 0) {
 		rw_log("redwood_store[%s]: media_http diag+align armed (%d)\n", g_proc, cnt);
 	}
@@ -25156,6 +25257,12 @@ redwood_store26_init(void)
 			if (is_sbd || is_findmy) {
 				install_anisette_hooks();
 				rw_install_sbd_fm_nsurl_hooks(is_findmy, is_sbd ? "sbd_nsurl" : "fm_nsurl");
+				if (is_findmy) {
+					int rcnt = rw_install_nshttp_resp_diag();
+					if (rcnt > 0) {
+						rw_log("redwood_store[%s]: fm_http resp diag armed (%d)\n", g_proc, rcnt);
+					}
+				}
 			}
 		}
 		if (g_is_bgst_sync) {
