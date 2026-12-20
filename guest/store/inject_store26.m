@@ -6118,15 +6118,30 @@ rw_fp_sql_is_evict_write(const char *sql)
 	if (sql == NULL) {
 		return false;
 	}
-	if (!rw_fp_contains_ci(sql, "insert") && !rw_fp_contains_ci(sql, "update")) {
+	const char *p = sql;
+	while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') {
+		p++;
+	}
+	/* Reject leading SELECT (column names like last_update contain "update"). */
+	if (rw_dd_ascii_tolower((unsigned char)p[0]) == 's' &&
+	    rw_dd_ascii_tolower((unsigned char)p[1]) == 'e' &&
+	    rw_dd_ascii_tolower((unsigned char)p[2]) == 'l' &&
+	    rw_dd_ascii_tolower((unsigned char)p[3]) == 'e' &&
+	    rw_dd_ascii_tolower((unsigned char)p[4]) == 'c' &&
+	    rw_dd_ascii_tolower((unsigned char)p[5]) == 't') {
 		return false;
 	}
-	if (rw_fp_contains_ci(sql, "fs_snapshot") &&
-	    (rw_fp_contains_ci(sql, "evictable") || rw_fp_contains_ci(sql, "content_policy"))) {
+	if (!rw_fp_contains_ci(p, "insert") && !rw_fp_contains_ci(p, "update") &&
+	    !rw_fp_contains_ci(p, "replace")) {
+		return false;
+	}
+	if (rw_fp_contains_ci(p, "fs_snapshot") &&
+	    (rw_fp_contains_ci(p, "metadata_is_evictable") ||
+	     rw_fp_contains_ci(p, "decoration_content_policy"))) {
 		return true;
 	}
-	if (rw_fp_contains_ci(sql, "fp_snapshot") &&
-	    rw_fp_contains_ci(sql, "content_policy")) {
+	if (rw_fp_contains_ci(p, "fp_snapshot") &&
+	    rw_fp_contains_ci(p, "decoration_content_policy")) {
 		return true;
 	}
 	return false;
@@ -6139,23 +6154,21 @@ rw_fp_fmt_bt_short(char *frames, size_t cap)
 		return;
 	}
 	frames[0] = '\0';
-	void *bt[12];
-	int n = backtrace(bt, 12);
+	void *bt[14];
+	int n = backtrace(bt, 14);
 	size_t pos = 0u;
-	for (int i = 2; i < n && i < 8 && pos + 16u < cap; i++) {
-		char one[128] = "";
-		rw_format_caller_frame(bt[i], one, sizeof(one));
-		const char *s = one;
-		if (strncmp(s, " call=", 6u) == 0) {
-			s += 6u;
-		} else if (s[0] == ' ') {
-			s++;
-		}
-		if (s[0] == '\0') {
+	for (int i = 2; i < n && i < 12 && pos + 16u < cap; i++) {
+		Dl_info di;
+		memset(&di, 0, sizeof(di));
+		if (dladdr(bt[i], &di) == 0 || di.dli_fbase == NULL) {
 			continue;
 		}
-		int w = snprintf(frames + pos, cap - pos, "%s%s",
-		    pos > 0u ? " <- " : "", s);
+		const char *bn = (di.dli_fname != NULL) ? strrchr(di.dli_fname, '/') : NULL;
+		const char *nm = (bn != NULL && bn[1] != '\0') ? (bn + 1) :
+		    (di.dli_fname != NULL ? di.dli_fname : "?");
+		uintptr_t off = (uintptr_t)bt[i] - (uintptr_t)di.dli_fbase;
+		int w = snprintf(frames + pos, cap - pos, "%s%s+0x%lx",
+		    pos > 0u ? "<-" : "", nm, (unsigned long)off);
 		if (w <= 0 || pos + (size_t)w >= cap) {
 			break;
 		}
@@ -6175,10 +6188,10 @@ rw_fp_log_sql_prep(const char *fn, const char *zSql, int nByte)
 		rw_log("redwood_store[fileproviderd]: FP sql_alive fn=%s\n", fn);
 		t_in_fp_xattr_diag--;
 	}
-	if (__atomic_load_n(&g_fp_sql_prep_cnt, __ATOMIC_RELAXED) >= 32u) {
+	if (__atomic_load_n(&g_fp_sql_prep_cnt, __ATOMIC_RELAXED) >= 48u) {
 		return;
 	}
-	char sqlbuf[1024];
+	char sqlbuf[1536];
 	const char *sql = zSql;
 	if (nByte >= 0) {
 		size_t cp = (size_t)nByte < sizeof(sqlbuf) - 1u ? (size_t)nByte : sizeof(sqlbuf) - 1u;
@@ -6189,13 +6202,13 @@ rw_fp_log_sql_prep(const char *fn, const char *zSql, int nByte)
 	if (!rw_fp_sql_is_evict_write(sql)) {
 		return;
 	}
-	if (__atomic_fetch_add(&g_fp_sql_prep_cnt, 1u, __ATOMIC_RELAXED) >= 32u) {
+	if (__atomic_fetch_add(&g_fp_sql_prep_cnt, 1u, __ATOMIC_RELAXED) >= 48u) {
 		return;
 	}
 	t_in_fp_xattr_diag++;
 	char frames[384] = "";
 	rw_fp_fmt_bt_short(frames, sizeof(frames));
-	rw_log("redwood_store[fileproviderd]: FP sql_prep fn=%s bt=[%s] sql=%.240s\n",
+	rw_log("redwood_store[fileproviderd]: FP sql_prep fn=%s bt=[%s] sql=%.500s\n",
 	    fn, frames[0] != '\0' ? frames : "none", sql);
 	t_in_fp_xattr_diag--;
 }
@@ -6204,20 +6217,20 @@ static void
 rw_fp_log_sql_evict_bind(const char *fn, sqlite3_stmt *stmt, int idx, int64_t val)
 {
 	if (!g_is_fileproviderd || t_in_fp_xattr_diag > 0 || stmt == NULL ||
-	    __atomic_load_n(&g_fp_sql_evict_cnt, __ATOMIC_RELAXED) >= 32u) {
+	    __atomic_load_n(&g_fp_sql_evict_cnt, __ATOMIC_RELAXED) >= 64u) {
 		return;
 	}
 	const char *sql = sqlite3_sql(stmt);
 	if (!rw_fp_sql_is_evict_write(sql)) {
 		return;
 	}
-	if (__atomic_fetch_add(&g_fp_sql_evict_cnt, 1u, __ATOMIC_RELAXED) >= 32u) {
+	if (__atomic_fetch_add(&g_fp_sql_evict_cnt, 1u, __ATOMIC_RELAXED) >= 64u) {
 		return;
 	}
 	t_in_fp_xattr_diag++;
 	char frames[384] = "";
 	rw_fp_fmt_bt_short(frames, sizeof(frames));
-	rw_log("redwood_store[fileproviderd]: FP sql_bind fn=%s idx=%d val=%lld bt=[%s] sql=%.160s\n",
+	rw_log("redwood_store[fileproviderd]: FP sql_bind fn=%s idx=%d val=%lld bt=[%s] sql=%.120s\n",
 	    fn, idx, (long long)val, frames[0] != '\0' ? frames : "none", sql);
 	t_in_fp_xattr_diag--;
 }
