@@ -2515,6 +2515,7 @@ rw_proc_is_icloud_kc_only(const char *proc)
 	       strcmp(proc, "findmydeviced") == 0 ||
 	       strcmp(proc, "findmylocated") == 0 ||
 	       strcmp(proc, "searchpartyd") == 0 ||
+	       strcmp(proc, "FindMy") == 0 ||
 	       strcmp(proc, "iCloudDriveFileProvider") == 0 ||
 	       strcmp(proc, "com.apple.CloudDocs.iCloudDriveFileProvider") == 0;
 }
@@ -3042,7 +3043,8 @@ rw_proc_wants_icloud_identity_align(const char *proc)
 	       strcmp(proc, "com.apple.sbd") == 0 ||
 	       strcmp(proc, "findmydeviced") == 0 ||
 	       strcmp(proc, "findmylocated") == 0 ||
-	       strcmp(proc, "searchpartyd") == 0;
+	       strcmp(proc, "searchpartyd") == 0 ||
+	       strcmp(proc, "FindMy") == 0;
 }
 
 /*
@@ -3702,7 +3704,8 @@ rw_store_should_tee_appstore_diag(void)
 	    g_is_music ||
 	    strcmp(g_proc, "findmydeviced") == 0 ||
 	    strcmp(g_proc, "findmylocated") == 0 ||
-	    strcmp(g_proc, "searchpartyd") == 0;
+	    strcmp(g_proc, "searchpartyd") == 0 ||
+	    strcmp(g_proc, "FindMy") == 0;
 }
 
 static void
@@ -10239,7 +10242,8 @@ hook_nserror_init(__attribute__((ns_consumed)) id self, SEL _cmd, id domain, NSI
 	bool is_bird = (strcmp(g_proc, "bird") == 0);
 	bool is_findmy = (strcmp(g_proc, "findmydeviced") == 0 ||
 	    strcmp(g_proc, "findmylocated") == 0 ||
-	    strcmp(g_proc, "searchpartyd") == 0);
+	    strcmp(g_proc, "searchpartyd") == 0 ||
+	    strcmp(g_proc, "FindMy") == 0);
 	bool is_media_fm = (g_is_itunescloudd || g_is_music || is_findmy || g_is_findmy_diag_only);
 	bool cloudd_may_have_room = g_is_cloudd &&
 	    __atomic_load_n(&g_cloudd_real_err_cnt, __ATOMIC_RELAXED) < 64u;
@@ -10432,6 +10436,7 @@ rw_install_nserror_diag_hooks(void)
 	    strcmp(g_proc, "findmydeviced") == 0 ||
 	    strcmp(g_proc, "findmylocated") == 0 ||
 	    strcmp(g_proc, "searchpartyd") == 0 ||
+	    strcmp(g_proc, "FindMy") == 0 ||
 	    g_is_accountsd || g_is_appstore || g_is_appstored || g_is_ams_ui_proc ||
 	    g_is_authkit_ui || strcmp(g_proc, "amsaccountsd") == 0 ||
 	    strcmp(g_proc, "itunesstored") == 0;
@@ -25099,10 +25104,14 @@ rw_media_align_and_log_req(const char *tag, NSURLRequest *req)
 				int shc = outReq.HTTPShouldHandleCookies ? 1 : 0;
 				int hasBs = (outReq.HTTPBodyStream != nil) ? 1 : 0;
 				unsigned long bodyLen = (unsigned long)outReq.HTTPBody.length;
+				NSString *uaObj = rw_auth_req_header_ci(fh, @"User-Agent");
+				const char *uaS = (uaObj != nil && uaObj.UTF8String != NULL) ? uaObj.UTF8String : "-";
+				NSString *caObj = rw_auth_req_header_ci(fh, @"X-Apple-Client-Application");
+				const char *caS = (caObj != nil && caObj.UTF8String != NULL) ? caObj.UTF8String : "-";
 				NSString *mObj = outReq.HTTPMethod;
 				const char *m = (mObj != nil && mObj.UTF8String != NULL) ? mObj.UTF8String : "GET";
-				rw_log("redwood_store[%s]: media_req %s %s path=%s tok=%d(%s) dsid=%d sf=%d sig=%d md=%d amd=%d ck=%d g=%d shc=%d bs=%d bl=%lu inj=%#x\n",
-				    g_proc, tag, m, safePath, hadTok, tokSrc, hadDsid, hadSf, hadSig, hadMd, hadAmd, hadCk, hadGuid, shc, hasBs, bodyLen, injMask);
+				rw_log("redwood_store[%s]: media_req %s %s path=%s tok=%d(%s) dsid=%d sf=%d sig=%d md=%d amd=%d ck=%d g=%d shc=%d bs=%d bl=%lu inj=%#x ua=%.24s ca=%.20s\n",
+				    g_proc, tag, m, safePath, hadTok, tokSrc, hadDsid, hadSf, hadSig, hadMd, hadAmd, hadCk, hadGuid, shc, hasBs, bodyLen, injMask, uaS, caS);
 			}
 		}
 	} @finally {
@@ -25301,8 +25310,7 @@ redwood_store26_init(void)
 	g_is_photo_sync = rw_proc_is_photo_sync(g_proc);
 	g_is_bgst_sync = rw_proc_wants_bgst_sync(g_proc);
 	g_is_fp_diag_only = rw_fp_diag_proc_match(g_proc);
-	g_is_findmy_diag_only = (strcmp(g_proc, "FindMy") == 0 ||
-	    strcmp(g_proc, "identityservicesd") == 0);
+	g_is_findmy_diag_only = (strcmp(g_proc, "identityservicesd") == 0);
 	g_wants_vfx = rw_store_proc_wants_vfx(g_proc);
 	if (g_is_findmy_diag_only) {
 		rw_install_nserror_diag_hooks();
@@ -25378,7 +25386,8 @@ redwood_store26_init(void)
 		bool is_pcs_sync = (strcmp(g_proc, "ProtectedCloudKeySyncing") == 0 || is_sbd);
 		bool is_findmy = (strcmp(g_proc, "findmydeviced") == 0 ||
 		    strcmp(g_proc, "findmylocated") == 0 ||
-		    strcmp(g_proc, "searchpartyd") == 0);
+		    strcmp(g_proc, "searchpartyd") == 0 ||
+		    strcmp(g_proc, "FindMy") == 0);
 		bool is_photo_sync = g_is_photo_sync;
 		if (g_is_cloudd) {
 			rw_install_nserror_diag_hooks();
