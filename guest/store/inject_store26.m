@@ -2508,6 +2508,9 @@ rw_proc_is_icloud_kc_only(const char *proc)
 	       strcmp(proc, "calaccessd") == 0 ||
 	       strcmp(proc, "com.apple.sbd") == 0 ||
 	       strcmp(proc, "ProtectedCloudKeySyncing") == 0 ||
+	       strcmp(proc, "findmydeviced") == 0 ||
+	       strcmp(proc, "findmylocated") == 0 ||
+	       strcmp(proc, "searchpartyd") == 0 ||
 	       strcmp(proc, "iCloudDriveFileProvider") == 0 ||
 	       strcmp(proc, "com.apple.CloudDocs.iCloudDriveFileProvider") == 0;
 }
@@ -10340,10 +10343,13 @@ rw_install_nserror_diag_hooks(void)
 {
 	static bool done_err = false;
 	bool want = g_is_fp_diag_only || g_is_akd || g_is_preferences || g_is_appleaccountd ||
-	    g_is_cloudd || g_is_cdpd || g_is_apsd ||
+	    g_is_cloudd || g_is_cdpd || g_is_apsd || g_is_itunescloudd ||
 	    strcmp(g_proc, "bird") == 0 ||
 	    strcmp(g_proc, "ProtectedCloudKeySyncing") == 0 ||
 	    strcmp(g_proc, "com.apple.sbd") == 0 ||
+	    strcmp(g_proc, "findmydeviced") == 0 ||
+	    strcmp(g_proc, "findmylocated") == 0 ||
+	    strcmp(g_proc, "searchpartyd") == 0 ||
 	    g_is_accountsd || g_is_appstore || g_is_appstored || g_is_ams_ui_proc ||
 	    g_is_authkit_ui || strcmp(g_proc, "amsaccountsd") == 0 ||
 	    strcmp(g_proc, "itunesstored") == 0;
@@ -24288,12 +24294,15 @@ redwood_store26_init(void)
 		}
 		bool is_sbd = (strcmp(g_proc, "com.apple.sbd") == 0);
 		bool is_pcs_sync = (strcmp(g_proc, "ProtectedCloudKeySyncing") == 0 || is_sbd);
+		bool is_findmy = (strcmp(g_proc, "findmydeviced") == 0 ||
+		    strcmp(g_proc, "findmylocated") == 0 ||
+		    strcmp(g_proc, "searchpartyd") == 0);
 		bool is_photo_sync = g_is_photo_sync;
 		if (g_is_cloudd) {
 			rw_install_nserror_diag_hooks();
 			install_cloudd_compat_hooks();
 			rw_cloudd_register_add_image_if_needed();
-		} else if (is_pcs_sync || is_photo_sync) {
+		} else if (is_pcs_sync || is_photo_sync || is_findmy) {
 			rw_install_nserror_diag_hooks();
 			if (is_sbd) {
 				install_anisette_hooks();
@@ -24338,7 +24347,7 @@ redwood_store26_init(void)
 			install_bgst_photo_hooks();
 			rw_photo_bgst_register_add_image_if_needed();
 		}
-		if (g_is_cloudd || is_pcs_sync || is_photo_sync ||
+		if (g_is_cloudd || is_pcs_sync || is_photo_sync || is_findmy ||
 		    rw_store_should_log_boot_banner(false, false, g_store_verbose)) {
 			rw_format_boot_hooks(hooks_buf, sizeof(hooks_buf));
 			rw_log("redwood_store[%s]: loaded (icloud_kc_only=1 kc=1 bgst=%d cloudd_compat=%d hooks=%s)\n",
@@ -24369,9 +24378,12 @@ redwood_store26_init(void)
 		return;
 	}
 	if (g_is_fp_guard_only) {
+		if (g_is_itunescloudd) {
+			rw_install_nserror_diag_hooks();
+		}
 		rw_install_all_objc_hooks();
 		install_fp_ipc_hooks();
-		if (rw_store_should_log_boot_banner(false, false, g_store_verbose)) {
+		if (g_is_itunescloudd || rw_store_should_log_boot_banner(false, false, g_store_verbose)) {
 			rw_format_boot_hooks(hooks_buf, sizeof(hooks_buf));
 			rw_log("redwood_store[%s]: loaded (fp_guard_only=1 hooks=%s)\n", g_proc, hooks_buf);
 		}
