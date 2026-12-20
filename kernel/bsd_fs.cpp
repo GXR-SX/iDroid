@@ -592,7 +592,20 @@ int clone_entry(char* src, char* dst, bool own, CloneScratch& scratch, int depth
     d::set_guest_mode(dst, -1, guest.st_mode & 07777, false);
     uint32_t fl = d::get_guest_flags(src, -1, false);
     if (d::g_macos_ssv) fl &= ~d::UF_TRACKED_;  // A copy has no claim on the source's versions.
-    if (fl) d::set_guest_flags(dst, -1, fl, false);
+    bool copied_decmpfs = false;
+    if (fl & d::UF_COMPRESSED_) {
+      ssize_t dv = lgetxattr(src, d::kDecmpfsAttr, value, d::kDecmpfsMaxSize);
+      if (dv >= static_cast<ssize_t>(d::kDecmpfsHdrSize) &&
+          lsetxattr(dst, d::kDecmpfsAttr, value, static_cast<size_t>(dv), 0) == 0) {
+        copied_decmpfs = true;
+      } else {
+        // Keep UF_COMPRESSED_ and decmpfs paired so a clone never carries an orphaned flag.
+        fl &= ~d::UF_COMPRESSED_;
+      }
+    }
+    if (fl && d::set_guest_flags(dst, -1, fl, false) != 0 && copied_decmpfs) {
+      lremovexattr(dst, d::kDecmpfsAttr);
+    }
   }
   if (own) d::set_owner(dst, -1, proc::cred().euid, proc::cred().egid, false, true);
   else d::set_owner(dst, -1, guest.st_uid, guest.st_gid, false, true);
@@ -3786,6 +3799,34 @@ Sys unset_dataless_cmpfs_attrs(const char* hp, int fd, const struct stat& st, bo
   return Sys::ok();
 }
 
+const char* fp_fsctl_tag() {
+  std::string_view exe(g_exe_path);
+  if (exe.ends_with("/fileproviderd")) return "fpd";
+  if (exe.ends_with("/iCloudDriveFileProvider") ||
+      exe.ends_with("/com.apple.CloudDocs.iCloudDriveFileProvider"))
+    return "fp";
+  return nullptr;
+}
+
+void log_fp_fsctl(const char* tag, uint32_t req, int n, int fd, const struct stat& st,
+                  const uint64_t* words, size_t nwords, uint32_t max_logs,
+                  std::atomic<uint32_t>& counter, int err = 0) {
+  if (!tag) return;
+  if (counter.load(std::memory_order_relaxed) >= max_logs) return;
+  if (counter.fetch_add(1, std::memory_order_relaxed) >= max_logs) return;
+  uint64_t w[6] = {};
+  for (size_t i = 0; i < nwords && i < 6; ++i) w[i] = words[i];
+  // Unconditional logf(): g_log_mask defaults to 0 on device without --log.
+  // Numeric fields only (no guest paths or user data).
+  logf("ikernel: %s fsctl %s req=%#x fd=%d ino=%llu mode=%#o sz=%lld err=%d "
+       "w=%#llx,%#llx,%#llx,%#llx,%#llx,%#llx",
+       tag, bsd_name(n), req, fd, static_cast<unsigned long long>(st.st_ino),
+       static_cast<unsigned>(st.st_mode), static_cast<long long>(st.st_size), err,
+       static_cast<unsigned long long>(w[0]), static_cast<unsigned long long>(w[1]),
+       static_cast<unsigned long long>(w[2]), static_cast<unsigned long long>(w[3]),
+       static_cast<unsigned long long>(w[4]), static_cast<unsigned long long>(w[5]));
+}
+
 }  // namespace
 
 Sys fsctl_call(int n, const uint64_t* a) {
@@ -3808,6 +3849,14 @@ Sys fsctl_call(int n, const uint64_t* a) {
     case 0xc0084a44u:  // APFSIOC_MARK_PURGEABLE
     case 0xc0184a4fu:  // APFSIOC_UPDATE_PURGENCY_RESTORE
     case 0xc0304a6fu:  // APFSIOC_SET_PURGEABLE_EXT
+    case 0x40084a47u:  // APFSIOC_GET_PURGEABLE_FILE_FLAGS
+    case 0x40104a7bu:  // APFSIOC_GET_PURGEABLE_FILE_FLAGS_EXT
+    case 0x40304a6du:  // APFSIOC_GET_PURGEABLE_STATS
+    case 0xc0e84a70u:  // APFSIOC_GET_PURGEABLE_STATS_EXT
+    case 0xc0084a5eu:  // APFSIOC_REVOKE_CHILDREN
+    case 0x80204a4cu:  // unverified APFS fsctl (_IOW('J', 76, 32))
+    case 0xc0204a45u:  // unverified APFS fsctl (_IOWR('J', 69, 32))
+    case 0xc0204a5fu:  // unverified APFS fsctl (_IOWR('J', 95, 32))
     case kCasBsdFlags:   // FSIOC_CAS_BSDFLAGS
       break;
     case 0x80104102u:  // FSIOC_SET_PACKAGE_EXTS
@@ -3844,10 +3893,13 @@ Sys fsctl_call(int n, const uint64_t* a) {
     if (sr != 0) return Sys::fail(d::err(errno));
   }
 
+  const char* tag = fp_fsctl_tag();
   switch (req) {
     case 0x80044a48u: {  // APFSIOC_SYNC_ROOT_SET_FLAG
       if (int e = check_buf(4)) return Sys::fail(e);
       if (!S_ISDIR(st.st_mode)) return Sys::fail(d::ENOTDIR_);
+      if (fd >= 0 ? d::is_read_only_fd(fd) : d::is_read_only_host_path(hp))
+        return Sys::fail(d::EROFS_);
       uint32_t flag = 0;
       memcpy(&flag, gp<uint8_t>(data), 4);
       if (flag) {
@@ -3891,6 +3943,13 @@ Sys fsctl_call(int n, const uint64_t* a) {
     }
     case 0xc0284a20u: {  // APFSIOC_GET_DIR_STATS
       if (int e = check_buf(40)) return Sys::fail(e);
+      if (tag) {
+        uint64_t in_w[5] = {};
+        if (copy_in(in_w, data, sizeof in_w)) {
+          static std::atomic<uint32_t> n_log{0};
+          log_fp_fsctl(tag, req, n, fd, st, in_w, 5, 8, n_log, S_ISDIR(st.st_mode) ? 0 : d::ENOTDIR_);
+        }
+      }
       if (!S_ISDIR(st.st_mode)) return Sys::fail(d::ENOTDIR_);
       struct DirStats {
         uint64_t num_children;
@@ -3920,34 +3979,141 @@ Sys fsctl_call(int n, const uint64_t* a) {
       memcpy(gp<uint8_t>(data), &ds, sizeof ds);
       return Sys::ok();
     }
-    case 0x80084a02u:  // APFSIOC_MAINTAIN_DIR_STATS
-      return Sys::ok();
-    case 0x80104a39u:  // APFSIOC_SET_DATALESS_CMPFS_ATTRS
-      if (int e = check_buf(16)) return Sys::fail(e);
-      return set_dataless_cmpfs_attrs(hp, fd, st, follow, data);
-    case 0x80044a7au:  // APFSIOC_UNSET_DATALESS_CMPFS_ATTRS
-      if (int e = check_buf(4)) return Sys::fail(e);
-      return unset_dataless_cmpfs_attrs(hp, fd, st, follow);
-    case 0xc0084a44u:  // APFSIOC_MARK_PURGEABLE
+    case 0x80084a02u: {  // APFSIOC_MAINTAIN_DIR_STATS (_IOW('J', 2, 8))
       if (int e = check_buf(8)) return Sys::fail(e);
-      if (fd >= 0 ? d::is_read_only_fd(fd) : d::is_read_only_host_path(hp))
-        return Sys::fail(d::EROFS_);
+      const bool ro = fd >= 0 ? d::is_read_only_fd(fd) : d::is_read_only_host_path(hp);
+      if (tag) {
+        uint64_t w = 0;
+        if (copy_in(&w, data, sizeof w)) {
+          int err = !S_ISDIR(st.st_mode) ? d::ENOTDIR_ : (ro ? d::EROFS_ : 0);
+          static std::atomic<uint32_t> n_log{0};
+          log_fp_fsctl(tag, req, n, fd, st, &w, 1, 8, n_log, err);
+        }
+      }
+      if (!S_ISDIR(st.st_mode)) return Sys::fail(d::ENOTDIR_);
+      if (ro) return Sys::fail(d::EROFS_);
       return Sys::ok();
-    case 0xc0184a4fu:  // APFSIOC_UPDATE_PURGENCY_RESTORE
-      if (int e = check_buf(24)) return Sys::fail(e);
-      if (fd >= 0 ? d::is_read_only_fd(fd) : d::is_read_only_host_path(hp))
-        return Sys::fail(d::EROFS_);
+    }
+    case 0x80104a39u: {  // APFSIOC_SET_DATALESS_CMPFS_ATTRS
+      if (int e = check_buf(16)) return Sys::fail(e);
+      uint64_t w[2] = {};
+      if (tag) (void)copy_in(w, data, sizeof w);
+      Sys r = set_dataless_cmpfs_attrs(hp, fd, st, follow, data);
+      if (tag) {
+        static std::atomic<uint32_t> n_log{0};
+        log_fp_fsctl(tag, req, n, fd, st, w, 2, 8, n_log, r.err);
+      }
+      return r;
+    }
+    case 0x80044a7au: {  // APFSIOC_UNSET_DATALESS_CMPFS_ATTRS
+      if (int e = check_buf(4)) return Sys::fail(e);
+      uint32_t flag = 0;
+      if (tag) (void)copy_in(&flag, data, sizeof flag);
+      Sys r = unset_dataless_cmpfs_attrs(hp, fd, st, follow);
+      if (tag) {
+        uint64_t w = flag;
+        static std::atomic<uint32_t> n_log{0};
+        log_fp_fsctl(tag, req, n, fd, st, &w, 1, 8, n_log, r.err);
+      }
+      return r;
+    }
+    case 0xc0084a44u:    // APFSIOC_MARK_PURGEABLE (_IOWR('J', 68, 8))
+    case 0xc0184a4fu:    // APFSIOC_UPDATE_PURGENCY_RESTORE (_IOWR('J', 79, 24))
+    case 0xc0304a6fu: {  // APFSIOC_SET_PURGEABLE_EXT (_IOWR('J', 111, 48))
+      if (int e = check_buf(len)) return Sys::fail(e);
+      const bool ro = fd >= 0 ? d::is_read_only_fd(fd) : d::is_read_only_host_path(hp);
+      if (tag) {
+        uint64_t w[6] = {};
+        if (copy_in(w, data, len)) {
+          int err = ro ? d::EROFS_ : 0;
+          if (req == 0xc0084a44u) {
+            static std::atomic<uint32_t> n_log{0};
+            log_fp_fsctl(tag, req, n, fd, st, w, len / 8, 16, n_log, err);
+          } else if (req == 0xc0184a4fu) {
+            static std::atomic<uint32_t> n_log{0};
+            log_fp_fsctl(tag, req, n, fd, st, w, len / 8, 8, n_log, err);
+          } else {
+            static std::atomic<uint32_t> n_log{0};
+            log_fp_fsctl(tag, req, n, fd, st, w, len / 8, 8, n_log, err);
+          }
+        }
+      }
+      if (ro) return Sys::fail(d::EROFS_);
+      // Leave _IOWR buffer untouched until exact purgeable flag/struct semantics are confirmed.
       return Sys::ok();
-    case 0xc0304a6fu:  // APFSIOC_SET_PURGEABLE_EXT
-      if (int e = check_buf(48)) return Sys::fail(e);
-      if (fd >= 0 ? d::is_read_only_fd(fd) : d::is_read_only_host_path(hp))
-        return Sys::fail(d::EROFS_);
+    }
+    case 0x40084a47u:    // APFSIOC_GET_PURGEABLE_FILE_FLAGS (_IOR('J', 71, 8))
+    case 0x40104a7bu:    // APFSIOC_GET_PURGEABLE_FILE_FLAGS_EXT (_IOR('J', 123, 16))
+    case 0x40304a6du: {  // APFSIOC_GET_PURGEABLE_STATS (_IOR('J', 109, 48))
+      if (int e = check_buf(len)) return Sys::fail(e);
+      memset(gp<uint8_t>(data), 0, len);
+      if (tag) {
+        if (req == 0x40084a47u) {
+          static std::atomic<uint32_t> n_log{0};
+          log_fp_fsctl(tag, req, n, fd, st, nullptr, 0, 8, n_log);
+        } else if (req == 0x40104a7bu) {
+          static std::atomic<uint32_t> n_log{0};
+          log_fp_fsctl(tag, req, n, fd, st, nullptr, 0, 8, n_log);
+        } else {
+          static std::atomic<uint32_t> n_log{0};
+          log_fp_fsctl(tag, req, n, fd, st, nullptr, 0, 8, n_log);
+        }
+      }
       return Sys::ok();
+    }
+    case 0xc0e84a70u:    // APFSIOC_GET_PURGEABLE_STATS_EXT (_IOWR('J', 112, 232))
+    case 0xc0084a5eu:    // APFSIOC_REVOKE_CHILDREN (_IOWR('J', 94, 8))
+    case 0x80204a4cu:    // unverified APFS fsctl (_IOW('J', 76, 32))
+    case 0xc0204a45u:    // unverified APFS fsctl (_IOWR('J', 69, 32))
+    case 0xc0204a5fu: {  // unverified APFS fsctl (_IOWR('J', 95, 32))
+      if (int e = check_buf(len)) return Sys::fail(e);
+      if (tag) {
+        uint64_t w[6] = {};
+        const size_t nbytes = len < sizeof w ? len : sizeof w;
+        if (copy_in(w, data, nbytes)) {
+          if (req == 0xc0e84a70u) {
+            static std::atomic<uint32_t> n_log{0};
+            log_fp_fsctl(tag, req, n, fd, st, w, (nbytes + 7) / 8, 8, n_log);
+          } else if (req == 0xc0084a5eu) {
+            static std::atomic<uint32_t> n_log{0};
+            log_fp_fsctl(tag, req, n, fd, st, w, (nbytes + 7) / 8, 8, n_log);
+          } else if (req == 0x80204a4cu) {
+            static std::atomic<uint32_t> n_log{0};
+            log_fp_fsctl(tag, req, n, fd, st, w, (nbytes + 7) / 8, 8, n_log);
+          } else if (req == 0xc0204a45u) {
+            static std::atomic<uint32_t> n_log{0};
+            log_fp_fsctl(tag, req, n, fd, st, w, (nbytes + 7) / 8, 8, n_log);
+          } else {
+            static std::atomic<uint32_t> n_log{0};
+            log_fp_fsctl(tag, req, n, fd, st, w, (nbytes + 7) / 8, 8, n_log);
+          }
+        }
+      }
+      // Leave _IOW/_IOWR buffer untouched until struct layout is confirmed.
+      return Sys::ok();
+    }
     case kCasBsdFlags: {  // FSIOC_CAS_BSDFLAGS
+      CasBsdFlags in_f{}, out_f{};
+      const bool have_in = tag && copy_in(&in_f, data, sizeof in_f);
       int held = fd >= 0 ? hold_file(fd) : open(hp, O_PATH | O_CLOEXEC | O_NOFOLLOW);
-      if (held < 0) return Sys::fail(fd >= 0 ? d::EBADF_ : d::err(errno));
+      if (held < 0) {
+        int e = fd >= 0 ? d::EBADF_ : d::err(errno);
+        if (tag) {
+          uint64_t w[3] = {have_in ? in_f.expected : 0u, have_in ? in_f.desired : 0u, 0u};
+          static std::atomic<uint32_t> n_log{0};
+          log_fp_fsctl(tag, req, n, fd, st, w, 3, 16, n_log, e);
+        }
+        return Sys::fail(e);
+      }
       Sys r = change_flags(held, data, true);
       close(held);
+      if (tag) {
+        const bool have_out = (r.err == 0) && copy_in(&out_f, data, sizeof out_f);
+        uint64_t w[3] = {have_in ? in_f.expected : 0u, have_in ? in_f.desired : 0u,
+                         have_out ? out_f.actual : 0u};
+        static std::atomic<uint32_t> n_log{0};
+        log_fp_fsctl(tag, req, n, fd, st, w, 3, 16, n_log, r.err);
+      }
       return r;
     }
   }
