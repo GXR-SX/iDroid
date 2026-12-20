@@ -10600,8 +10600,9 @@ static NSInteger (*orig_ams_reverse_push_enabled)(id, SEL);
 static NSInteger
 hook_ams_reverse_push_enabled(id self, SEL _cmd)
 {
-	if (rw_ams_should_disable_reverse_push(g_is_store_proc)) {
-		return (NSInteger)rw_ams_reverse_push_override(g_is_store_proc);
+	bool disable_rp = g_is_store_proc || g_is_itunescloudd || g_is_music;
+	if (rw_ams_should_disable_reverse_push(disable_rp)) {
+		return (NSInteger)rw_ams_reverse_push_override(disable_rp);
 	}
 	return orig_ams_reverse_push_enabled != NULL ? orig_ams_reverse_push_enabled(self, _cmd) : 0;
 }
@@ -10611,7 +10612,8 @@ static uint32_t g_rp_disable_log_cnt = 0;
 static id
 hook_ams_should_enable_rp(id self, SEL _cmd, id task)
 {
-	if (rw_ams_should_disable_reverse_push(g_is_store_proc)) {
+	bool disable_rp = g_is_store_proc || g_is_itunescloudd || g_is_music;
+	if (rw_ams_should_disable_reverse_push(disable_rp)) {
 		Class promiseCls = objc_getClass("AMSPromise");
 		Class boolCls = objc_getClass("AMSBoolean");
 		if (promiseCls != Nil && boolCls != Nil) {
@@ -12098,6 +12100,100 @@ rw_install_appstore_ui_hooks(void)
 				free(cl);
 			}
 		}
+	}
+}
+
+static void
+install_media_store_hooks(void)
+{
+	if (!g_is_itunescloudd && !g_is_music) {
+		return;
+	}
+	static bool done_ac_sf = false;
+	static bool done_bag_ds = false;
+	static bool done_bag_fixed = false;
+	static bool done_bag_active = false;
+	static bool done_rss_def = false;
+	static bool done_rss_enc = false;
+	static bool done_rp_def = false;
+	static bool done_rp_ph = false;
+
+	int ams_cnt = 0;
+	if (!done_ac_sf && objc_getClass("ACAccount") != Nil) {
+		int cnt = 0;
+		cnt += rw_hook_method("ACAccount", "ams_storefront", false,
+		    (IMP)hook_ams_storefront, (IMP *)&orig_ams_storefront) ? 1 : 0;
+		cnt += rw_hook_method("ACAccount", "ams_storefrontForMediaType:", false,
+		    (IMP)hook_ams_storefront_media, (IMP *)&orig_ams_storefront_media) ? 1 : 0;
+		cnt += rw_hook_method("ACAccount", "ams_setStorefront:", false,
+		    (IMP)hook_ams_set_storefront, (IMP *)&orig_ams_set_storefront) ? 1 : 0;
+		cnt += rw_hook_method("ACAccount", "ams_setStorefront:forMediaType:", false,
+		    (IMP)hook_ams_set_storefront_media, (IMP *)&orig_ams_set_storefront_media) ? 1 : 0;
+		if (cnt > 0) {
+			done_ac_sf = true;
+			ams_cnt += cnt;
+		}
+	}
+	if (!done_bag_ds && objc_getClass("AMSBagNetworkDataSource") != Nil) {
+		if (rw_hook_method("AMSBagNetworkDataSource", "cachedStorefront", false,
+		        (IMP)hook_cached_storefront, (IMP *)&orig_cached_storefront)) {
+			done_bag_ds = true;
+			ams_cnt += 1;
+		}
+	}
+	if (!done_bag_fixed && objc_getClass("AMSBagFixedAccountProvider") != Nil) {
+		if (rw_hook_method("AMSBagFixedAccountProvider", "bagStorefrontForAccountMediaType:", false,
+		        (IMP)hook_bag_storefront_fixed, (IMP *)&orig_bag_storefront_fixed)) {
+			done_bag_fixed = true;
+			ams_cnt += 1;
+		}
+	}
+	if (!done_bag_active && objc_getClass("AMSBagActiveAccountProvider") != Nil) {
+		if (rw_hook_method("AMSBagActiveAccountProvider", "bagStorefrontForAccountMediaType:", false,
+		        (IMP)hook_bag_storefront_active, (IMP *)&orig_bag_storefront_active)) {
+			done_bag_active = true;
+			ams_cnt += 1;
+		}
+	}
+	if (!done_rss_def && objc_getClass("AMSDefaults") != Nil) {
+		if (rw_hook_method("AMSDefaults", "enableRemoteSecuritySigning", true,
+		        (IMP)hook_no_remote_signing, NULL)) {
+			done_rss_def = true;
+			ams_cnt += 1;
+		}
+	}
+	if (!done_rss_enc && objc_getClass("AMSURLRequestEncoder") != Nil) {
+		if (rw_hook_method("AMSURLRequestEncoder", "enableRemoteSecuritySigning", false,
+		        (IMP)hook_no_remote_signing, NULL)) {
+			done_rss_enc = true;
+			ams_cnt += 1;
+		}
+	}
+	if (ams_cnt > 0) {
+		rw_record_boot_hooks(RW_GRP_AMS, ams_cnt);
+		NSString *sf = rw_get_storefront();
+		rw_log("redwood_store[%s]: media store hooks armed (%d, sf=%s)\n",
+		    g_proc, ams_cnt, sf.UTF8String != NULL ? sf.UTF8String : DEFAULT_STOREFRONT);
+	}
+
+	int rp_cnt = 0;
+	if (!done_rp_def && objc_getClass("AMSDefaults") != Nil) {
+		if (rw_hook_method("AMSDefaults", "reversePushEnabled", true,
+		        (IMP)hook_ams_reverse_push_enabled, (IMP *)&orig_ams_reverse_push_enabled)) {
+			done_rp_def = true;
+			rp_cnt += 1;
+		}
+	}
+	if (!done_rp_ph && objc_getClass("AMSURLProtocolHandler") != Nil) {
+		if (rw_hook_method("AMSURLProtocolHandler", "shouldEnableReversePushForTask:", false,
+		        (IMP)hook_ams_should_enable_rp, (IMP *)&orig_ams_should_enable_rp)) {
+			done_rp_ph = true;
+			rp_cnt += 1;
+		}
+	}
+	if (rp_cnt > 0) {
+		rw_record_boot_hooks(RW_GRP_RP, rp_cnt);
+		rw_log("redwood_store[%s]: media reverse push disabled (%d)\n", g_proc, rp_cnt);
 	}
 }
 
@@ -15106,15 +15202,15 @@ rw_url_wants_aligned_identity(const char *url)
 
 static uint32_t g_icloud_align_log_cnt = 0u;
 
-static void
+static bool
 rw_apply_gsa_identity_to_mreq(NSMutableURLRequest *mreq, NSDictionary *hdrs, const char *hook_name)
 {
 	if (mreq == nil) {
-		return;
+		return false;
 	}
 	NSString *reqUrlStr = mreq.URL.absoluteString;
 	if (reqUrlStr == nil || !rw_url_wants_aligned_identity(reqUrlStr.UTF8String)) {
-		return;
+		return false;
 	}
 	bool isIcloud = rw_url_is_icloud_host(reqUrlStr.UTF8String);
 	NSString *gsaCi = nil;
@@ -15154,7 +15250,9 @@ rw_apply_gsa_identity_to_mreq(NSMutableURLRequest *mreq, NSDictionary *hdrs, con
 		if (!isIcloud || __atomic_fetch_add(&g_icloud_align_log_cnt, 1u, __ATOMIC_RELAXED) < 20u) {
 			rw_gsa_diag_append(hook_name, reqUrlStr.UTF8String, NULL, 0, 1);
 		}
+		return true;
 	}
+	return false;
 }
 
 /* NSMutableURLRequest (AuthKit) -ak_addAnisetteHeaders: injects paired MD/MD-M/RINFO/LU/SRL/Client-Info */
@@ -23240,6 +23338,8 @@ rw_install_all_objc_hooks(void)
 	if (g_is_fp_guard_only) {
 		if (g_is_itunescloudd || g_is_music) {
 			install_mescal_hooks();
+			install_media_store_hooks();
+			install_anisette_hooks();
 		} else {
 			install_fp_guard_hooks();
 		}
@@ -24200,6 +24300,340 @@ rw_install_preferences_reach_diag(void)
 	}
 }
 
+static _Thread_local int t_in_sbd_fm_align = 0;
+static uint32_t g_sbd_fm_diag_cnt = 0u;
+
+static const char *
+rw_diag_ci_kind(NSString *ci)
+{
+	if (ci == nil || ci.length == 0u) {
+		return "none";
+	}
+	if ([ci hasPrefix:@"<iPhone"]) {
+		return "iPhone";
+	}
+	if ([ci hasPrefix:@"<Mac"]) {
+		return "Mac";
+	}
+	return "other";
+}
+
+static NSURLRequest *
+rw_align_sbd_fm_req(NSURLRequest *req, bool is_findmy, const char *alignTag,
+    const char *selName, const char *clsName)
+{
+	if (![req isKindOfClass:[NSURLRequest class]]) {
+		return req;
+	}
+	NSString *urlStr = req.URL.absoluteString;
+	const char *urlCStr = (urlStr != nil) ? urlStr.UTF8String : NULL;
+	if (urlCStr == NULL || !rw_url_is_icloud_host(urlCStr)) {
+		return req;
+	}
+	NSMutableURLRequest *mreq = [req isKindOfClass:[NSMutableURLRequest class]]
+	    ? (NSMutableURLRequest *)req : [req mutableCopy];
+	if (mreq == nil) {
+		return req;
+	}
+	int hadAuth = ([mreq valueForHTTPHeaderField:@"Authorization"].length > 0u) ? 1 : 0;
+	int hadMD = ([mreq valueForHTTPHeaderField:@"X-Apple-I-MD"].length > 0u) ? 1 : 0;
+	const char *ciKind = rw_diag_ci_kind([mreq valueForHTTPHeaderField:@"X-MMe-Client-Info"]);
+	int hadSetupProxy = ([mreq valueForHTTPHeaderField:@"X-APPLE-SETUP-PROXY-REQUEST"].length > 0u) ? 1 : 0;
+
+	NSDictionary *hdrs = nil;
+	int aniOk = 0;
+	if (is_findmy) {
+		hdrs = rw_fetch_anisette_headers_ex(true);
+		if (hdrs != nil) {
+			static NSString *const kFmAniKeys[] = {
+				@"X-Apple-I-MD",
+				@"X-Apple-I-MD-M",
+				@"X-Apple-I-MD-RINFO",
+				@"X-Apple-I-MD-LU",
+				@"X-Apple-I-SRL-NO",
+				@"X-Apple-I-Client-Time",
+				@"X-Apple-I-TimeZone",
+				@"X-Apple-Locale",
+			};
+			for (size_t i = 0u; i < sizeof(kFmAniKeys) / sizeof(kFmAniKeys[0]); i++) {
+				id v = hdrs[kFmAniKeys[i]];
+				if ([v isKindOfClass:[NSString class]] && [(NSString *)v length] > 0u) {
+					[mreq setValue:(NSString *)v forHTTPHeaderField:kFmAniKeys[i]];
+				}
+			}
+			id mdObj = hdrs[@"X-Apple-I-MD"];
+			if ([mdObj isKindOfClass:[NSString class]] && [(NSString *)mdObj length] > 0u) {
+				aniOk = 1;
+			}
+		}
+	}
+	bool applied = rw_apply_gsa_identity_to_mreq(mreq, hdrs, alignTag);
+	if (__atomic_fetch_add(&g_sbd_fm_diag_cnt, 1u, __ATOMIC_RELAXED) < 20u) {
+		char safePath[104];
+		rw_gsa_format_safe_path(urlCStr, safePath, sizeof(safePath));
+		rw_log("redwood_store[%s]: %s sel=%s cls=%s path=%s hadAuth=%d hadMD=%d ci=%s setupProxy=%d aniOk=%d applied=%d\n",
+		    g_proc,
+		    alignTag != NULL ? alignTag : "fm_nsurl",
+		    selName != NULL ? selName : "?",
+		    clsName != NULL ? clsName : "?",
+		    safePath[0] != '\0' ? safePath : "other",
+		    hadAuth, hadMD, ciKind, hadSetupProxy, aniOk, applied ? 1 : 0);
+	}
+	return mreq;
+}
+
+static bool
+rw_nsurl_local_overrides(Class baseCls, Class localCls, SEL sel)
+{
+	if (baseCls == Nil || localCls == Nil || localCls == baseCls) {
+		return false;
+	}
+	Method baseM = class_getInstanceMethod(baseCls, sel);
+	Method localM = class_getInstanceMethod(localCls, sel);
+	return localM != NULL && localM != baseM;
+}
+
+static void
+rw_install_sbd_fm_nsurl_hooks(bool is_findmy, const char *alignTag)
+{
+	static bool s_done = false;
+	if (s_done) {
+		return;
+	}
+	Class baseCls = objc_getClass("NSURLSession");
+	if (baseCls == Nil) {
+		return;
+	}
+	s_done = true;
+	Class localCls = objc_getClass("__NSURLSessionLocal");
+
+	static id (*orig_base_dt)(id, SEL, NSURLRequest *) = NULL;
+	static id (*orig_base_dt_cb)(id, SEL, NSURLRequest *, id) = NULL;
+	static id (*orig_base_ut_data)(id, SEL, NSURLRequest *, NSData *) = NULL;
+	static id (*orig_base_ut_data_cb)(id, SEL, NSURLRequest *, NSData *, id) = NULL;
+	static id (*orig_base_ut_stream)(id, SEL, NSURLRequest *) = NULL;
+	static id (*orig_base_dl)(id, SEL, NSURLRequest *) = NULL;
+	static id (*orig_base_dl_cb)(id, SEL, NSURLRequest *, id) = NULL;
+
+	static id (*orig_loc_dt)(id, SEL, NSURLRequest *) = NULL;
+	static id (*orig_loc_dt_cb)(id, SEL, NSURLRequest *, id) = NULL;
+	static id (*orig_loc_ut_data)(id, SEL, NSURLRequest *, NSData *) = NULL;
+	static id (*orig_loc_ut_data_cb)(id, SEL, NSURLRequest *, NSData *, id) = NULL;
+	static id (*orig_loc_ut_stream)(id, SEL, NSURLRequest *) = NULL;
+	static id (*orig_loc_dl)(id, SEL, NSURLRequest *) = NULL;
+	static id (*orig_loc_dl_cb)(id, SEL, NSURLRequest *, id) = NULL;
+
+	bool fm = is_findmy;
+	const char *tag = alignTag;
+	int scnt = 0;
+
+	bool ov_dt = rw_nsurl_local_overrides(baseCls, localCls, @selector(dataTaskWithRequest:));
+	bool ov_dt_cb = rw_nsurl_local_overrides(baseCls, localCls, @selector(dataTaskWithRequest:completionHandler:));
+	bool ov_ut_data = rw_nsurl_local_overrides(baseCls, localCls, @selector(uploadTaskWithRequest:fromData:));
+	bool ov_ut_data_cb = rw_nsurl_local_overrides(baseCls, localCls, @selector(uploadTaskWithRequest:fromData:completionHandler:));
+	bool ov_ut_stream = rw_nsurl_local_overrides(baseCls, localCls, @selector(uploadTaskWithStreamedRequest:));
+	bool ov_dl = rw_nsurl_local_overrides(baseCls, localCls, @selector(downloadTaskWithRequest:));
+	bool ov_dl_cb = rw_nsurl_local_overrides(baseCls, localCls, @selector(downloadTaskWithRequest:completionHandler:));
+
+	/* 1. dataTaskWithRequest: */
+	scnt += rw_hook_method("NSURLSession", "dataTaskWithRequest:", false,
+	    imp_implementationWithBlock(^id(id self, NSURLRequest *req) {
+		id (*orig_fn)(id, SEL, NSURLRequest *) = __atomic_load_n(&orig_base_dt, __ATOMIC_ACQUIRE);
+		if (t_in_sbd_fm_align > 0 || t_in_anisette_fetch > 0) {
+			return orig_fn != NULL ? orig_fn(self, @selector(dataTaskWithRequest:), req) : nil;
+		}
+		t_in_sbd_fm_align++;
+		NSURLRequest *aligned = rw_align_sbd_fm_req(req, fm, tag, "dataTaskWithRequest:", object_getClassName(self));
+		id res = orig_fn != NULL ? orig_fn(self, @selector(dataTaskWithRequest:), aligned) : nil;
+		t_in_sbd_fm_align--;
+		return res;
+	    }), (IMP *)&orig_base_dt) ? 1 : 0;
+	if (ov_dt) {
+		scnt += rw_hook_method("__NSURLSessionLocal", "dataTaskWithRequest:", false,
+		    imp_implementationWithBlock(^id(id self, NSURLRequest *req) {
+			id (*orig_fn)(id, SEL, NSURLRequest *) = __atomic_load_n(&orig_loc_dt, __ATOMIC_ACQUIRE);
+			if (t_in_sbd_fm_align > 0 || t_in_anisette_fetch > 0) {
+				return orig_fn != NULL ? orig_fn(self, @selector(dataTaskWithRequest:), req) : nil;
+			}
+			t_in_sbd_fm_align++;
+			NSURLRequest *aligned = rw_align_sbd_fm_req(req, fm, tag, "dataTaskWithRequest:", object_getClassName(self));
+			id res = orig_fn != NULL ? orig_fn(self, @selector(dataTaskWithRequest:), aligned) : nil;
+			t_in_sbd_fm_align--;
+			return res;
+		    }), (IMP *)&orig_loc_dt) ? 1 : 0;
+	}
+
+	/* 2. dataTaskWithRequest:completionHandler: */
+	scnt += rw_hook_method("NSURLSession", "dataTaskWithRequest:completionHandler:", false,
+	    imp_implementationWithBlock(^id(id self, NSURLRequest *req, id cb) {
+		id (*orig_fn)(id, SEL, NSURLRequest *, id) = __atomic_load_n(&orig_base_dt_cb, __ATOMIC_ACQUIRE);
+		if (t_in_sbd_fm_align > 0 || t_in_anisette_fetch > 0) {
+			return orig_fn != NULL ? orig_fn(self, @selector(dataTaskWithRequest:completionHandler:), req, cb) : nil;
+		}
+		t_in_sbd_fm_align++;
+		NSURLRequest *aligned = rw_align_sbd_fm_req(req, fm, tag, "dataTaskWithRequest:completionHandler:", object_getClassName(self));
+		id res = orig_fn != NULL ? orig_fn(self, @selector(dataTaskWithRequest:completionHandler:), aligned, cb) : nil;
+		t_in_sbd_fm_align--;
+		return res;
+	    }), (IMP *)&orig_base_dt_cb) ? 1 : 0;
+	if (ov_dt_cb) {
+		scnt += rw_hook_method("__NSURLSessionLocal", "dataTaskWithRequest:completionHandler:", false,
+		    imp_implementationWithBlock(^id(id self, NSURLRequest *req, id cb) {
+			id (*orig_fn)(id, SEL, NSURLRequest *, id) = __atomic_load_n(&orig_loc_dt_cb, __ATOMIC_ACQUIRE);
+			if (t_in_sbd_fm_align > 0 || t_in_anisette_fetch > 0) {
+				return orig_fn != NULL ? orig_fn(self, @selector(dataTaskWithRequest:completionHandler:), req, cb) : nil;
+			}
+			t_in_sbd_fm_align++;
+			NSURLRequest *aligned = rw_align_sbd_fm_req(req, fm, tag, "dataTaskWithRequest:completionHandler:", object_getClassName(self));
+			id res = orig_fn != NULL ? orig_fn(self, @selector(dataTaskWithRequest:completionHandler:), aligned, cb) : nil;
+			t_in_sbd_fm_align--;
+			return res;
+		    }), (IMP *)&orig_loc_dt_cb) ? 1 : 0;
+	}
+
+	/* 3. uploadTaskWithRequest:fromData: */
+	scnt += rw_hook_method("NSURLSession", "uploadTaskWithRequest:fromData:", false,
+	    imp_implementationWithBlock(^id(id self, NSURLRequest *req, NSData *data) {
+		id (*orig_fn)(id, SEL, NSURLRequest *, NSData *) = __atomic_load_n(&orig_base_ut_data, __ATOMIC_ACQUIRE);
+		if (t_in_sbd_fm_align > 0 || t_in_anisette_fetch > 0) {
+			return orig_fn != NULL ? orig_fn(self, @selector(uploadTaskWithRequest:fromData:), req, data) : nil;
+		}
+		t_in_sbd_fm_align++;
+		NSURLRequest *aligned = rw_align_sbd_fm_req(req, fm, tag, "uploadTaskWithRequest:fromData:", object_getClassName(self));
+		id res = orig_fn != NULL ? orig_fn(self, @selector(uploadTaskWithRequest:fromData:), aligned, data) : nil;
+		t_in_sbd_fm_align--;
+		return res;
+	    }), (IMP *)&orig_base_ut_data) ? 1 : 0;
+	if (ov_ut_data) {
+		scnt += rw_hook_method("__NSURLSessionLocal", "uploadTaskWithRequest:fromData:", false,
+		    imp_implementationWithBlock(^id(id self, NSURLRequest *req, NSData *data) {
+			id (*orig_fn)(id, SEL, NSURLRequest *, NSData *) = __atomic_load_n(&orig_loc_ut_data, __ATOMIC_ACQUIRE);
+			if (t_in_sbd_fm_align > 0 || t_in_anisette_fetch > 0) {
+				return orig_fn != NULL ? orig_fn(self, @selector(uploadTaskWithRequest:fromData:), req, data) : nil;
+			}
+			t_in_sbd_fm_align++;
+			NSURLRequest *aligned = rw_align_sbd_fm_req(req, fm, tag, "uploadTaskWithRequest:fromData:", object_getClassName(self));
+			id res = orig_fn != NULL ? orig_fn(self, @selector(uploadTaskWithRequest:fromData:), aligned, data) : nil;
+			t_in_sbd_fm_align--;
+			return res;
+		    }), (IMP *)&orig_loc_ut_data) ? 1 : 0;
+	}
+
+	/* 4. uploadTaskWithRequest:fromData:completionHandler: */
+	scnt += rw_hook_method("NSURLSession", "uploadTaskWithRequest:fromData:completionHandler:", false,
+	    imp_implementationWithBlock(^id(id self, NSURLRequest *req, NSData *data, id cb) {
+		id (*orig_fn)(id, SEL, NSURLRequest *, NSData *, id) = __atomic_load_n(&orig_base_ut_data_cb, __ATOMIC_ACQUIRE);
+		if (t_in_sbd_fm_align > 0 || t_in_anisette_fetch > 0) {
+			return orig_fn != NULL ? orig_fn(self, @selector(uploadTaskWithRequest:fromData:completionHandler:), req, data, cb) : nil;
+		}
+		t_in_sbd_fm_align++;
+		NSURLRequest *aligned = rw_align_sbd_fm_req(req, fm, tag, "uploadTaskWithRequest:fromData:completionHandler:", object_getClassName(self));
+		id res = orig_fn != NULL ? orig_fn(self, @selector(uploadTaskWithRequest:fromData:completionHandler:), aligned, data, cb) : nil;
+		t_in_sbd_fm_align--;
+		return res;
+	    }), (IMP *)&orig_base_ut_data_cb) ? 1 : 0;
+	if (ov_ut_data_cb) {
+		scnt += rw_hook_method("__NSURLSessionLocal", "uploadTaskWithRequest:fromData:completionHandler:", false,
+		    imp_implementationWithBlock(^id(id self, NSURLRequest *req, NSData *data, id cb) {
+			id (*orig_fn)(id, SEL, NSURLRequest *, NSData *, id) = __atomic_load_n(&orig_loc_ut_data_cb, __ATOMIC_ACQUIRE);
+			if (t_in_sbd_fm_align > 0 || t_in_anisette_fetch > 0) {
+				return orig_fn != NULL ? orig_fn(self, @selector(uploadTaskWithRequest:fromData:completionHandler:), req, data, cb) : nil;
+			}
+			t_in_sbd_fm_align++;
+			NSURLRequest *aligned = rw_align_sbd_fm_req(req, fm, tag, "uploadTaskWithRequest:fromData:completionHandler:", object_getClassName(self));
+			id res = orig_fn != NULL ? orig_fn(self, @selector(uploadTaskWithRequest:fromData:completionHandler:), aligned, data, cb) : nil;
+			t_in_sbd_fm_align--;
+			return res;
+		    }), (IMP *)&orig_loc_ut_data_cb) ? 1 : 0;
+	}
+
+	/* 5. uploadTaskWithStreamedRequest: */
+	scnt += rw_hook_method("NSURLSession", "uploadTaskWithStreamedRequest:", false,
+	    imp_implementationWithBlock(^id(id self, NSURLRequest *req) {
+		id (*orig_fn)(id, SEL, NSURLRequest *) = __atomic_load_n(&orig_base_ut_stream, __ATOMIC_ACQUIRE);
+		if (t_in_sbd_fm_align > 0 || t_in_anisette_fetch > 0) {
+			return orig_fn != NULL ? orig_fn(self, @selector(uploadTaskWithStreamedRequest:), req) : nil;
+		}
+		t_in_sbd_fm_align++;
+		NSURLRequest *aligned = rw_align_sbd_fm_req(req, fm, tag, "uploadTaskWithStreamedRequest:", object_getClassName(self));
+		id res = orig_fn != NULL ? orig_fn(self, @selector(uploadTaskWithStreamedRequest:), aligned) : nil;
+		t_in_sbd_fm_align--;
+		return res;
+	    }), (IMP *)&orig_base_ut_stream) ? 1 : 0;
+	if (ov_ut_stream) {
+		scnt += rw_hook_method("__NSURLSessionLocal", "uploadTaskWithStreamedRequest:", false,
+		    imp_implementationWithBlock(^id(id self, NSURLRequest *req) {
+			id (*orig_fn)(id, SEL, NSURLRequest *) = __atomic_load_n(&orig_loc_ut_stream, __ATOMIC_ACQUIRE);
+			if (t_in_sbd_fm_align > 0 || t_in_anisette_fetch > 0) {
+				return orig_fn != NULL ? orig_fn(self, @selector(uploadTaskWithStreamedRequest:), req) : nil;
+			}
+			t_in_sbd_fm_align++;
+			NSURLRequest *aligned = rw_align_sbd_fm_req(req, fm, tag, "uploadTaskWithStreamedRequest:", object_getClassName(self));
+			id res = orig_fn != NULL ? orig_fn(self, @selector(uploadTaskWithStreamedRequest:), aligned) : nil;
+			t_in_sbd_fm_align--;
+			return res;
+		    }), (IMP *)&orig_loc_ut_stream) ? 1 : 0;
+	}
+
+	/* 6. downloadTaskWithRequest: */
+	scnt += rw_hook_method("NSURLSession", "downloadTaskWithRequest:", false,
+	    imp_implementationWithBlock(^id(id self, NSURLRequest *req) {
+		id (*orig_fn)(id, SEL, NSURLRequest *) = __atomic_load_n(&orig_base_dl, __ATOMIC_ACQUIRE);
+		if (t_in_sbd_fm_align > 0 || t_in_anisette_fetch > 0) {
+			return orig_fn != NULL ? orig_fn(self, @selector(downloadTaskWithRequest:), req) : nil;
+		}
+		t_in_sbd_fm_align++;
+		NSURLRequest *aligned = rw_align_sbd_fm_req(req, fm, tag, "downloadTaskWithRequest:", object_getClassName(self));
+		id res = orig_fn != NULL ? orig_fn(self, @selector(downloadTaskWithRequest:), aligned) : nil;
+		t_in_sbd_fm_align--;
+		return res;
+	    }), (IMP *)&orig_base_dl) ? 1 : 0;
+	if (ov_dl) {
+		scnt += rw_hook_method("__NSURLSessionLocal", "downloadTaskWithRequest:", false,
+		    imp_implementationWithBlock(^id(id self, NSURLRequest *req) {
+			id (*orig_fn)(id, SEL, NSURLRequest *) = __atomic_load_n(&orig_loc_dl, __ATOMIC_ACQUIRE);
+			if (t_in_sbd_fm_align > 0 || t_in_anisette_fetch > 0) {
+				return orig_fn != NULL ? orig_fn(self, @selector(downloadTaskWithRequest:), req) : nil;
+			}
+			t_in_sbd_fm_align++;
+			NSURLRequest *aligned = rw_align_sbd_fm_req(req, fm, tag, "downloadTaskWithRequest:", object_getClassName(self));
+			id res = orig_fn != NULL ? orig_fn(self, @selector(downloadTaskWithRequest:), aligned) : nil;
+			t_in_sbd_fm_align--;
+			return res;
+		    }), (IMP *)&orig_loc_dl) ? 1 : 0;
+	}
+
+	/* 7. downloadTaskWithRequest:completionHandler: */
+	scnt += rw_hook_method("NSURLSession", "downloadTaskWithRequest:completionHandler:", false,
+	    imp_implementationWithBlock(^id(id self, NSURLRequest *req, id cb) {
+		id (*orig_fn)(id, SEL, NSURLRequest *, id) = __atomic_load_n(&orig_base_dl_cb, __ATOMIC_ACQUIRE);
+		if (t_in_sbd_fm_align > 0 || t_in_anisette_fetch > 0) {
+			return orig_fn != NULL ? orig_fn(self, @selector(downloadTaskWithRequest:completionHandler:), req, cb) : nil;
+		}
+		t_in_sbd_fm_align++;
+		NSURLRequest *aligned = rw_align_sbd_fm_req(req, fm, tag, "downloadTaskWithRequest:completionHandler:", object_getClassName(self));
+		id res = orig_fn != NULL ? orig_fn(self, @selector(downloadTaskWithRequest:completionHandler:), aligned, cb) : nil;
+		t_in_sbd_fm_align--;
+		return res;
+	    }), (IMP *)&orig_base_dl_cb) ? 1 : 0;
+	if (ov_dl_cb) {
+		scnt += rw_hook_method("__NSURLSessionLocal", "downloadTaskWithRequest:completionHandler:", false,
+		    imp_implementationWithBlock(^id(id self, NSURLRequest *req, id cb) {
+			id (*orig_fn)(id, SEL, NSURLRequest *, id) = __atomic_load_n(&orig_loc_dl_cb, __ATOMIC_ACQUIRE);
+			if (t_in_sbd_fm_align > 0 || t_in_anisette_fetch > 0) {
+				return orig_fn != NULL ? orig_fn(self, @selector(downloadTaskWithRequest:completionHandler:), req, cb) : nil;
+			}
+			t_in_sbd_fm_align++;
+			NSURLRequest *aligned = rw_align_sbd_fm_req(req, fm, tag, "downloadTaskWithRequest:completionHandler:", object_getClassName(self));
+			id res = orig_fn != NULL ? orig_fn(self, @selector(downloadTaskWithRequest:completionHandler:), aligned, cb) : nil;
+			t_in_sbd_fm_align--;
+			return res;
+		    }), (IMP *)&orig_loc_dl_cb) ? 1 : 0;
+	}
+
+	rw_record_boot_hooks(RW_GRP_AA, scnt);
+}
+
 __attribute__((constructor))
 static void
 redwood_store26_init(void)
@@ -24322,49 +24756,7 @@ redwood_store26_init(void)
 			rw_install_nserror_diag_hooks();
 			if (is_sbd || is_findmy) {
 				install_anisette_hooks();
-				if (objc_getClass("NSURLSession") != Nil) {
-					const char *alignTag = is_sbd ? "sbd_nsurl" : "fm_nsurl";
-					static id (*orig_sbd_dt_req)(id, SEL, NSURLRequest *) = NULL;
-					static id (*orig_sbd_dt_req_cb)(id, SEL, NSURLRequest *, id) = NULL;
-					static id (*orig_sbd_ut_req_cb)(id, SEL, NSURLRequest *, NSData *, id) = NULL;
-					id (^align_sbd_req)(NSURLRequest *) = ^id(NSURLRequest *req) {
-						if (![req isKindOfClass:[NSURLRequest class]] ||
-						    req.URL.absoluteString == nil ||
-						    !rw_url_is_icloud_host(req.URL.absoluteString.UTF8String)) {
-							return req;
-						}
-						NSMutableURLRequest *mreq = [req isKindOfClass:[NSMutableURLRequest class]]
-						    ? (NSMutableURLRequest *)req : [req mutableCopy];
-						if (mreq != nil) {
-							rw_apply_gsa_identity_to_mreq(mreq, nil, alignTag);
-							return mreq;
-						}
-						return req;
-					};
-					IMP imp1 = imp_implementationWithBlock(^id(id self, NSURLRequest *req) {
-						NSURLRequest *aligned = align_sbd_req(req);
-						return orig_sbd_dt_req != NULL
-						    ? orig_sbd_dt_req(self, @selector(dataTaskWithRequest:), aligned) : nil;
-					});
-					IMP imp2 = imp_implementationWithBlock(^id(id self, NSURLRequest *req, id cb) {
-						NSURLRequest *aligned = align_sbd_req(req);
-						return orig_sbd_dt_req_cb != NULL
-						    ? orig_sbd_dt_req_cb(self, @selector(dataTaskWithRequest:completionHandler:), aligned, cb) : nil;
-					});
-					IMP imp3 = imp_implementationWithBlock(^id(id self, NSURLRequest *req, NSData *data, id cb) {
-						NSURLRequest *aligned = align_sbd_req(req);
-						return orig_sbd_ut_req_cb != NULL
-						    ? orig_sbd_ut_req_cb(self, @selector(uploadTaskWithRequest:fromData:completionHandler:), aligned, data, cb) : nil;
-					});
-					int scnt = 0;
-					scnt += rw_hook_method("NSURLSession", "dataTaskWithRequest:", false,
-					    imp1, (IMP *)&orig_sbd_dt_req) ? 1 : 0;
-					scnt += rw_hook_method("NSURLSession", "dataTaskWithRequest:completionHandler:", false,
-					    imp2, (IMP *)&orig_sbd_dt_req_cb) ? 1 : 0;
-					scnt += rw_hook_method("NSURLSession", "uploadTaskWithRequest:fromData:completionHandler:", false,
-					    imp3, (IMP *)&orig_sbd_ut_req_cb) ? 1 : 0;
-					rw_record_boot_hooks(RW_GRP_AA, scnt);
-				}
+				rw_install_sbd_fm_nsurl_hooks(is_findmy, is_sbd ? "sbd_nsurl" : "fm_nsurl");
 			}
 		}
 		if (g_is_bgst_sync) {
@@ -24409,9 +24801,6 @@ redwood_store26_init(void)
 			install_http3_session_hooks();
 			rw_load_storefront();
 			rw_install_nserror_diag_hooks();
-			if (g_is_itunescloudd) {
-				install_anisette_hooks();
-			}
 		}
 		rw_install_all_objc_hooks();
 		install_fp_ipc_hooks();
