@@ -1230,7 +1230,7 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
           // regular files inside a sync root under /private/var to test whether ef==0 causes
           // FS_snapshot.metadata_is_evictable to reset to 0 and skips purgeable fsctl queries.
           // Replace with real per-inode purgeable flag persistence if confirmed; remove if not.
-          if (!is_dir && S_ISREG(st.st_mode) && guest_path &&
+          if (!is_dir && S_ISREG(st.st_mode) && !(flags & d::SF_DATALESS_) && guest_path &&
               std::string_view(guest_path).starts_with("/private/var/") &&
               std::string_view(g_exe_path).ends_with("/fileproviderd") &&
               find_sync_root_inode(guest_path, false) != 0) {
@@ -4032,13 +4032,13 @@ Sys fsctl_call(int n, const uint64_t* a) {
     case 0xc0304a6fu: {  // APFSIOC_SET_PURGEABLE_EXT (_IOWR('J', 111, 48))
       if (int e = check_buf(len)) return Sys::fail(e);
       const bool ro = fd >= 0 ? d::is_read_only_fd(fd) : d::is_read_only_host_path(hp);
-      if (tag) {
+      if (tag || req == 0xc0084a44u) {
         uint64_t w[6] = {};
         if (copy_in(w, data, len)) {
           int err = ro ? d::EROFS_ : 0;
           if (req == 0xc0084a44u) {
             static std::atomic<uint32_t> n_log{0};
-            log_fp_fsctl(tag, req, n, fd, st, w, len / 8, 16, n_log, err);
+            log_fp_fsctl(tag ? tag : "other", req, n, fd, st, w, len / 8, 16, n_log, err);
           } else if (req == 0xc0184a4fu) {
             static std::atomic<uint32_t> n_log{0};
             log_fp_fsctl(tag, req, n, fd, st, w, len / 8, 8, n_log, err);
@@ -4056,11 +4056,26 @@ Sys fsctl_call(int n, const uint64_t* a) {
     case 0x40104a7bu:    // APFSIOC_GET_PURGEABLE_FILE_FLAGS_EXT (_IOR('J', 123, 16))
     case 0x40304a6du: {  // APFSIOC_GET_PURGEABLE_STATS (_IOR('J', 109, 48))
       if (int e = check_buf(len)) return Sys::fail(e);
+      uint64_t pf = 0;
+      if (req == 0x40084a47u && S_ISREG(st.st_mode) && tag && !strcmp(tag, "fpd") &&
+          gpth_resolved[0] != '\0' &&
+          std::string_view(gpth_resolved).starts_with("/private/var/")) {
+        uint32_t gflags = 0;
+        d::read_guest_flags(fd >= 0 ? nullptr : hp, fd, follow, &gflags, nullptr);
+        d::apply_dataless_stat(fd >= 0 ? nullptr : hp, fd, follow, true, &gflags);
+        if (!(gflags & d::SF_DATALESS_) && find_sync_root_inode(gpth_resolved, false) != 0) {
+          // TEMPORARY diagnostic test matching EF_IS_PURGEABLE above:
+          // test URGENCY_HIGH | FAULT (0x800 | 0x2) until real per-inode purgeable
+          // flag persistence replaces both temporary branches.
+          pf = 0x802ull;
+        }
+      }
       memset(gp<uint8_t>(data), 0, len);
+      if (req == 0x40084a47u && pf != 0) memcpy(gp<uint8_t>(data), &pf, sizeof pf);
       if (tag) {
         if (req == 0x40084a47u) {
           static std::atomic<uint32_t> n_log{0};
-          log_fp_fsctl(tag, req, n, fd, st, nullptr, 0, 8, n_log);
+          log_fp_fsctl(tag, req, n, fd, st, &pf, 1, 16, n_log);
         } else if (req == 0x40104a7bu) {
           static std::atomic<uint32_t> n_log{0};
           log_fp_fsctl(tag, req, n, fd, st, nullptr, 0, 8, n_log);
