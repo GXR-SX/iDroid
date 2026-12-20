@@ -24731,31 +24731,49 @@ rw_install_sbd_fm_nsurl_hooks(bool is_findmy, const char *alignTag)
 	rw_record_boot_hooks(RW_GRP_AA, scnt);
 }
 
-static uint32_t g_media_http_diag_cnt = 0u;
+static uint32_t g_media_http_req_cnt = 0u;
+static uint32_t g_media_http_resp_cnt = 0u;
+static id (*orig_media_base_dt)(id, SEL, NSURLRequest *);
+static id (*orig_media_loc_dt)(id, SEL, NSURLRequest *);
 static id (*orig_media_base_dt_cb)(id, SEL, NSURLRequest *, id);
 static id (*orig_media_loc_dt_cb)(id, SEL, NSURLRequest *, id);
 
-static id
-rw_media_wrap_dt_cb(id self, SEL cmd, id (*orig_fn)(id, SEL, NSURLRequest *, id),
-    NSURLRequest *req, id cb)
+typedef id (*rw_media_http_resp_init_fn_t)(
+    __attribute__((ns_consumed)) id, SEL, NSURL *, NSInteger, NSString *, NSDictionary *)
+    __attribute__((ns_returns_retained));
+static rw_media_http_resp_init_fn_t orig_media_http_resp_init = NULL;
+static _Thread_local int t_in_media_http_diag = 0;
+
+static bool
+rw_media_url_should_skip(const char *u)
 {
-	if (orig_fn == NULL) {
-		return nil;
-	}
-	if (![req isKindOfClass:[NSURLRequest class]] || cb == nil ||
-	    __atomic_load_n(&g_media_http_diag_cnt, __ATOMIC_RELAXED) >= 32u) {
-		return orig_fn(self, cmd, req, cb);
+	return u == NULL || u[0] == '\0' ||
+	    strstr(u, "127.0.0.1") != NULL ||
+	    strstr(u, "localhost") != NULL ||
+	    strstr(u, "mzstatic.com") != NULL;
+}
+
+static void
+rw_media_log_req(const char *tag, NSURLRequest *req)
+{
+	if (t_in_media_http_diag != 0 || ![req isKindOfClass:[NSURLRequest class]] ||
+	    __atomic_load_n(&g_media_http_req_cnt, __ATOMIC_RELAXED) >= 32u) {
+		return;
 	}
 	NSString *urlStr = req.URL.absoluteString;
 	const char *u = (urlStr != nil) ? urlStr.UTF8String : NULL;
-	if (u == NULL || strstr(u, "mzstatic.com") != NULL) {
-		return orig_fn(self, cmd, req, cb);
+	if (rw_media_url_should_skip(u)) {
+		return;
 	}
 	char safePath[104];
 	rw_gsa_format_safe_path(u, safePath, sizeof(safePath));
 	if (safePath[0] == '\0') {
-		return orig_fn(self, cmd, req, cb);
+		return;
 	}
+	if (__atomic_fetch_add(&g_media_http_req_cnt, 1u, __ATOMIC_RELAXED) >= 32u) {
+		return;
+	}
+	t_in_media_http_diag++;
 	int hadTok = ([req valueForHTTPHeaderField:@"X-Token"].length > 0u ||
 	    [req valueForHTTPHeaderField:@"Authorization"].length > 0u) ? 1 : 0;
 	int hadDsid = ([req valueForHTTPHeaderField:@"X-Dsid"].length > 0u ||
@@ -24765,27 +24783,49 @@ rw_media_wrap_dt_cb(id self, SEL cmd, id (*orig_fn)(id, SEL, NSURLRequest *, id)
 	int hadMd = ([req valueForHTTPHeaderField:@"X-Apple-I-MD"].length > 0u ||
 	    [req valueForHTTPHeaderField:@"X-Apple-MD"].length > 0u) ? 1 : 0;
 	int hadAmd = ([req valueForHTTPHeaderField:@"X-Apple-AMD"].length > 0u) ? 1 : 0;
-	NSString *pathCopy = [NSString stringWithUTF8String:safePath];
-	void (^origCb)(NSData *, NSURLResponse *, NSError *) =
-	    [(void (^)(NSData *, NSURLResponse *, NSError *))cb copy];
-	void (^wrapped)(NSData *, NSURLResponse *, NSError *) = ^(NSData *data, NSURLResponse *resp, NSError *err) {
-		if (__atomic_fetch_add(&g_media_http_diag_cnt, 1u, __ATOMIC_RELAXED) < 32u) {
-			long http = 0L;
-			if ([resp isKindOfClass:[NSHTTPURLResponse class]]) {
-				http = (long)[(NSHTTPURLResponse *)resp statusCode];
+	const char *m = (req.HTTPMethod != nil && req.HTTPMethod.UTF8String != NULL)
+	    ? req.HTTPMethod.UTF8String : "GET";
+	rw_log("redwood_store[%s]: media_req %s %s path=%s tok=%d dsid=%d sf=%d sig=%d md=%d amd=%d\n",
+	    g_proc, tag, m, safePath, hadTok, hadDsid, hadSf, hadSig, hadMd, hadAmd);
+	t_in_media_http_diag--;
+}
+
+__attribute__((ns_returns_retained))
+static id
+hook_media_http_resp_init(__attribute__((ns_consumed)) id self, SEL _cmd,
+    NSURL *url, NSInteger statusCode, NSString *httpVer, NSDictionary *hdrs)
+{
+	rw_media_http_resp_init_fn_t orig_fn =
+	    __atomic_load_n(&orig_media_http_resp_init, __ATOMIC_ACQUIRE);
+	id ret = orig_fn != NULL ? orig_fn(self, _cmd, url, statusCode, httpVer, hdrs) : nil;
+	if (ret != nil && t_in_media_http_diag == 0 &&
+	    __atomic_load_n(&g_media_http_resp_cnt, __ATOMIC_RELAXED) < 32u &&
+	    [url isKindOfClass:[NSURL class]]) {
+		NSString *urlStr = url.absoluteString;
+		const char *u = (urlStr != nil) ? urlStr.UTF8String : NULL;
+		if (!rw_media_url_should_skip(u)) {
+			char safePath[104];
+			rw_gsa_format_safe_path(u, safePath, sizeof(safePath));
+			if (safePath[0] != '\0' &&
+			    __atomic_fetch_add(&g_media_http_resp_cnt, 1u, __ATOMIC_RELAXED) < 32u) {
+				t_in_media_http_diag++;
+				char cl[32] = "none";
+				const char *ri = "0";
+				if ([hdrs isKindOfClass:[NSDictionary class]]) {
+					NSString *clv = rw_auth_req_header_ci(hdrs, @"Content-Length");
+					if (clv.length > 0u && clv.UTF8String != NULL) {
+						strlcpy(cl, clv.UTF8String, sizeof(cl));
+					}
+					NSString *riv = rw_auth_req_header_ci(hdrs, @"X-Responding-Instance");
+					if (riv.length > 0u) ri = "1";
+				}
+				rw_log("redwood_store[%s]: media_resp path=%s http=%ld cl=%s ri=%s\n",
+				    g_proc, safePath, (long)statusCode, cl, ri);
+				t_in_media_http_diag--;
 			}
-			unsigned long bytes = [data isKindOfClass:[NSData class]]
-			    ? (unsigned long)[data length] : 0UL;
-			const char *ed = (err != nil && err.domain.UTF8String != NULL)
-			    ? err.domain.UTF8String : "none";
-			long ec = (err != nil) ? (long)err.code : 0L;
-			rw_log("redwood_store[%s]: media_http path=%s http=%ld bytes=%lu tok=%d dsid=%d sf=%d sig=%d md=%d amd=%d err=%s:%ld\n",
-			    g_proc, pathCopy.UTF8String != NULL ? pathCopy.UTF8String : "other",
-			    http, bytes, hadTok, hadDsid, hadSf, hadSig, hadMd, hadAmd, ed, ec);
 		}
-		origCb(data, resp, err);
-	};
-	return orig_fn(self, cmd, req, wrapped);
+	}
+	return ret;
 }
 
 static void
@@ -24801,19 +24841,45 @@ rw_install_media_http_diag(void)
 	}
 	s_done = true;
 	Class localCls = objc_getClass("__NSURLSessionLocal");
-	SEL sel = @selector(dataTaskWithRequest:completionHandler:);
+	SEL sel_dt = @selector(dataTaskWithRequest:);
+	SEL sel_cb = @selector(dataTaskWithRequest:completionHandler:);
 	int cnt = 0;
+	cnt += rw_hook_method("NSURLSession", "dataTaskWithRequest:", false,
+	    imp_implementationWithBlock(^id(id self, NSURLRequest *req) {
+		rw_media_log_req("dt", req);
+		id (*orig_fn)(id, SEL, NSURLRequest *) =
+		    __atomic_load_n(&orig_media_base_dt, __ATOMIC_ACQUIRE);
+		return orig_fn != NULL ? orig_fn(self, sel_dt, req) : nil;
+	    }), (IMP *)&orig_media_base_dt) ? 1 : 0;
+	if (rw_nsurl_local_overrides(baseCls, localCls, sel_dt)) {
+		cnt += rw_hook_method("__NSURLSessionLocal", "dataTaskWithRequest:", false,
+		    imp_implementationWithBlock(^id(id self, NSURLRequest *req) {
+			rw_media_log_req("ldt", req);
+			id (*orig_fn)(id, SEL, NSURLRequest *) =
+			    __atomic_load_n(&orig_media_loc_dt, __ATOMIC_ACQUIRE);
+			return orig_fn != NULL ? orig_fn(self, sel_dt, req) : nil;
+		    }), (IMP *)&orig_media_loc_dt) ? 1 : 0;
+	}
 	cnt += rw_hook_method("NSURLSession", "dataTaskWithRequest:completionHandler:", false,
 	    imp_implementationWithBlock(^id(id self, NSURLRequest *req, id cb) {
-		return rw_media_wrap_dt_cb(self, sel,
-		    __atomic_load_n(&orig_media_base_dt_cb, __ATOMIC_ACQUIRE), req, cb);
+		rw_media_log_req("cb", req);
+		id (*orig_fn)(id, SEL, NSURLRequest *, id) =
+		    __atomic_load_n(&orig_media_base_dt_cb, __ATOMIC_ACQUIRE);
+		return orig_fn != NULL ? orig_fn(self, sel_cb, req, cb) : nil;
 	    }), (IMP *)&orig_media_base_dt_cb) ? 1 : 0;
-	if (rw_nsurl_local_overrides(baseCls, localCls, sel)) {
+	if (rw_nsurl_local_overrides(baseCls, localCls, sel_cb)) {
 		cnt += rw_hook_method("__NSURLSessionLocal", "dataTaskWithRequest:completionHandler:", false,
 		    imp_implementationWithBlock(^id(id self, NSURLRequest *req, id cb) {
-			return rw_media_wrap_dt_cb(self, sel,
-			    __atomic_load_n(&orig_media_loc_dt_cb, __ATOMIC_ACQUIRE), req, cb);
+			rw_media_log_req("lcb", req);
+			id (*orig_fn)(id, SEL, NSURLRequest *, id) =
+			    __atomic_load_n(&orig_media_loc_dt_cb, __ATOMIC_ACQUIRE);
+			return orig_fn != NULL ? orig_fn(self, sel_cb, req, cb) : nil;
 		    }), (IMP *)&orig_media_loc_dt_cb) ? 1 : 0;
+	}
+	if (objc_getClass("NSHTTPURLResponse") != Nil) {
+		cnt += rw_hook_method("NSHTTPURLResponse",
+		    "initWithURL:statusCode:HTTPVersion:headerFields:", false,
+		    (IMP)hook_media_http_resp_init, (IMP *)&orig_media_http_resp_init) ? 1 : 0;
 	}
 	if (cnt > 0) {
 		rw_log("redwood_store[%s]: media_http diag armed (%d)\n", g_proc, cnt);
