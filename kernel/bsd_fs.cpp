@@ -4065,9 +4065,10 @@ Sys fsctl_call(int n, const uint64_t* a) {
         d::apply_dataless_stat(fd >= 0 ? nullptr : hp, fd, follow, true, &gflags);
         if (!(gflags & d::SF_DATALESS_) && find_sync_root_inode(gpth_resolved, false) != 0) {
           // TEMPORARY diagnostic test matching EF_IS_PURGEABLE above:
-          // test observed real iOS 26 regular-file APFSIOC_MARK_PURGEABLE value 0x10205
-          // (0x802 left metadata_is_evictable at 0) until real per-inode persistence replaces it.
-          pf = 0x10205ull;
+          // FileProvider checks bit 8 (0x100) before masking with 0x8e00 (bits 9..11, 15).
+          // Use observed iOS 26 regular-file base bits with 0x100 | 0x800 -> 0x10905
+          // until real per-inode purgeable flag persistence replaces both branches.
+          pf = 0x10905ull;
         }
       }
       memset(gp<uint8_t>(data), 0, len);
