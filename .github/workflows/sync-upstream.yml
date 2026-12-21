@@ -1,0 +1,70 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# Keeps the patched fork on upstream main. A successful merge is pushed to main and
+# gets its own stable tag: v<upstream-version>.<port-revision>, e.g. v0.11.0.1.
+# The tag is built by apk.yml with the fork's long-lived signing key stored in the
+# ANDROID_KEYSTORE repository secret. Pushes made with GITHUB_TOKEN do not start
+# other workflows, so the build is dispatched explicitly.
+name: Sync upstream
+
+on:
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: upstream-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Merge upstream main and publish the next patched version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git remote add upstream https://github.com/tiann/iDroid.git
+          git fetch upstream main --tags
+          git fetch origin --tags
+
+          UPSTREAM=$(git rev-parse upstream/main)
+          echo "Upstream main: $UPSTREAM"
+          if git merge-base --is-ancestor "$UPSTREAM" HEAD; then
+            echo 'Already contains upstream main; no new port release.'
+            exit 0
+          fi
+
+          if ! git merge --no-edit "$UPSTREAM"; then
+            echo '::error::Upstream main conflicts with the port. Merge upstream/main manually, resolve the conflicts, then run this workflow again.'
+            git merge --abort || true
+            exit 1
+          fi
+
+          # Only tags reachable from upstream/main describe upstream's version. Port tags
+          # have a fourth numeric component and are not reachable from upstream/main.
+          UPSTREAM_TAG=$(git tag --merged upstream/main --list 'v[0-9]*' | sort -V | tail -n 1)
+          test -n "$UPSTREAM_TAG"
+          BASE=${UPSTREAM_TAG#v}
+          LAST=$(git tag --list "v${BASE}.*" | sed -n "s/^v${BASE}\.\([0-9][0-9]*\)$/\1/p" | sort -n | tail -n 1)
+          REV=$(( ${LAST:-0} + 1 ))
+          TAG="v${BASE}.${REV}"
+          echo "Next patched release: $TAG"
+
+          git tag -a "$TAG" -m "iDroid port ${TAG#v}, upstream ${UPSTREAM:0:12}"
+          git push --atomic origin main "refs/tags/$TAG"
+          gh workflow run apk.yml --repo "$GITHUB_REPOSITORY" --ref "$TAG"
+          echo "Dispatched APK build for $TAG."

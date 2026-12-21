@@ -11,7 +11,10 @@ import java.net.URISyntaxException;
  * on a JVM.
  */
 final class UpdateSite {
-    static final String REPO = "tiann/iDroid";
+    // Patched builds publish and check their own releases. The fork keeps the upstream
+    // version numbers and adds a fourth component for its own rebuilds (for example
+    // v0.11.0.1), so UpdateCheck's numeric comparison offers both kinds of upgrade.
+    static final String REPO = "GXR-SX/iDroid";
     static final String BETA_TAG = "beta";  // the pre-release apk.yml keeps at the latest beta build
     private static final String SITE = "https://github.com/" + REPO;
 
@@ -42,7 +45,7 @@ final class UpdateSite {
 
     /**
      * The tag in the address of one of this project's release pages, as a redirect gives it
-     * ("https://github.com/tiann/iDroid/releases/tag/v0.9", or the same from its slash): "v0.9".
+     * ("https://github.com/GXR-SX/iDroid/releases/tag/v0.9", or the same from its slash): "v0.9".
      * Null where the address is not one.
      */
     static String tagOf(String location) {
