@@ -4308,16 +4308,20 @@ Sys fsctl_call(int n, const uint64_t* a) {
     }
     case 0x80084a02u: {  // APFSIOC_MAINTAIN_DIR_STATS (_IOW('J', 2, 8))
       if (int e = check_buf(8)) return Sys::fail(e);
+      uint64_t w = 0;
+      if (!copy_in(&w, data, sizeof w)) return Sys::fail(d::EFAULT_);
       const bool ro = fd >= 0 ? d::is_read_only_fd(fd) : d::is_read_only_host_path(hp);
+      // iOS 26 fileproviderd calls 0x80084a02 with w=0 on newly staged regular-file
+      // placeholders in wharf/wharf/propagate/ right after FSIOC_CAS_BSDFLAGS; returning
+      // ENOTDIR here (introduced in 06c52e81) matched an HFS+ shim, not what real APFS
+      // lets fileproviderd proceed with, and left placeholders abandoned in wharf/.
+      const bool not_dir_err = !S_ISDIR(st.st_mode) && w != 0;
       if (tag) {
-        uint64_t w = 0;
-        if (copy_in(&w, data, sizeof w)) {
-          int err = !S_ISDIR(st.st_mode) ? d::ENOTDIR_ : (ro ? d::EROFS_ : 0);
-          static std::atomic<uint32_t> n_log{0};
-          log_fp_fsctl(tag, req, n, fd, st, &w, 1, 8, n_log, err);
-        }
+        int err = not_dir_err ? d::ENOTDIR_ : (ro ? d::EROFS_ : 0);
+        static std::atomic<uint32_t> n_log{0};
+        log_fp_fsctl(tag, req, n, fd, st, &w, 1, 8, n_log, err);
       }
-      if (!S_ISDIR(st.st_mode)) return Sys::fail(d::ENOTDIR_);
+      if (not_dir_err) return Sys::fail(d::ENOTDIR_);
       if (ro) return Sys::fail(d::EROFS_);
       return Sys::ok();
     }
