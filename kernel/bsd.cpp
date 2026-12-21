@@ -189,7 +189,8 @@ void disk_stat(struct stat* st, bool raw, uint32_t rdev) {
 // Resolves (dirfd, path) to a host path. st_out and have_st, when given, take the final
 // component's metadata where the resolver had it (path::resolve_stat).
 int at_path(int64_t dirfd, uint64_t p, bool follow, char* host_out,
-            struct stat* st_out = nullptr, bool* have_st = nullptr) {
+            struct stat* st_out = nullptr, bool* have_st = nullptr,
+            bool no_link_anywhere = false) {
   if (have_st) *have_st = false;
   const char* gpth = gstr(p);
   if (!gpth) return d::EFAULT_;
@@ -199,8 +200,9 @@ int at_path(int64_t dirfd, uint64_t p, bool follow, char* host_out,
     if (!fd_guest_path(static_cast<int>(dirfd), base)) return d::EBADF_;
     b = base;
   }
-  if (st_out && have_st) return path::resolve_stat(gpth, follow, host_out, st_out, have_st, b);
-  return path::resolve(gpth, follow, host_out, nullptr, b);
+  if (!no_link_anywhere && st_out && have_st)
+    return path::resolve_stat(gpth, follow, host_out, st_out, have_st, b);
+  return path::resolve(gpth, follow, host_out, nullptr, b, no_link_anywhere);
 }
 
 // The app container UUID changes on install. A bundle with the same name must
@@ -827,11 +829,13 @@ Sys do_open(ThreadHost* th, int64_t dirfd, uint64_t p, int dflags, int mode) {
   if (!gpth) return Sys::fail(d::EFAULT_);
   char host_path[path::kMax];
   bool follow = !(dflags & (d::O_NOFOLLOW_ | d::O_SYMLINK_));
-  if (int e = at_path(dirfd, p, follow, host_path)) return Sys::fail(e);
+  bool no_link_anywhere = (dflags & d::O_NOFOLLOW_ANY_) != 0;
+  if (int e = at_path(dirfd, p, follow, host_path, nullptr, nullptr, no_link_anywhere))
+    return Sys::fail(e);
   int lflags = d::open_flags_to_linux(dflags, host_path);
-  // Keep O_NOFOLLOW on host open(2) for "/.nofollow/" paths so a concurrent swap of the
-  // final component to a symlink after path::resolve() cannot open or truncate its target.
-  if (path::has_nofollow_prefix(gpth)) lflags |= O_NOFOLLOW;
+  // Keep O_NOFOLLOW on host open(2) for "/.nofollow/" or O_NOFOLLOW_ANY paths so a concurrent
+  // swap of the final component to a symlink after path::resolve() cannot open or truncate its target.
+  if (no_link_anywhere || path::has_nofollow_prefix(gpth)) lflags |= O_NOFOLLOW;
   const bool destructive = (lflags & O_ACCMODE) != O_RDONLY || (lflags & (O_CREAT | O_TRUNC | O_APPEND));
   if (sandbox::host_path_denied(host_path, destructive)) return Sys::fail(d::EPERM_);
   // Under /Volumes, checked with its folder pinned against an attach placing a volume there
@@ -1197,8 +1201,8 @@ Sys do_mmap(const uint64_t* a) {
   // A dataless placeholder reports its logical uncompressed size through stat/getattrlist
   // while its backing file stays empty on Linux. Letting mmap succeed causes SIGBUS
   // (BUS_ADRERR) on the first load/store (e.g. ImageIO probing byte 0 of a cloud-only file
-  // in Files / QuickLookUIExtension). Fail with ENODEV so CFData/NSData/CGDataProvider fall
-  // back to read()/pread() instead of crashing.
+  // in Files / QuickLookUIExtension). With IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES=OFF,
+  // XNU refuses dataless mmap/read with EDEADLK instead of ENODEV.
   if (!anon && fd >= 0 && off >= 0) {
     struct stat st{};
     if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
@@ -1215,7 +1219,7 @@ Sys do_mmap(const uint64_t* a) {
                  static_cast<long long>(st.st_size), (unsigned long long)off,
                  (unsigned long long)len);
           }
-          return Sys::fail(d::ENODEV_);
+          return Sys::fail(d::EDEADLK_);
         }
       }
     }
@@ -1514,10 +1518,35 @@ Sys do_fcntl(const uint64_t* a) {
       return Sys::ok();
     case 96:   // F_GETCONFINED
       return Sys::ok(0);
-    case 63:   // F_GETPROTECTIONCLASS
+    case 40: { // F_FLUSH_DATA
+      struct stat st;
+      if (fstat(fd, &st) != 0) return Sys::fail(d::EBADF_);
+      if (S_ISSOCK(st.st_mode) || (S_ISFIFO(st.st_mode) && anonymous_pipe(fd)))
+        return Sys::fail(d::EBADF_);
+      return host(fdatasync(fd));
+    }
+    case 41:   // F_CHKCLEAN
+    case 76: { // F_SINGLE_WRITER
+      struct stat st;
+      if (fstat(fd, &st) != 0) return Sys::fail(d::EBADF_);
+      if (S_ISSOCK(st.st_mode) || (S_ISFIFO(st.st_mode) && anonymous_pipe(fd)))
+        return Sys::fail(d::EBADF_);
+      return Sys::ok();
+    }
+    case 63: { // F_GETPROTECTIONCLASS
+      struct stat st;
+      if (fstat(fd, &st) != 0) return Sys::fail(d::EBADF_);
       return Sys::ok(4);  // NSFileProtectionNone... class D
+    }
     case 64:   // F_SETPROTECTIONCLASS
       return Sys::ok();
+    case 77: { // F_GETPROTECTIONLEVEL
+      struct stat st;
+      if (fstat(fd, &st) != 0) return Sys::fail(d::EBADF_);
+      if (S_ISSOCK(st.st_mode) || (S_ISFIFO(st.st_mode) && anonymous_pipe(fd)))
+        return Sys::fail(d::EBADF_);
+      return Sys::ok(0);
+    }
     case 52: { // F_PATHPKG_CHECK: returns index of first package component, or -1 if none.
       struct stat st;
       if (fstat(fd, &st) != 0) return Sys::fail(d::EBADF_);
@@ -2799,6 +2828,34 @@ static bool takes_fd(int n) {
   }
 }
 
+// With IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES=OFF, XNU refuses reads of
+// SF_DATALESS placeholders with EDEADLK instead of returning a silent 0-byte EOF.
+// Called only after a 0-byte read on a positive-length request and guarded by
+// S_ISREG && st_size == 0 so normal non-empty files pay zero xattr overhead.
+static bool is_dataless_read_fd(int fd) {
+  if (fd < 0) return false;
+  struct stat st{};
+  if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size != 0) return false;
+  uint32_t gflags = 0;
+  if (d::read_guest_flags(nullptr, fd, true, &gflags, nullptr) != 0) return false;
+  if (!(gflags & d::UF_COMPRESSED_)) return false;
+  d::apply_dataless_stat(nullptr, fd, true, true, &gflags);
+  if (!(gflags & d::SF_DATALESS_)) return false;
+  static std::atomic<uint32_t> n_dl_read{0};
+  if (n_dl_read.fetch_add(1, std::memory_order_relaxed) < 16u) {
+    logf("ikernel: read refused dataless fd=%d ino=%llu pid=%d (%s)",
+         fd, static_cast<unsigned long long>(st.st_ino), proc::self_pid(), g_exe_path);
+  }
+  return true;
+}
+
+static bool has_nonzero_iov(const iovec* iov, int cnt) {
+  if (!iov || cnt <= 0) return false;
+  for (int i = 0; i < cnt; ++i)
+    if (iov[i].iov_len) return true;
+  return false;
+}
+
 Sys bsd(Ctx& c, int n, const uint64_t* a) {
   if (static_cast<int>(a[0]) >= fileport::kPrivate && takes_fd(n) &&
       (is_open_receiver(a[0]) || gpu::is_host_pidfd(static_cast<int>(a[0]))))
@@ -2811,6 +2868,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       ssize_t r = read(fd, gp<void>(a[1]), a[2]);
       if (r < 0 && errno == EFAULT && memobj::prepare_write(a[1], a[2]))
         r = read(fd, gp<void>(a[1]), a[2]);
+      if (r == 0 && a[2] > 0 && is_dataless_read_fd(fd)) return Sys::fail(d::EDEADLK_);
       return transfer(a[0], false, host(r));
     }
     case B_write: case B_write_nocancel: case B_guarded_write_np: {
@@ -2849,15 +2907,26 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       return transfer(fd, true, host(r));
     }
     case B_pread: case B_pread_nocancel: {
-      ssize_t r = pread(static_cast<int>(a[0]), gp<void>(a[1]), a[2], static_cast<off_t>(a[3]));
+      const int fd = static_cast<int>(a[0]);
+      const off_t off = static_cast<off_t>(a[3]);
+      ssize_t r = pread(fd, gp<void>(a[1]), a[2], off);
       if (r < 0 && errno == EFAULT && memobj::prepare_write(a[1], a[2]))
-        r = pread(static_cast<int>(a[0]), gp<void>(a[1]), a[2], static_cast<off_t>(a[3]));
+        r = pread(fd, gp<void>(a[1]), a[2], off);
+      if (r == 0 && a[2] > 0 && off >= 0 && is_dataless_read_fd(fd)) return Sys::fail(d::EDEADLK_);
       return transfer(a[0], false, host(r));
     }
     case B_pwrite: case B_pwrite_nocancel:
       return transfer(a[0], true, host(pwrite(static_cast<int>(a[0]), gp<void>(a[1]), a[2], static_cast<off_t>(a[3]))));
-    case B_preadv: case B_preadv_nocancel:
-      return transfer(a[0], false, host(preadv(static_cast<int>(a[0]), gp<iovec>(a[1]), static_cast<int>(a[2]), static_cast<off_t>(a[3]))));
+    case B_preadv: case B_preadv_nocancel: {
+      const int fd = static_cast<int>(a[0]);
+      auto* iov = gp<iovec>(a[1]);
+      int cnt = static_cast<int>(a[2]);
+      const off_t off = static_cast<off_t>(a[3]);
+      ssize_t r = preadv(fd, iov, cnt, off);
+      if (r == 0 && off >= 0 && has_nonzero_iov(iov, cnt) && is_dataless_read_fd(fd))
+        return Sys::fail(d::EDEADLK_);
+      return transfer(a[0], false, host(r));
+    }
     case B_pwritev: case B_pwritev_nocancel:
       return transfer(a[0], true, host(pwritev(static_cast<int>(a[0]), gp<iovec>(a[1]), static_cast<int>(a[2]), static_cast<off_t>(a[3]))));
     // Guarded variants (fd, guard*, ...): the guard only makes misuse of the fd fatal.
@@ -2875,6 +2944,8 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
           hit |= memobj::prepare_write(reinterpret_cast<uint64_t>(iov[i].iov_base), iov[i].iov_len);
         if (hit) r = readv(fd, iov, cnt);
       }
+      if (r == 0 && has_nonzero_iov(iov, cnt) && is_dataless_read_fd(fd))
+        return Sys::fail(d::EDEADLK_);
       return transfer(a[0], false, host(r));
     }
     case B_writev: case B_writev_nocancel: case B_guarded_writev_np: {
@@ -3132,12 +3203,16 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     }
     case B_fstatat64: {
       char hp[path::kMax];
-      if (static_cast<uint32_t>(a[3]) & ~d::AT_STAT_FLAGS_) return Sys::fail(d::EINVAL_);
-      bool follow = !(a[3] & d::AT_SYMLINK_NOFOLLOW_);
+      const uint32_t sflags = static_cast<uint32_t>(a[3]);
+      if (sflags & ~d::AT_STAT_FLAGS_) return Sys::fail(d::EINVAL_);
+      bool follow = !(sflags & d::AT_SYMLINK_NOFOLLOW_);
+      bool no_link_anywhere = (sflags & 0x800u) != 0;  // AT_SYMLINK_NOFOLLOW_ANY
       struct stat st;
       bool have_st = false;
       if (int e = at_path(static_cast<int64_t>(a[0]), a[1], follow, hp,
-                          follow ? &st : nullptr, follow ? &have_st : nullptr))
+                          follow && !no_link_anywhere ? &st : nullptr,
+                          follow && !no_link_anywhere ? &have_st : nullptr,
+                          no_link_anywhere))
         return Sys::fail(e);
       if (sandbox::host_path_denied(hp, false)) return Sys::fail(d::EPERM_);
       return do_stat(hp, follow, a[2], have_st ? &st : nullptr);
@@ -3158,8 +3233,10 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       const size_t asked_len = strlen(asked);
       const bool as_dir = asked_len > 1 && asked[asked_len - 1] == '/';
       const bool link_itself = (aflags & d::AT_SYMLINK_NOFOLLOW_) && !as_dir;
+      const bool no_link_anywhere = (aflags & 0x800u) != 0;  // AT_SYMLINK_NOFOLLOW_ANY
       int e = n == B_access ? path::resolve(asked, true, hp)
-                            : at_path(static_cast<int64_t>(a[0]), a[1], !link_itself, hp);
+                            : at_path(static_cast<int64_t>(a[0]), a[1], !link_itself, hp,
+                                      nullptr, nullptr, no_link_anywhere);
       if (e) return Sys::fail(e);
       struct stat lst;
       if (as_dir && stat(hp, &lst) == 0 && !S_ISDIR(lst.st_mode)) return Sys::fail(d::ENOTDIR_);
@@ -4120,12 +4197,14 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       auto try_open = [&](const char* guest, int* err_out, bool* stale_out) -> int {
         *stale_out = false;
         char host[path::kMax];
-        if (int e = path::resolve(guest, true, host)) {
+        const bool follow = !(dflags & (d::O_NOFOLLOW_ | d::O_SYMLINK_));
+        const bool no_link_anywhere = (dflags & d::O_NOFOLLOW_ANY_) != 0;
+        if (int e = path::resolve(guest, follow, host, nullptr, nullptr, no_link_anywhere)) {
           *err_out = e;
           *stale_out = (e == d::ENOENT_ || e == d::ENOTDIR_);
           return -1;
         }
-        const int lflags = d::open_flags_to_linux(dflags, host);
+        const int lflags = d::open_flags_to_linux(dflags, host) | (no_link_anywhere ? O_NOFOLLOW : 0);
         auto path_stale = [&]() {
           struct stat st;
           int rc = (lflags & O_NOFOLLOW) ? lstat(host, &st) : stat(host, &st);

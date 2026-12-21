@@ -348,7 +348,15 @@ int validate_dataless_cmpfs_hdr(const uint8_t* buf, size_t len) {
   }
   if (n < static_cast<ssize_t>(kDecmpfsHdrSize)) return false;
   if (validate_dataless_cmpfs_hdr(buf, static_cast<size_t>(n)) != 0) return false;
-  if (type_out) *type_out = read_le32(buf + 4);
+  uint32_t cmp_type = read_le32(buf + 4);
+  struct ::stat st{};
+  int sr = fd >= 0 ? fstat(fd, &st) : (follow ? ::stat(host_path, &st) : lstat(host_path, &st));
+  if (sr != 0) return false;
+  if (!((S_ISREG(st.st_mode) && cmp_type == kDecmpfsDatalessType) ||
+        (S_ISDIR(st.st_mode) && cmp_type == kDecmpfsDatalessPkgType))) {
+    return false;
+  }
+  if (type_out) *type_out = cmp_type;
   if (size_out) *size_out = read_le64(buf + 8);
   return true;
 }
