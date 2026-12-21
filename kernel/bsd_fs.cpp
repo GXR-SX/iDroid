@@ -2964,10 +2964,12 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         *out = Sys::ok();
         return true;
       }
+      struct stat pre_st{};
+      bool has_pre_st = false;
       off_t before_sz = -1;
-      {
-        struct stat pre_st{};
-        if (fstat(fd, &pre_st) == 0 && S_ISREG(pre_st.st_mode)) before_sz = pre_st.st_size;
+      if (fstat(fd, &pre_st) == 0 && S_ISREG(pre_st.st_mode)) {
+        before_sz = pre_st.st_size;
+        has_pre_st = true;
       }
       *out = host(ftruncate(fd, static_cast<off_t>(a[1])));
       if (!out->err) {
@@ -2980,16 +2982,29 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
               before_sz == 0 && static_cast<off_t>(a[1]) == 0 &&
               (fl_before & d::UF_COMPRESSED_) != 0u &&
               std::string_view(g_exe_path).ends_with("/fileproviderd");
-          if (!keep_dataless) d::clear_dataless_on_truncate(nullptr, fd, true);
+          int ut = 0;
+          if (!keep_dataless) {
+            d::clear_dataless_on_truncate(nullptr, fd, true);
+          } else if (has_pre_st) {
+            // Preserve original atime/mtime on a 0->0 dataless ftruncate so it does not bump
+            // mtime or ATTR_CMN_GEN_COUNT in fileproviderd.
+            const timespec times[2] = {pre_st.st_atim, pre_st.st_mtim};
+            ut = futimens(fd, times);
+            if (ut != 0 && (errno == EBADF || errno == EINVAL)) {
+              char proc[32];
+              path::format_proc_self_fd(proc, sizeof proc, fd);
+              ut = utimensat(AT_FDCWD, proc, times, 0);
+            }
+          }
           if (fl_before & d::UF_COMPRESSED_) {
             const char* base = strrchr(g_exe_path, '/');
             base = base ? base + 1 : g_exe_path;
             static std::atomic<uint32_t> n_ft{0};
             if (n_ft.fetch_add(1, std::memory_order_relaxed) < 16u) {
-              logf("ikernel: ftruncate %s exe=%s fd=%d ino=%llu before_sz=%lld len=%lld fl=%#x",
+              logf("ikernel: ftruncate %s exe=%s fd=%d ino=%llu before_sz=%lld len=%lld fl=%#x ut=%d",
                    keep_dataless ? "keep_dl" : "clear_dl",
                    base, fd, static_cast<unsigned long long>(st.st_ino),
-                   static_cast<long long>(before_sz), static_cast<long long>(a[1]), fl_before);
+                   static_cast<long long>(before_sz), static_cast<long long>(a[1]), fl_before, ut);
             }
           }
         }

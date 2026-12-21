@@ -16,6 +16,7 @@
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #include <unistd.h>
@@ -1459,6 +1460,51 @@ void identify_tweak_culprit(uint64_t pc, uint64_t lr, uint64_t fp) {
   }
 }
 
+void log_fault_mapping(uint64_t faddr) {
+  int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return;
+  char buf[1024];
+  char line[512];
+  size_t linelen = 0;
+  bool found = false;
+  auto process_line = [&]() {
+    if (found) return;
+    line[linelen] = 0;
+    uint64_t lo = 0, hi = 0;
+    if (!parse_maps_range(line, &lo, &hi) || faddr < lo || faddr >= hi) return;
+    found = true;
+    logf("  fault map: %s", line);
+    const char* p = strchr(line, '/');
+    if (!p) return;
+    struct stat st{};
+    if (stat(p, &st) == 0) {
+      uint32_t gflags = 0;
+      int64_t lsz = st.st_size;
+      int64_t lblk = st.st_blocks;
+      d::read_guest_flags(p, -1, true, &gflags, nullptr);
+      if (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode))
+        d::apply_dataless_stat(p, -1, true, S_ISREG(st.st_mode), &gflags, &lsz, &lblk);
+      logf("  fault file: ino=%llu host_sz=%lld guest_sz=%lld blocks=%lld gflags=%#x",
+           static_cast<unsigned long long>(st.st_ino), static_cast<long long>(st.st_size),
+           static_cast<long long>(lsz), static_cast<long long>(lblk), gflags);
+    } else {
+      logf("  fault file stat err=%d", errno);
+    }
+  };
+  for (ssize_t n; !found && (n = read(fd, buf, sizeof buf)) > 0;) {
+    for (ssize_t i = 0; i < n && !found; ++i) {
+      if (buf[i] == '\n') {
+        process_line();
+        linelen = 0;
+      } else if (linelen + 1 < sizeof line) {
+        line[linelen++] = buf[i];
+      }
+    }
+  }
+  if (!found && linelen > 0) process_line();
+  close(fd);
+}
+
 }  // namespace
 
 void crash_report(int sig, siginfo_t* si, ucontext_t* uc, const char* why) {
@@ -1467,6 +1513,7 @@ void crash_report(int sig, siginfo_t* si, ucontext_t* uc, const char* why) {
   logf("ikernel: guest %s (%s pid %d): signal %d code %d pc %#llx lr %#llx sp %#llx fault %#llx", why,
        g_exe_path, proc::self_pid(), sig, si->si_code, (unsigned long long)m.pc, (unsigned long long)m.regs[30],
        (unsigned long long)m.sp, (unsigned long long)reinterpret_cast<uint64_t>(si->si_addr));
+  if (sig == SIGBUS) log_fault_mapping(reinterpret_cast<uint64_t>(si->si_addr));
   if (sig == SIGILL && si->si_code == ILL_ILLOPC && (m.pc & 3) == 0 && vm::range_in_guest(m.pc, 4)) {
     uint32_t insn = 0;
     if (read_guest(m.pc, &insn, sizeof insn))
