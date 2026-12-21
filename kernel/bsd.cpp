@@ -1194,6 +1194,32 @@ Sys do_mmap(const uint64_t* a) {
   int64_t off = static_cast<int64_t>(a[5]);
   if (len == 0) return Sys::fail(d::EINVAL_);
   bool anon = flags & d::MAP_ANON_;
+  // A dataless placeholder reports its logical uncompressed size through stat/getattrlist
+  // while its backing file stays empty on Linux. Letting mmap succeed causes SIGBUS
+  // (BUS_ADRERR) on the first load/store (e.g. ImageIO probing byte 0 of a cloud-only file
+  // in Files / QuickLookUIExtension). Fail with ENODEV so CFData/NSData/CGDataProvider fall
+  // back to read()/pread() instead of crashing.
+  if (!anon && fd >= 0 && off >= 0) {
+    struct stat st{};
+    if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
+        (st.st_size <= off || static_cast<uint64_t>(st.st_size - off) < len)) {
+      uint32_t gflags = 0;
+      d::read_guest_flags(nullptr, fd, true, &gflags, nullptr);
+      if (gflags & d::UF_COMPRESSED_) {
+        d::apply_dataless_stat(nullptr, fd, true, true, &gflags);
+        if (gflags & d::SF_DATALESS_) {
+          static std::atomic<uint32_t> n_dl_mmap{0};
+          if (n_dl_mmap.fetch_add(1, std::memory_order_relaxed) < 16u) {
+            logf("ikernel: mmap refused dataless fd=%d ino=%llu host_sz=%lld off=%#llx len=%#llx",
+                 fd, static_cast<unsigned long long>(st.st_ino),
+                 static_cast<long long>(st.st_size), (unsigned long long)off,
+                 (unsigned long long)len);
+          }
+          return Sys::fail(d::ENODEV_);
+        }
+      }
+    }
+  }
   if (flags & d::MAP_FIXED_) {
     if ((addr & (vm::kPage - 1)) || !vm::range_in_guest(addr, len)) return Sys::fail(d::EINVAL_);
     vm::note_ro_cache_write(addr, len);
