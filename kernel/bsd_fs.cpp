@@ -48,12 +48,13 @@
 
 namespace idroid { extern char g_exe_path[1024]; }
 namespace idroid::trap {
+
+Sys fsctl_call(int n, const uint64_t* a);
+
 namespace {
 
 using namespace idroid::gen;
 namespace d = idroid::darwin;
-
-Sys fsctl_call(int n, const uint64_t* a);
 
 template <typename T>
 T* gp(uint64_t addr) { return reinterpret_cast<T*>(addr); }
