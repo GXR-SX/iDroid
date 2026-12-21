@@ -3451,7 +3451,30 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       // Darwin sys/xattr.h: CREATE and REPLACE are 2 and 4. Let the
       // host check existence in the same operation that writes the value.
       if ((a[5] & 6) == 6) { *out = Sys::fail(d::EINVAL_); return true; }
-      if (!(a[5] & 0x20) && !strcmp(nm, d::kDecmpfsAttr)) { *out = Sys::fail(d::ENOTSUP_); return true; }
+      if (!(a[5] & 0x20) && !strcmp(nm, d::kDecmpfsAttr)) {
+        uint32_t h0 = 0, h1 = 0;
+        bool valid_dl = false;
+        if (a[2] && a[3] >= d::kDecmpfsHdrSize && a[3] <= d::kDecmpfsMaxSize &&
+            vm::range_in_guest(a[2], a[3])) {
+          memcpy(&h0, gp<uint8_t>(a[2]), 4);
+          memcpy(&h1, gp<uint8_t>(a[2]) + 4, 4);
+          valid_dl = d::validate_dataless_cmpfs_hdr(gp<uint8_t>(a[2]), a[3]) == 0;
+        }
+        std::string_view exe(g_exe_path);
+        const char* tag = exe.ends_with("/fileproviderd") ? "fpd"
+                        : (exe.ends_with("/iCloudDriveFileProvider") ||
+                           exe.ends_with("/com.apple.CloudDocs.iCloudDriveFileProvider")) ? "fp"
+                        : nullptr;
+        if (tag) {
+          static std::atomic<uint32_t> n_dl{0};
+          if (n_dl.fetch_add(1, std::memory_order_relaxed) < 16u) {
+            logf("ikernel: %s decmpfs %s opts=%#llx len=%llu h=%#x,%#x valid=%d",
+                 tag, bsd_name(n), static_cast<unsigned long long>(a[5]),
+                 static_cast<unsigned long long>(a[3]), h0, h1, valid_dl ? 1 : 0);
+          }
+        }
+        if (!tag || !valid_dl) { *out = Sys::fail(d::ENOTSUP_); return true; }
+      }
       const bool no_links = (a[5] & 0x40) != 0;
       const bool follow = !no_links && !(a[5] & 1);
       const bool beneath = (a[5] & 0x80) != 0;
