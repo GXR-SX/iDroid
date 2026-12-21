@@ -3806,6 +3806,92 @@ namespace {
   return Sys::ok();
 }
 
+// APFS fsctl 0xc0204a5f (_IOWR('J', 95, 32)) follows fsetxattr("com.apple.decmpfs") during
+// fileproviderd eviction. When a valid dataless decmpfs attribute is already on the inode,
+// mark UF_COMPRESSED and truncate regular-file data blocks so stat synthesizes SF_DATALESS
+// with the stored logical size and st_blocks == 0.
+[[gnu::noinline]] Sys finalize_dataless_cmpfs_evict(const char* hp, int fd, const struct stat& st,
+                                                    bool follow, const char* tag) {
+  if (fd >= 0 ? d::is_read_only_fd(fd) : d::is_read_only_host_path(hp)) return Sys::fail(d::EROFS_);
+  if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)) return Sys::fail(d::EINVAL_);
+
+  char proc[32];
+  if (fd >= 0) path::format_proc_self_fd(proc, sizeof proc, fd);
+  AttrHold hold(st);
+  struct stat cur_st{};
+  int sr = fd >= 0 ? fstat(fd, &cur_st) : (follow ? stat(hp, &cur_st) : lstat(hp, &cur_st));
+  if (sr != 0) return Sys::fail(d::err(errno));
+  if (!S_ISREG(cur_st.st_mode) && !S_ISDIR(cur_st.st_mode)) return Sys::fail(d::EINVAL_);
+  d::apply_guest_mode(cur_st, fd >= 0 ? proc : hp, -1, fd >= 0 ? true : follow, true, false);
+  if (proc::cred().euid != 0 && cur_st.st_uid != proc::cred().euid) return Sys::fail(d::EPERM_);
+
+  uint8_t xbuf[d::kDecmpfsMaxSize];
+  ssize_t xlen = fd >= 0 ? fs_fd_getxattr(fd, d::kDecmpfsAttr, xbuf, sizeof xbuf)
+                         : (follow ? getxattr(hp, d::kDecmpfsAttr, xbuf, sizeof xbuf)
+                                   : lgetxattr(hp, d::kDecmpfsAttr, xbuf, sizeof xbuf));
+  const bool valid = xlen >= static_cast<ssize_t>(d::kDecmpfsHdrSize) &&
+                     d::validate_dataless_cmpfs_hdr(xbuf, static_cast<size_t>(xlen)) == 0;
+  if (!valid) {
+    if (tag) {
+      static std::atomic<uint32_t> n_skip{0};
+      if (n_skip.fetch_add(1, std::memory_order_relaxed) < 16u) {
+        logf("ikernel: %s fsctl 0xc0204a5f skip ino=%llu xlen=%zd valid=0",
+             tag, static_cast<unsigned long long>(cur_st.st_ino), xlen);
+      }
+    }
+    return Sys::ok();
+  }
+
+  uint32_t cur = 0;
+  if (int e = d::read_guest_flags(fd >= 0 ? nullptr : hp, fd, follow, &cur, nullptr))
+    return Sys::fail(e);
+  const uint32_t next = cur | d::UF_COMPRESSED_;
+  bool flags_updated = false;
+  if (!(cur & d::UF_COMPRESSED_)) {
+    if (int e = d::set_guest_flags(fd >= 0 ? nullptr : hp, fd, next, follow))
+      return Sys::fail(e);
+    flags_updated = true;
+  }
+
+  int tr = 0;
+  if (S_ISREG(cur_st.st_mode) && cur_st.st_size > 0) {
+    tr = fd >= 0 ? ftruncate(fd, 0) : truncate(hp, 0);
+    if (tr != 0 && fd >= 0 && (errno == EBADF || errno == EINVAL)) tr = truncate(proc, 0);
+    if (tr != 0) {
+      int h_err = errno;
+      // Restore flags first because clearing UF_COMPRESSED also removes kDecmpfsAttr.
+      if (flags_updated) {
+        if (int re = d::set_guest_flags(fd >= 0 ? nullptr : hp, fd, cur, follow))
+          ILOG(kTrap, "  decmpfs evict rollback set_guest_flags failed: err %d fd %d", re, fd);
+      }
+      int rr = fd >= 0 ? fs_fd_setxattr(fd, d::kDecmpfsAttr, xbuf, static_cast<size_t>(xlen), 0)
+                       : (follow ? setxattr(hp, d::kDecmpfsAttr, xbuf, static_cast<size_t>(xlen), 0)
+                                 : lsetxattr(hp, d::kDecmpfsAttr, xbuf, static_cast<size_t>(xlen), 0));
+      if (rr != 0)
+        ILOG(kTrap, "  decmpfs evict rollback setxattr failed: host %d fd %d", errno, fd);
+      if (tag) {
+        static std::atomic<uint32_t> n_fail{0};
+        if (n_fail.fetch_add(1, std::memory_order_relaxed) < 16u) {
+          logf("ikernel: %s fsctl 0xc0204a5f fail ino=%llu old_sz=%lld xlen=%zd fl=%#x->%#x h_err=%d",
+               tag, static_cast<unsigned long long>(cur_st.st_ino),
+               static_cast<long long>(cur_st.st_size), xlen, cur, next, h_err);
+        }
+      }
+      return Sys::fail(d::err(h_err));
+    }
+  }
+
+  if (tag) {
+    static std::atomic<uint32_t> n_ev{0};
+    if (n_ev.fetch_add(1, std::memory_order_relaxed) < 16u) {
+      logf("ikernel: %s fsctl 0xc0204a5f evict ino=%llu old_sz=%lld xlen=%zd fl=%#x->%#x tr=%d",
+           tag, static_cast<unsigned long long>(cur_st.st_ino),
+           static_cast<long long>(cur_st.st_size), xlen, cur, next, tr);
+    }
+  }
+  return Sys::ok();
+}
+
 Sys unset_dataless_cmpfs_attrs(const char* hp, int fd, const struct stat& st, bool follow) {
   if (fd >= 0 ? d::is_read_only_fd(fd) : d::is_read_only_host_path(hp)) return Sys::fail(d::EROFS_);
   if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)) return Sys::fail(d::EINVAL_);
@@ -4110,11 +4196,21 @@ Sys fsctl_call(int n, const uint64_t* a) {
       }
       return Sys::ok();
     }
+    case 0xc0204a5fu: {  // APFS dataless eviction finalize (_IOWR('J', 95, 32))
+      if (int e = check_buf(len)) return Sys::fail(e);
+      uint64_t w[6] = {};
+      const bool have_in = tag && copy_in(w, data, len < sizeof w ? len : sizeof w);
+      Sys r = finalize_dataless_cmpfs_evict(hp, fd, st, follow, tag);
+      if (have_in) {
+        static std::atomic<uint32_t> n_log{0};
+        log_fp_fsctl(tag, req, n, fd, st, w, ((len < sizeof w ? len : sizeof w) + 7) / 8, 8, n_log, r.err);
+      }
+      return r;
+    }
     case 0xc0e84a70u:    // APFSIOC_GET_PURGEABLE_STATS_EXT (_IOWR('J', 112, 232))
     case 0xc0084a5eu:    // APFSIOC_REVOKE_CHILDREN (_IOWR('J', 94, 8))
     case 0x80204a4cu:    // unverified APFS fsctl (_IOW('J', 76, 32))
-    case 0xc0204a45u:    // unverified APFS fsctl (_IOWR('J', 69, 32))
-    case 0xc0204a5fu: {  // unverified APFS fsctl (_IOWR('J', 95, 32))
+    case 0xc0204a45u: {  // unverified APFS fsctl (_IOWR('J', 69, 32))
       if (int e = check_buf(len)) return Sys::fail(e);
       if (tag) {
         uint64_t w[6] = {};
@@ -4127,9 +4223,6 @@ Sys fsctl_call(int n, const uint64_t* a) {
             static std::atomic<uint32_t> n_log{0};
             log_fp_fsctl(tag, req, n, fd, st, w, (nbytes + 7) / 8, 8, n_log);
           } else if (req == 0x80204a4cu) {
-            static std::atomic<uint32_t> n_log{0};
-            log_fp_fsctl(tag, req, n, fd, st, w, (nbytes + 7) / 8, 8, n_log);
-          } else if (req == 0xc0204a45u) {
             static std::atomic<uint32_t> n_log{0};
             log_fp_fsctl(tag, req, n, fd, st, w, (nbytes + 7) / 8, 8, n_log);
           } else {
