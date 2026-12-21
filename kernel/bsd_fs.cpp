@@ -474,8 +474,10 @@ bool decmpfs_type_matches(const uint8_t* buf, size_t len, mode_t mode) {
   if (d::validate_dataless_cmpfs_hdr(buf, len) != 0) return false;
   uint32_t cmp_type = 0;
   memcpy(&cmp_type, buf + 4, 4);
-  return (S_ISREG(mode) && cmp_type == d::kDecmpfsDatalessType) ||
-         (S_ISDIR(mode) && cmp_type == d::kDecmpfsDatalessPkgType);
+  // iOS fileproviderd also writes DATALESS_CMPFS_TYPE (0x80000001) on dataless
+  // directories (mode 040700), not only DATALESS_PKG_CMPFS_TYPE (0x80000002).
+  // validate_dataless_cmpfs_hdr above already limits cmp_type to those two values.
+  return (S_ISREG(mode) && cmp_type == d::kDecmpfsDatalessType) || S_ISDIR(mode);
 }
 
 // The trap stack has 248 KiB. A parent needs none of these buffers while

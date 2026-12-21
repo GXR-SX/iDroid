@@ -352,8 +352,10 @@ int validate_dataless_cmpfs_hdr(const uint8_t* buf, size_t len) {
   struct ::stat st{};
   int sr = fd >= 0 ? fstat(fd, &st) : (follow ? ::stat(host_path, &st) : lstat(host_path, &st));
   if (sr != 0) return false;
-  if (!((S_ISREG(st.st_mode) && cmp_type == kDecmpfsDatalessType) ||
-        (S_ISDIR(st.st_mode) && cmp_type == kDecmpfsDatalessPkgType))) {
+  // iOS fileproviderd also writes DATALESS_CMPFS_TYPE (0x80000001) on dataless
+  // directories (mode 040700), not only DATALESS_PKG_CMPFS_TYPE (0x80000002).
+  // validate_dataless_cmpfs_hdr above already limits cmp_type to those two values.
+  if (!((S_ISREG(st.st_mode) && cmp_type == kDecmpfsDatalessType) || S_ISDIR(st.st_mode))) {
     return false;
   }
   if (type_out) *type_out = cmp_type;
