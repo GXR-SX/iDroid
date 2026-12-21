@@ -754,7 +754,7 @@ void vnode_dispatch(int wd, uint32_t mask) {
     if (mask & IN_MOVE_SELF) notes |= NOTE_RENAME;
 
     const bool dir_write = k.v_is_dir && (mask & (IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO));
-    const bool file_write = !k.v_is_dir && (mask & (IN_MODIFY | IN_CLOSE_WRITE));
+    const bool file_write = !k.v_is_dir && (mask & IN_MODIFY);
     if (dir_write || file_write) notes |= NOTE_WRITE;
     if (mask & IN_ATTRIB) notes |= NOTE_ATTRIB;
 
@@ -1249,9 +1249,9 @@ uint32_t vnode_ino_mask(uint32_t fflags, bool is_dir) {
   uint32_t m = 0;
   if (fflags & NOTE_DELETE) m |= IN_DELETE_SELF | IN_ATTRIB;
   if (fflags & NOTE_WRITE)
-    m |= is_dir ? (IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO) : (IN_MODIFY | IN_CLOSE_WRITE);
+    m |= is_dir ? (IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO) : IN_MODIFY;
   if (fflags & NOTE_EXTEND) {
-    if (!is_dir) m |= IN_MODIFY | IN_CLOSE_WRITE;
+    if (!is_dir) m |= IN_MODIFY;
   }
   if (fflags & NOTE_ATTRIB) m |= IN_ATTRIB;
   if (fflags & NOTE_LINK) {
@@ -1312,6 +1312,10 @@ int vnode_watch(int i, bool report_deleted = false) {
       activate(i);
     }
     return 0;
+  }
+  if (have_stat) {
+    k.v_size = S_ISREG(st.st_mode) ? st.st_size : -1;
+    k.v_nlink = st.st_nlink;
   }
   char proc_fd[40];
   snprintf(proc_fd, sizeof proc_fd, "/proc/self/fd/%d", fd);
@@ -1675,7 +1679,11 @@ int apply(int kq, const Kev& c) {
       (!(c.flags & EV_ADD) || persistent_edge(c.flags))) {
     if (int err = arm_edge(i, k.edge_fd, EPOLL_CTL_MOD)) return err;
   }
+  bool vnode_recheck = false;
+  bool vnode_added_delete = false;
+  bool vnode_was_active = false;
   if (c.flags & EV_ADD) {
+    if (c.filter == EVFILT_VNODE && fcntl(static_cast<int>(c.ident), F_GETFD) < 0) return d::EBADF_;
     if ((c.filter == EVFILT_READ || c.filter == EVFILT_WRITE) &&
         persistent_edge(c.flags) != persistent_edge(k.kev.flags)) {
       if (persistent_edge(c.flags)) {
@@ -1715,14 +1723,12 @@ int apply(int kq, const Kev& c) {
       timer_set(i);
     }
     if (c.filter == EVFILT_VNODE) {
-      uint32_t added = c.fflags & ~k.kev.fflags;
+      vnode_recheck = true;
+      vnode_added_delete = (c.fflags & ~k.kev.fflags & NOTE_DELETE) != 0;
+      vnode_was_active = k.active;
       k.kev.fflags = c.fflags;
-      k.v_pending &= k.kev.fflags;
-      if (!k.v_pending && k.active) {
-        k.active = false;
-        sync_active(i);
-      }
-      if (int err = vnode_watch(i, (added & NOTE_DELETE) != 0)) return err;
+      k.active = (k.v_pending & k.kev.fflags) != 0;
+      if (!k.active) active_list_remove(i);
     }
     // A descriptor knote re-added with EV_ADD is watched again if it is still enabled
     // and inactive (epoll_arm is a no-op if already armed or edge-watched).
@@ -1740,6 +1746,11 @@ int apply(int kq, const Kev& c) {
   if (c.flags & EV_DISABLE) {
     k.enabled = false;
     active_list_remove(i);
+  }
+  if (vnode_recheck) {
+    if (int err = vnode_watch(i, vnode_added_delete)) return err;
+    if (g_knotes[i].enabled && !vnode_was_active && g_knotes[i].active && !g_knotes[i].in_active)
+      activate(i);
   }
   if ((c.flags & EV_ENABLE) || (c.filter == EVFILT_SOCK && (c.flags & (EV_ADD | EV_DISABLE)) == EV_ADD)) {
     if (!k.enabled && c.filter == EVFILT_TIMER && k.interval && k.fired && k.deadline) {
@@ -1956,11 +1967,14 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
     }
     case EVFILT_VNODE: {
       uint32_t notes = k.v_pending & k.kev.fflags;
-      k.v_pending = 0;
-      k.active = false;
       if (!notes) {
+        k.active = false;
         active_list_remove(i);
         return false;
+      }
+      if (k.kev.flags & EV_CLEAR) {
+        k.v_pending &= ~notes;
+        k.active = (k.v_pending & k.kev.fflags) != 0;
       }
       out->fflags = notes;
       out->data = 0;

@@ -1523,7 +1523,11 @@ Sys do_fcntl(const uint64_t* a) {
       if (fstat(fd, &st) != 0) return Sys::fail(d::EBADF_);
       if (S_ISSOCK(st.st_mode) || (S_ISFIFO(st.st_mode) && anonymous_pipe(fd)))
         return Sys::fail(d::EBADF_);
-      return host(fdatasync(fd));
+      if (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode)) {
+        if (fdatasync(fd) != 0 && errno != EINVAL && errno != EROFS && errno != EBADF)
+          return Sys::fail(d::err(errno));
+      }
+      return Sys::ok();
     }
     case 41:   // F_CHKCLEAN
     case 76: { // F_SINGLE_WRITER
@@ -2832,15 +2836,19 @@ static bool takes_fd(int n) {
 // SF_DATALESS placeholders with EDEADLK instead of returning a silent 0-byte EOF.
 // Called only after a 0-byte read on a positive-length request and guarded by
 // S_ISREG && st_size == 0 so normal non-empty files pay zero xattr overhead.
-static bool is_dataless_read_fd(int fd) {
+static bool is_dataless_read_fd(int fd, off_t req_off = -1) {
   if (fd < 0) return false;
   struct stat st{};
   if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size != 0) return false;
   uint32_t gflags = 0;
   if (d::read_guest_flags(nullptr, fd, true, &gflags, nullptr) != 0) return false;
   if (!(gflags & d::UF_COMPRESSED_)) return false;
-  d::apply_dataless_stat(nullptr, fd, true, true, &gflags);
+  int64_t logical_size = st.st_size;
+  d::apply_dataless_stat(nullptr, fd, true, true, &gflags, &logical_size);
   if (!(gflags & d::SF_DATALESS_)) return false;
+  if (logical_size <= 0) return false;
+  const off_t cur_off = req_off >= 0 ? req_off : lseek(fd, 0, SEEK_CUR);
+  if (cur_off < 0 || cur_off >= logical_size) return false;
   static std::atomic<uint32_t> n_dl_read{0};
   if (n_dl_read.fetch_add(1, std::memory_order_relaxed) < 16u) {
     logf("ikernel: read refused dataless fd=%d ino=%llu pid=%d (%s)",
@@ -2912,7 +2920,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       ssize_t r = pread(fd, gp<void>(a[1]), a[2], off);
       if (r < 0 && errno == EFAULT && memobj::prepare_write(a[1], a[2]))
         r = pread(fd, gp<void>(a[1]), a[2], off);
-      if (r == 0 && a[2] > 0 && off >= 0 && is_dataless_read_fd(fd)) return Sys::fail(d::EDEADLK_);
+      if (r == 0 && a[2] > 0 && off >= 0 && is_dataless_read_fd(fd, off)) return Sys::fail(d::EDEADLK_);
       return transfer(a[0], false, host(r));
     }
     case B_pwrite: case B_pwrite_nocancel:
@@ -2923,7 +2931,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       int cnt = static_cast<int>(a[2]);
       const off_t off = static_cast<off_t>(a[3]);
       ssize_t r = preadv(fd, iov, cnt, off);
-      if (r == 0 && off >= 0 && has_nonzero_iov(iov, cnt) && is_dataless_read_fd(fd))
+      if (r == 0 && off >= 0 && has_nonzero_iov(iov, cnt) && is_dataless_read_fd(fd, off))
         return Sys::fail(d::EDEADLK_);
       return transfer(a[0], false, host(r));
     }
@@ -4197,14 +4205,15 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       auto try_open = [&](const char* guest, int* err_out, bool* stale_out) -> int {
         *stale_out = false;
         char host[path::kMax];
+        // openbyid_np resolves by (fsid, ino) with no user path symlink traversal;
+        // do not fail cached path resolution with ELOOP_ for O_NOFOLLOW_ANY_.
         const bool follow = !(dflags & (d::O_NOFOLLOW_ | d::O_SYMLINK_));
-        const bool no_link_anywhere = (dflags & d::O_NOFOLLOW_ANY_) != 0;
-        if (int e = path::resolve(guest, follow, host, nullptr, nullptr, no_link_anywhere)) {
+        if (int e = path::resolve(guest, follow, host)) {
           *err_out = e;
           *stale_out = (e == d::ENOENT_ || e == d::ENOTDIR_);
           return -1;
         }
-        const int lflags = d::open_flags_to_linux(dflags, host) | (no_link_anywhere ? O_NOFOLLOW : 0);
+        const int lflags = d::open_flags_to_linux(dflags, host);
         auto path_stale = [&]() {
           struct stat st;
           int rc = (lflags & O_NOFOLLOW) ? lstat(host, &st) : stat(host, &st);

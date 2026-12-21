@@ -878,12 +878,6 @@ constexpr uint64_t kFsoptNoFollow = 0x1, kFsoptCmnExtended = 0x20,
                    kFsoptAttrCmnExtended = kFsoptCmnExtended, kFsoptUtimesNull = 0x400,
                    kFsoptNoFollowAny = 0x800, kFsoptResolveBeneath = 0x1000;
 // Darwin bsd/sys/attr.h: ATTR_CMNEXT_* share the fork bitmap.
-constexpr uint32_t kCmnExtRelPath = 0x4, kCmnExtLinkId = 0x10, kCmnExtNoFirmlinkPath = 0x20,
-                   kCmnExtRealDev = 0x40, kCmnExtRealFsid = 0x80,
-                   kCmnExtAttributionTag = 0x800, kCmnExtCloneRefcnt = 0x1000;
-constexpr uint32_t kCmnExtKnown = kCmnExtRelPath | kCmnExtLinkId | kCmnExtNoFirmlinkPath |
-                                  kCmnExtRealDev | kCmnExtRealFsid |
-                                  kCmnExtAttributionTag | kCmnExtCloneRefcnt;
 constexpr uint32_t kCmnExtValidMask = 0x1FFC, kForkValidMask = 0x3;
 
 // The caller holds the inode stripe. Older Data trees may already have
@@ -1282,12 +1276,12 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
         }
         case 0x200: { // ATTR_CMNEXT_EXT_FLAGS
           uint64_t ef = (is_dir && has_sync_root_xattr(host_path, fd, !nofollow)) ? 0x4ull /*EF_IS_SYNC_ROOT*/ : 0ull;
-          if (S_ISREG(st.st_mode) || is_dir) {
+          if (!is_dir && S_ISREG(st.st_mode)) {
             uint64_t pf = 0;
             bool absent = false;
             if (read_purgeable_xattr(host_path, fd, !nofollow, &pf, &absent)) {
               if (pf != 0) ef |= 0x8ull; /*EF_IS_PURGEABLE*/
-            } else if (absent && !is_dir && st.st_size > 0 && !(flags & d::SF_DATALESS_) &&
+            } else if (absent && st.st_size > 0 && !(flags & d::SF_DATALESS_) &&
                        guest_path &&
                        std::string_view(guest_path).starts_with("/private/var/") &&
                        std::string_view(g_exe_path).ends_with("/fileproviderd") &&
@@ -3607,6 +3601,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         struct stat ds{};
         int sr = f >= 0 ? fstat(f, &ds) : (follow ? stat(hp, &ds) : lstat(hp, &ds));
         if (sr != 0) { *out = Sys::fail(d::err(errno)); return true; }
+        if (a[3] > 0 && (!a[2] || !vm::range_in_guest(a[2], a[3]))) { *out = Sys::fail(d::EFAULT_); return true; }
         uint32_t h0 = 0, h1 = 0;
         uint64_t usz = 0;
         const bool have_hdr = a[2] && a[3] >= d::kDecmpfsHdrSize && a[3] <= d::kDecmpfsMaxSize &&
@@ -3632,7 +3627,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         static std::atomic<uint32_t> n_usz0{0};
         const bool want_dl_log = n_dl.load(std::memory_order_relaxed) < 24u &&
                                  n_dl.fetch_add(1, std::memory_order_relaxed) < 24u;
-        const bool maybe_usz0 = S_ISREG(ds.st_mode) && usz == 0 &&
+        const bool maybe_usz0 = have_hdr && S_ISREG(ds.st_mode) && usz == 0 &&
                                 n_usz0.load(std::memory_order_relaxed) < 24u;
         if (want_dl_log || maybe_usz0) {
           uint64_t old_usz = 0;
@@ -3662,8 +3657,8 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
           }
         }
         if (!show_cmp) {
-          if (!valid_dl || !type_ok) { *out = Sys::fail(d::EINVAL_); return true; }
           if (!tag) { *out = Sys::fail(d::ENOTSUP_); return true; }
+          if (!valid_dl || !type_ok) { *out = Sys::fail(d::EINVAL_); return true; }
         } else if (!have_hdr || h0 != d::kDecmpfsMagic ||
                    (is_dataless_hdr && (!valid_dl || !type_ok))) {
           // Allow valid non-dataless compressed decmpfs headers (e.g. types 3/4/7/8/0xd/0xe)
@@ -4034,6 +4029,7 @@ static int restore_timestamps(const char* hp, int fd, const char* proc, bool fol
   ssize_t xlen = fd >= 0 ? fs_fd_getxattr(fd, d::kDecmpfsAttr, xbuf, sizeof xbuf)
                          : (follow ? getxattr(hp, d::kDecmpfsAttr, xbuf, sizeof xbuf)
                                    : lgetxattr(hp, d::kDecmpfsAttr, xbuf, sizeof xbuf));
+  if (xlen < 0 && (errno == ENODATA || errno == ENOENT)) return Sys::ok();
   const bool valid = xlen >= static_cast<ssize_t>(d::kDecmpfsHdrSize) &&
                      decmpfs_type_matches(xbuf, static_cast<size_t>(xlen), cur_st.st_mode);
   if (!valid) {
@@ -4355,7 +4351,7 @@ Sys fsctl_call(int n, const uint64_t* a) {
       const bool have_in = copy_in(w, data, len);
       if (req == 0xc0084a44u && !have_in) return Sys::fail(d::EFAULT_);
       int err = ro ? d::EROFS_ : 0;
-      if (req == 0xc0084a44u && !ro && (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode))) {
+      if (req == 0xc0084a44u && !ro && S_ISREG(st.st_mode)) {
         AttrHold hold(st);
         const uint64_t pf = w[0];
         // Always persist the 8-byte value (including 0) so explicit non-purgeable marks
