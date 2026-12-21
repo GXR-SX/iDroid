@@ -3698,6 +3698,16 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
 
 namespace {
 
+static int restore_timestamps(const char* hp, int fd, const char* proc, bool follow,
+                              const struct stat& st) {
+  const timespec times[2] = {st.st_atim, st.st_mtim};
+  int r = fd >= 0 ? futimens(fd, times)
+                  : utimensat(AT_FDCWD, hp, times, follow ? 0 : AT_SYMLINK_NOFOLLOW);
+  if (r != 0 && fd >= 0 && (errno == EBADF || errno == EINVAL))
+    r = utimensat(AT_FDCWD, proc, times, 0);
+  return r;
+}
+
 [[gnu::noinline]] Sys set_dataless_cmpfs_attrs(const char* hp, int fd, const struct stat& st,
                                                 bool follow, uint64_t data) {
   int accmode = -1;
@@ -3802,6 +3812,7 @@ namespace {
       restore_xattr();
       return fail_log("truncate", d::err(h_err), h_err, cur_st, klen);
     }
+    (void)restore_timestamps(hp, fd, proc, follow, cur_st);
   }
   return Sys::ok();
 }
@@ -3853,7 +3864,7 @@ namespace {
     flags_updated = true;
   }
 
-  int tr = 0;
+  int tr = 0, ut = 0;
   if (S_ISREG(cur_st.st_mode) && cur_st.st_size > 0) {
     tr = fd >= 0 ? ftruncate(fd, 0) : truncate(hp, 0);
     if (tr != 0 && fd >= 0 && (errno == EBADF || errno == EINVAL)) tr = truncate(proc, 0);
@@ -3879,14 +3890,17 @@ namespace {
       }
       return Sys::fail(d::err(h_err));
     }
+    // Preserve original atime/mtime so eviction does not bump mtime or ATTR_CMN_GEN_COUNT
+    // and trigger a false pending-upload state in fileproviderd.
+    ut = restore_timestamps(hp, fd, proc, follow, cur_st);
   }
 
   if (tag) {
     static std::atomic<uint32_t> n_ev{0};
     if (n_ev.fetch_add(1, std::memory_order_relaxed) < 16u) {
-      logf("ikernel: %s fsctl 0xc0204a5f evict ino=%llu old_sz=%lld xlen=%zd fl=%#x->%#x tr=%d",
+      logf("ikernel: %s fsctl 0xc0204a5f evict ino=%llu old_sz=%lld xlen=%zd fl=%#x->%#x tr=%d ut=%d",
            tag, static_cast<unsigned long long>(cur_st.st_ino),
-           static_cast<long long>(cur_st.st_size), xlen, cur, next, tr);
+           static_cast<long long>(cur_st.st_size), xlen, cur, next, tr, ut);
     }
   }
   return Sys::ok();
