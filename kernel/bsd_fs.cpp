@@ -1230,7 +1230,8 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
           // regular files inside a sync root under /private/var to test whether ef==0 causes
           // FS_snapshot.metadata_is_evictable to reset to 0 and skips purgeable fsctl queries.
           // Replace with real per-inode purgeable flag persistence if confirmed; remove if not.
-          if (!is_dir && S_ISREG(st.st_mode) && !(flags & d::SF_DATALESS_) && guest_path &&
+          if (!is_dir && S_ISREG(st.st_mode) && st.st_size > 0 && !(flags & d::SF_DATALESS_) &&
+              guest_path &&
               std::string_view(guest_path).starts_with("/private/var/") &&
               std::string_view(g_exe_path).ends_with("/fileproviderd") &&
               find_sync_root_inode(guest_path, false) != 0) {
@@ -4213,12 +4214,11 @@ Sys fsctl_call(int n, const uint64_t* a) {
     case 0x40304a6du: {  // APFSIOC_GET_PURGEABLE_STATS (_IOR('J', 109, 48))
       if (int e = check_buf(len)) return Sys::fail(e);
       uint64_t pf = 0;
-      if (req == 0x40084a47u && S_ISREG(st.st_mode) && tag && !strcmp(tag, "fpd") &&
+      if (req == 0x40084a47u && S_ISREG(st.st_mode) && st.st_size > 0 && tag && !strcmp(tag, "fpd") &&
           gpth_resolved[0] != '\0' &&
           std::string_view(gpth_resolved).starts_with("/private/var/")) {
         uint32_t gflags = 0;
         d::read_guest_flags(fd >= 0 ? nullptr : hp, fd, follow, &gflags, nullptr);
-        const uint32_t raw_fl = gflags;
         d::apply_dataless_stat(fd >= 0 ? nullptr : hp, fd, follow, true, &gflags);
         if (!(gflags & d::SF_DATALESS_) && find_sync_root_inode(gpth_resolved, false) != 0) {
           // TEMPORARY diagnostic test matching EF_IS_PURGEABLE above:
@@ -4226,18 +4226,6 @@ Sys fsctl_call(int n, const uint64_t* a) {
           // Use observed iOS 26 regular-file base bits with 0x100 | 0x800 -> 0x10905
           // until real per-inode purgeable flag persistence replaces both branches.
           pf = 0x10905ull;
-          if (st.st_size == 0) {
-            uint8_t xb[64];
-            ssize_t xl = fd >= 0 ? fs_fd_getxattr(fd, d::kDecmpfsAttr, xb, sizeof xb)
-                                 : (follow ? getxattr(hp, d::kDecmpfsAttr, xb, sizeof xb)
-                                           : lgetxattr(hp, d::kDecmpfsAttr, xb, sizeof xb));
-            int xe = xl < 0 ? errno : 0;
-            static std::atomic<uint32_t> n_z{0};
-            if (n_z.fetch_add(1, std::memory_order_relaxed) < 8u) {
-              logf("ikernel: fpd 0x40084a47 sz0 ino=%llu raw=%#x gf=%#x xlen=%zd xerr=%d",
-                   static_cast<unsigned long long>(st.st_ino), raw_fl, gflags, xl, xe);
-            }
-          }
         }
       }
       memset(gp<uint8_t>(data), 0, len);
