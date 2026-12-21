@@ -2976,13 +2976,18 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
           AttrHold hold(st);
           uint32_t fl_before = 0;
           d::read_guest_flags(nullptr, fd, true, &fl_before, nullptr);
-          d::clear_dataless_on_truncate(nullptr, fd, true);
+          const bool keep_dataless =
+              before_sz == 0 && static_cast<off_t>(a[1]) == 0 &&
+              (fl_before & d::UF_COMPRESSED_) != 0u &&
+              std::string_view(g_exe_path).ends_with("/fileproviderd");
+          if (!keep_dataless) d::clear_dataless_on_truncate(nullptr, fd, true);
           if (fl_before & d::UF_COMPRESSED_) {
             const char* base = strrchr(g_exe_path, '/');
             base = base ? base + 1 : g_exe_path;
             static std::atomic<uint32_t> n_ft{0};
             if (n_ft.fetch_add(1, std::memory_order_relaxed) < 16u) {
-              logf("ikernel: ftruncate clear_dl exe=%s fd=%d ino=%llu before_sz=%lld len=%lld fl=%#x",
+              logf("ikernel: ftruncate %s exe=%s fd=%d ino=%llu before_sz=%lld len=%lld fl=%#x",
+                   keep_dataless ? "keep_dl" : "clear_dl",
                    base, fd, static_cast<unsigned long long>(st.st_ino),
                    static_cast<long long>(before_sz), static_cast<long long>(a[1]), fl_before);
             }
@@ -3503,10 +3508,24 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         base = base ? base + 1 : g_exe_path;
         static std::atomic<uint32_t> n_dl{0};
         if (n_dl.fetch_add(1, std::memory_order_relaxed) < 24u) {
-          logf("ikernel: %s decmpfs %s opts=%#llx len=%llu h=%#x,%#x usz=%llu valid=%d",
+          uint64_t ino = 0, old_usz = 0;
+          uint32_t cur_fl = 0;
+          ssize_t old_xl = -1;
+          if (n == B_fsetxattr) {
+            int f = static_cast<int>(a[0]);
+            struct stat ds{};
+            if (fstat(f, &ds) == 0) ino = static_cast<uint64_t>(ds.st_ino);
+            d::read_guest_flags(nullptr, f, true, &cur_fl, nullptr);
+            uint8_t ob[64];
+            old_xl = fs_fd_getxattr(f, d::kDecmpfsAttr, ob, sizeof ob);
+            if (old_xl >= static_cast<ssize_t>(d::kDecmpfsHdrSize)) memcpy(&old_usz, ob + 8, 8);
+          }
+          logf("ikernel: %s decmpfs %s opts=%#llx ino=%llu fl=%#x len=%llu h=%#x,%#x usz=%llu old_xl=%zd old_usz=%llu valid=%d",
                tag ? tag : base, bsd_name(n), static_cast<unsigned long long>(a[5]),
+               static_cast<unsigned long long>(ino), cur_fl,
                static_cast<unsigned long long>(a[3]), h0, h1,
-               static_cast<unsigned long long>(usz), valid_dl ? 1 : 0);
+               static_cast<unsigned long long>(usz), old_xl,
+               static_cast<unsigned long long>(old_usz), valid_dl ? 1 : 0);
         }
         if (!show_cmp && (!tag || !valid_dl)) { *out = Sys::fail(d::ENOTSUP_); return true; }
       }
