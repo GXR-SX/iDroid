@@ -2769,6 +2769,14 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       *out = rmd ? host(rmdir(hp)) : unlink_file(hp);
       // A directory is not unlinked: XNU says EPERM of it, where Linux says EISDIR.
       if (!rmd && out->err == d::EISDIR_) *out = Sys::fail(d::EPERM_);
+      if (!rmd && std::string_view(g_exe_path).ends_with("/fileproviderd") &&
+          strstr(hp, "/com~apple~CloudDocs/")) {
+        static std::atomic<uint32_t> n_fpd_ul{0};
+        if (n_fpd_ul.fetch_add(1, std::memory_order_relaxed) < 16u) {
+          logf("ikernel: fpd unlink err=%d flags=%#llx", out->err,
+               isat ? static_cast<unsigned long long>(a[2]) : 0ull);
+        }
+      }
       return true;
     }
     case B_rename: case B_renameat: case B_renameatx_np: {
@@ -2794,7 +2802,27 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       // RENAME_SWAP 0x2 / RENAME_EXCL 0x4 -> Linux RENAME_EXCHANGE / RENAME_NOREPLACE
       unsigned lf = (fl & 0x2 ? 2u : 0u) | (fl & 0x4 ? 1u : 0u);
       if (fl & ~(0x6u | 0x10u)) ILOG(kMissing, "renameatx_np flags %#x", fl);
+      struct stat pre_from{};
+      const bool have_from = std::string_view(g_exe_path).ends_with("/fileproviderd") &&
+                             (strstr(hp, "/com~apple~CloudDocs/") || strstr(hp2, "/com~apple~CloudDocs/")) &&
+                             lstat(hp, &pre_from) == 0;
       *out = rename_files(hp, hp2, lf);
+      if (have_from) {
+        static std::atomic<uint32_t> n_fpd_rn{0};
+        if (n_fpd_rn.fetch_add(1, std::memory_order_relaxed) < 16u) {
+          auto kind = [](const char* p) -> const char* {
+            if (strstr(p, "/wharf/")) return "wharf";
+            if (strstr(p, "/com~apple~CloudDocs/")) {
+              const char* b = strrchr(p, '/');
+              return (b && b[1] == '.') ? "clouddocs-dot" : "clouddocs";
+            }
+            return "other";
+          };
+          logf("ikernel: fpd rename fl=%#x err=%d ino=%llu sz=%lld %s->%s", fl, out->err,
+               static_cast<unsigned long long>(pre_from.st_ino),
+               static_cast<long long>(pre_from.st_size), kind(hp), kind(hp2));
+        }
+      }
       return true;
     }
     case B_symlink: case B_symlinkat: {
@@ -2964,12 +2992,10 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         *out = Sys::ok();
         return true;
       }
-      struct stat pre_st{};
-      bool has_pre_st = false;
       off_t before_sz = -1;
-      if (fstat(fd, &pre_st) == 0 && S_ISREG(pre_st.st_mode)) {
-        before_sz = pre_st.st_size;
-        has_pre_st = true;
+      {
+        struct stat pre_st{};
+        if (fstat(fd, &pre_st) == 0 && S_ISREG(pre_st.st_mode)) before_sz = pre_st.st_size;
       }
       *out = host(ftruncate(fd, static_cast<off_t>(a[1])));
       if (!out->err) {
@@ -2978,33 +3004,15 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
           AttrHold hold(st);
           uint32_t fl_before = 0;
           d::read_guest_flags(nullptr, fd, true, &fl_before, nullptr);
-          const bool keep_dataless =
-              before_sz == 0 && static_cast<off_t>(a[1]) == 0 &&
-              (fl_before & d::UF_COMPRESSED_) != 0u &&
-              std::string_view(g_exe_path).ends_with("/fileproviderd");
-          int ut = 0;
-          if (!keep_dataless) {
-            d::clear_dataless_on_truncate(nullptr, fd, true);
-          } else if (has_pre_st) {
-            // Preserve original atime/mtime on a 0->0 dataless ftruncate so it does not bump
-            // mtime or ATTR_CMN_GEN_COUNT in fileproviderd.
-            const timespec times[2] = {pre_st.st_atim, pre_st.st_mtim};
-            ut = futimens(fd, times);
-            if (ut != 0 && (errno == EBADF || errno == EINVAL)) {
-              char proc[32];
-              path::format_proc_self_fd(proc, sizeof proc, fd);
-              ut = utimensat(AT_FDCWD, proc, times, 0);
-            }
-          }
+          d::clear_dataless_on_truncate(nullptr, fd, true);
           if (fl_before & d::UF_COMPRESSED_) {
             const char* base = strrchr(g_exe_path, '/');
             base = base ? base + 1 : g_exe_path;
             static std::atomic<uint32_t> n_ft{0};
             if (n_ft.fetch_add(1, std::memory_order_relaxed) < 16u) {
-              logf("ikernel: ftruncate %s exe=%s fd=%d ino=%llu before_sz=%lld len=%lld fl=%#x ut=%d",
-                   keep_dataless ? "keep_dl" : "clear_dl",
+              logf("ikernel: ftruncate clear_dl exe=%s fd=%d ino=%llu before_sz=%lld len=%lld fl=%#x",
                    base, fd, static_cast<unsigned long long>(st.st_ino),
-                   static_cast<long long>(before_sz), static_cast<long long>(a[1]), fl_before, ut);
+                   static_cast<long long>(before_sz), static_cast<long long>(a[1]), fl_before);
             }
           }
         }
