@@ -2964,6 +2964,11 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         *out = Sys::ok();
         return true;
       }
+      off_t before_sz = -1;
+      {
+        struct stat pre_st{};
+        if (fstat(fd, &pre_st) == 0 && S_ISREG(pre_st.st_mode)) before_sz = pre_st.st_size;
+      }
       *out = host(ftruncate(fd, static_cast<off_t>(a[1])));
       if (!out->err) {
         struct stat st{};
@@ -2973,11 +2978,13 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
           d::read_guest_flags(nullptr, fd, true, &fl_before, nullptr);
           d::clear_dataless_on_truncate(nullptr, fd, true);
           if (fl_before & d::UF_COMPRESSED_) {
+            const char* base = strrchr(g_exe_path, '/');
+            base = base ? base + 1 : g_exe_path;
             static std::atomic<uint32_t> n_ft{0};
-            if (n_ft.fetch_add(1, std::memory_order_relaxed) < 8u) {
-              logf("ikernel: ftruncate clear_dl ino=%llu len=%lld fl=%#x",
-                   static_cast<unsigned long long>(st.st_ino),
-                   static_cast<long long>(a[1]), fl_before);
+            if (n_ft.fetch_add(1, std::memory_order_relaxed) < 16u) {
+              logf("ikernel: ftruncate clear_dl exe=%s fd=%d ino=%llu before_sz=%lld len=%lld fl=%#x",
+                   base, fd, static_cast<unsigned long long>(st.st_ino),
+                   static_cast<long long>(before_sz), static_cast<long long>(a[1]), fl_before);
             }
           }
         }
@@ -3475,7 +3482,8 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       // Darwin sys/xattr.h: CREATE and REPLACE are 2 and 4. Let the
       // host check existence in the same operation that writes the value.
       if ((a[5] & 6) == 6) { *out = Sys::fail(d::EINVAL_); return true; }
-      if (!(a[5] & 0x20) && !strcmp(nm, d::kDecmpfsAttr)) {
+      if (!strcmp(nm, d::kDecmpfsAttr)) {
+        const bool show_cmp = (a[5] & 0x20) != 0;
         uint32_t h0 = 0, h1 = 0;
         uint64_t usz = 0;
         bool valid_dl = false;
@@ -3491,16 +3499,16 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
                         : (exe.ends_with("/iCloudDriveFileProvider") ||
                            exe.ends_with("/com.apple.CloudDocs.iCloudDriveFileProvider")) ? "fp"
                         : nullptr;
-        if (tag) {
-          static std::atomic<uint32_t> n_dl{0};
-          if (n_dl.fetch_add(1, std::memory_order_relaxed) < 16u) {
-            logf("ikernel: %s decmpfs %s opts=%#llx len=%llu h=%#x,%#x usz=%llu valid=%d",
-                 tag, bsd_name(n), static_cast<unsigned long long>(a[5]),
-                 static_cast<unsigned long long>(a[3]), h0, h1,
-                 static_cast<unsigned long long>(usz), valid_dl ? 1 : 0);
-          }
+        const char* base = strrchr(g_exe_path, '/');
+        base = base ? base + 1 : g_exe_path;
+        static std::atomic<uint32_t> n_dl{0};
+        if (n_dl.fetch_add(1, std::memory_order_relaxed) < 24u) {
+          logf("ikernel: %s decmpfs %s opts=%#llx len=%llu h=%#x,%#x usz=%llu valid=%d",
+               tag ? tag : base, bsd_name(n), static_cast<unsigned long long>(a[5]),
+               static_cast<unsigned long long>(a[3]), h0, h1,
+               static_cast<unsigned long long>(usz), valid_dl ? 1 : 0);
         }
-        if (!tag || !valid_dl) { *out = Sys::fail(d::ENOTSUP_); return true; }
+        if (!show_cmp && (!tag || !valid_dl)) { *out = Sys::fail(d::ENOTSUP_); return true; }
       }
       const bool no_links = (a[5] & 0x40) != 0;
       const bool follow = !no_links && !(a[5] & 1);
