@@ -56,3 +56,6 @@ merged until those conflicts have been reviewed and tested on a build.
 - `v0.11.0.2` — documentation-only revision used to verify an in-place signed update
   and preservation of the downloaded guest firmware and data. The app code is the
   same as `v0.11.0.1`; only the version and release notes differ.
+- `v0.11.0.3` — integrates the author's updated `dgscyg/iDroid` port branch, including
+  the later App Store purchase/session, Anisette/iCloud identity, and graphics fixes,
+  while keeping this fork's stable signing key and in-app update channel.
