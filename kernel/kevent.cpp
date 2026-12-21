@@ -89,7 +89,7 @@ struct Knote {
   uint64_t interval; // timers, in absolute ticks (0: one-shot)
   bool in_epoll;
   int edge_fd = -1;
-  uint64_t edge_token;
+  uint64_t watch_key;  // edge token or Mach port identity, depending on filter
   uint32_t sock_state;  // EVFILT_SOCK: last observed connection and half-close flags
   bool wl_woken;     // workloop sync waiter: SYNC_WAKE arrived
   proc::ExitWatch* exit_watch;
@@ -113,7 +113,7 @@ struct Knote {
 struct Kq {
   bool used;
   bool workq;
-  int fd;  // one live descriptor for signal_kq; dup shares the same eventfd
+  int fd;  // one live descriptor for poll/select; dup shares the same eventfd
   std::atomic<uint32_t> seq;
   std::atomic<uint32_t> waiters;
   uint32_t active_refs;  // active fd_closed()/kevent() calls holding this kq index
@@ -404,6 +404,12 @@ void active_list_add(int i) {
     k.active_prev = id;
     k.active_next = id;
     g_kqs[k.kq].active_head = id;
+    // poll/select see the nonblocking eventfd. Keep it readable exactly while
+    // the active list is nonempty, including across partial kevent batches.
+    int fd = g_kqs[k.kq].fd;
+    if (fd >= 0) {
+      while (eventfd_write(fd, 1) < 0 && errno == EINTR) {}
+    }
   } else {
     uint16_t tail = g_knotes[head - 1].active_prev;
     k.active_prev = tail;
@@ -421,6 +427,13 @@ void active_list_remove(int i) {
   uint16_t prev = k.active_prev, next = k.active_next;
   if (next == id) {
     g_kqs[k.kq].active_head = 0;
+    // The last removal and first insertion are serialized by g_lock, so
+    // clearing readiness cannot eat a concurrent activation.
+    int fd = g_kqs[k.kq].fd;
+    if (fd >= 0) {
+      eventfd_t value;
+      while (eventfd_read(fd, &value) < 0 && errno == EINTR) {}
+    }
   } else {
     g_knotes[prev - 1].active_next = next;
     g_knotes[next - 1].active_prev = prev;
@@ -466,8 +479,6 @@ void signal_kq(int kq) {
   if (q.workq) return;  // activate() asks for the right kind of workqueue thread
   q.seq.fetch_add(1, std::memory_order_release);
   if (q.waiters.load(std::memory_order_relaxed) > 0) queue_wake(&q.seq, true);
-  uint64_t one = 1;
-  if (q.fd >= 0) { ssize_t r = write(q.fd, &one, 8); (void)r; }
 }
 
 uint32_t g_hook_gen = 0;
@@ -614,7 +625,7 @@ int arm_edge(int i, int fd, int op) {
   ev.data.u64 = (1ull << 63) | (++edge_generation << 16) | i;
   if (epoll_ctl(g_epoll, op, fd, &ev) < 0) return d::err(errno);
   k.edge_fd = fd;
-  k.edge_token = ev.data.u64;
+  k.watch_key = ev.data.u64;
   return 0;
 }
 
@@ -626,7 +637,7 @@ int register_edge(int i, int fd) {
   // the caller. Defer EPOLL_CTL_ADD itself until connect or listen.
   if (waiting_socket(static_cast<int>(k.kev.ident))) {
     k.edge_fd = fd;
-    k.edge_token = 0;
+    k.watch_key = 0;
     return 0;
   }
   return arm_edge(i, fd, EPOLL_CTL_ADD);
@@ -656,7 +667,7 @@ void unwatch_edge(Knote& k) {
   close(fd);
   untrack_edge_fd_locked(fd);
   k.edge_fd = -1;
-  k.edge_token = 0;
+  k.watch_key = 0;
 }
 
 // Ordinary registration data is a nonnegative fd. Edge registrations set bit 63.
@@ -681,7 +692,7 @@ void* epoll_main(void*) {
       if (evs[i].data.u64 >> 63) {
         int j = fd & 0xffff;
         Knote& k = g_knotes[j];
-        if (k.edge_token != evs[i].data.u64) continue;
+        if (k.edge_fd < 0 || k.watch_key != evs[i].data.u64) continue;
         if (events & (EPOLLHUP | EPOLLRDHUP)) k.kev.flags |= EV_EOF;
         activate(j);
         continue;
@@ -1182,6 +1193,17 @@ void record(char what, int kq, const Kev& k, int err = 0) {
   g_recs[i] = {what, kq, k.ident, k.filter, k.flags, k.fflags, k.udata, err};
 }
 
+// Called with g_lock held and a waiter counted. Revalidate the slot on return.
+void wait_busy_change() {
+  uint32_t seq = g_busy_seq.load(std::memory_order_acquire);
+  temp_unlock();
+  {
+    threads::BlockingGuard bg;
+    futex_call(&g_busy_seq, FUTEX_WAIT_PRIVATE, static_cast<int>(seq));
+  }
+  g_lock.lock();
+}
+
 // Applies one change; returns 0 or a Darwin errno.
 int apply(int kq, const Kev& c) {
   ILOG(kTrap, "  kev change kq %d ident %#llx filter %d flags %#x fflags %#x qos %#x data %lld ext %#llx/%#llx",
@@ -1204,13 +1226,7 @@ int apply(int kq, const Kev& c) {
       const uint64_t cookie = g_knotes[i].hook_cookie;
       ++g_busy_waiters;
       while (i >= 0 && g_knotes[i].busy) {
-        uint32_t seq = g_busy_seq.load(std::memory_order_acquire);
-        temp_unlock();
-        {
-          threads::BlockingGuard bg;
-          futex_call(&g_busy_seq, FUTEX_WAIT_PRIVATE, static_cast<int>(seq));
-        }
-        g_lock.lock();
+        wait_busy_change();
         if (c.filter == EVFILT_MACHPORT) {
           // A new watch for this port may now be first, or reuse the one-shot slot.
           const Knote& k = g_knotes[i];
@@ -1233,6 +1249,38 @@ int apply(int kq, const Kev& c) {
     }
     drop(i);
     return 0;
+  }
+  // EV_ENABLE keeps the original receiver. An explicit add may instead name
+  // a replacement. Never retarget a queued activation: retire the old knote
+  // and let the normal add install a fresh cookie and sample any queued message.
+  while (i >= 0 && c.filter == EVFILT_MACHPORT && (c.flags & EV_ADD)) {
+    // Deleting the last knote during any unlock below can leave a workloop
+    // unheld and empty. Keep this index reserved through the repeated find.
+    struct Pin {
+      Kq& q;
+      explicit Pin(Kq& queue) : q(queue) { ++q.active_refs; }
+      ~Pin() { --q.active_refs; }
+    } pin(g_kqs[kq]);
+    const uint64_t cookie = g_knotes[i].hook_cookie;
+    temp_unlock();
+    const uint64_t current = ipc::ready_hook_key(static_cast<uint32_t>(c.ident));
+    g_lock.lock();
+    if (g_kqs[kq].fd == -2) return d::EBADF_;
+    const Knote& old = g_knotes[i];
+    if (old.used && !old.dying && old.hook_cookie == cookie &&
+        (!udata_specific || old.kev.udata == c.udata)) {
+      if (!current || current == old.watch_key) break;
+      if (old.busy) {
+        ++g_busy_waiters;
+        wait_busy_change();
+        --g_busy_waiters;
+      } else {
+        drop(i);
+      }
+      if (g_kqs[kq].fd == -2) return d::EBADF_;
+    }
+    // Both drop and the identity check can let a competing add win.
+    i = find(kq, c.ident, c.filter, c.udata, udata_specific);
   }
   if (c.filter == EVFILT_TIMER && (c.flags & EV_ADD)) {
     // Darwin sys/event.h: seconds, microseconds, nanoseconds and Mach
@@ -1257,8 +1305,16 @@ int apply(int kq, const Kev& c) {
         uint32_t port = static_cast<uint32_t>(c.ident);
         temp_unlock();
         ipc::set_ready_batch_hook(ports_ready);
-        ipc::set_ready_hook(port, port_ready, cookie);
+        uint64_t key = ipc::set_ready_hook(port, port_ready, cookie);
         g_lock.lock();
+        // The unlocked installation must not bind a slot reused in the meantime.
+        if (!k.used || k.hook_cookie != cookie) {
+          temp_unlock();
+          ipc::clear_ready_hook(port, cookie);
+          g_lock.lock();
+          return d::EBADF_;
+        }
+        k.watch_key = key;
         g_knotes[i].busy = false;
         if (g_busy_waiters > 0) {
           g_busy_seq.fetch_add(1, std::memory_order_release);
@@ -1267,6 +1323,12 @@ int apply(int kq, const Kev& c) {
         if (g_knotes[i].used && (g_knotes[i].dying || g_kqs[kq].fd == -2)) {
           drop(i);
           return g_kqs[kq].fd == -2 ? d::EBADF_ : 0;
+        }
+        if (!key) {
+          // The name may have lost its receive right while g_lock was released.
+          // No hook was installed. Leave no registration for EV_ENABLE to find.
+          detach_knote(i);
+          return d::ENOENT_;
         }
         if (g_knotes[i].used && g_knotes[i].enabled && g_knotes[i].active) activate(i);
         break;
@@ -1340,25 +1402,15 @@ int apply(int kq, const Kev& c) {
   // after EV_CLEAR consumed the last edge. Re-poll only this filter's
   // duplicate and retire any event already in flight under the old token.
   bool recheck = (c.flags & EV_ENABLE) || (k.enabled && (c.flags & EV_ADD));
-  if (recheck && !(c.flags & EV_DISABLE) && k.edge_token && !k.active &&
-      (!(c.flags & EV_ADD) || persistent_edge(c.flags))) {
+  if (recheck && !(c.flags & EV_DISABLE) && k.edge_fd >= 0 && k.watch_key && !k.active) {
     if (int err = arm_edge(i, k.edge_fd, EPOLL_CTL_MOD)) return err;
   }
   if (c.flags & EV_ADD) {
-    if ((c.filter == EVFILT_READ || c.filter == EVFILT_WRITE) &&
-        persistent_edge(c.flags) != persistent_edge(k.kev.flags)) {
-      if (persistent_edge(c.flags)) {
-        if (int err = watch_edge(i)) return err;
-        k.in_epoll = false;
-        update_epoll(static_cast<int>(c.ident));
-      } else {
-        unwatch_edge(k);
-        epoll_arm(i);
-      }
-    }
     k.kev.udata = c.udata;
-    // Re-adding EVFILT_USER with NOTE_TRIGGER keeps the original EV_CLEAR on XNU.
+    // XNU keeps the original delivery mode on a descriptor re-add (kqrearm).
+    // Keep its epoll registration too, including an EV_CLEAR private duplicate.
     uint16_t keep = c.filter == EVFILT_USER ? EV_CLEAR : 0;
+    if (c.filter == EVFILT_READ || c.filter == EVFILT_WRITE) keep = EV_CLEAR | EV_ONESHOT | EV_DISPATCH;
     k.kev.flags = static_cast<uint16_t>((k.kev.flags & (EV_EOF | keep)) | (c.flags & ~keep));
     if (c.filter == EVFILT_SOCK && k.kev.fflags != c.fflags) {
       // Re-enabling the same watch does not replay a FIN. Subscribing anew to
@@ -1417,8 +1469,9 @@ int apply(int kq, const Kev& c) {
       uint32_t sz;
       uint64_t cookie = k.hook_cookie;
       uint32_t port = static_cast<uint32_t>(k.kev.ident);
+      const uint64_t key = k.watch_key;
       temp_unlock();
-      bool ready = ipc::peek(port, &sz);
+      bool ready = key && ipc::peek(port, &sz, nullptr, key);
       g_lock.lock();
       if (!g_knotes[i].used || g_knotes[i].dying || g_knotes[i].hook_cookie != cookie ||
           g_kqs[kq].fd == -2)
@@ -1517,6 +1570,11 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
     }
     case EVFILT_MACHPORT: {
       uint32_t name = static_cast<uint32_t>(k.kev.ident);
+      const uint64_t key = k.watch_key;
+      if (!key) {
+        k.active = false;
+        return false;
+      }
       uint32_t size = 0, member = name;
       // g_lock is dropped to look at the port. A message that arrives meanwhile activates
       // the knote (port_ready / ports_ready), and what is found here must not undo that:
@@ -1533,7 +1591,7 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
         temp_unlock();
         uint32_t got = 0;
         bool more = false;
-        uint64_t r = ipc::receive_into(name, opts, buf, cap, &got, &member, &more);
+        uint64_t r = ipc::receive_into(name, opts, buf, cap, &got, &member, &more, key);
         if (r == 0x10004003 || r == 0x10004002 || r == 0x10004009) {
           g_lock.lock();
           k.active = (r == 0x10004003) && (k.activations != seen);
@@ -1557,7 +1615,7 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
         k.active = more || k.activations != seen;
       } else {
         temp_unlock();
-        bool ready = ipc::peek(name, &size, &member);
+        bool ready = ipc::peek(name, &size, &member, key);
         if (!ready) {
           g_lock.lock();
           k.active = k.activations != seen;
@@ -1649,8 +1707,11 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
     if (k.used && !k.dying && k.enabled && k.active) {
       // Round-robin: requeue a still-active knote at the tail so level-triggered
       // or multi-message knotes do not starve other pending events.
-      active_list_remove(i);
-      active_list_add(i);
+      // A singleton is already last. Keep its readiness asserted.
+      if (k.active_next != i + 1) {
+        active_list_remove(i);
+        active_list_add(i);
+      }
     } else {
       active_list_remove(i);
     }
@@ -1871,7 +1932,7 @@ int reclaim_workloops() {
   for (int i = 0; i < g_kq_end; ++i) {
     Kq& q = g_kqs[i];
     if (!q.used || q.workq || q.fd != -1 || i == g_workq_kq) continue;  // not a workloop
-    if (q.held || q.servicing || q.requested || q.owner || q.knote_head) continue;
+    if (q.held || q.servicing || q.requested || q.owner || q.knote_head || q.active_refs) continue;
     q.used = false;
     q.wl_id = 0;
     ++freed;
@@ -2039,7 +2100,7 @@ int apply_workloop(int kq, const Kev& c) {
     auto mine = [&] { return g_knotes[i].used && g_knotes[i].wait_token == token; };
     if (mine() && !g_knotes[i].wl_woken) {
       ++g_wl_waiters[i];
-      while (mine() && !g_knotes[i].wl_woken) {
+      while (mine() && !g_knotes[i].wl_woken && !thread_ending()) {
         uint32_t seq = g_wl_seq[i].load(std::memory_order_acquire);
         temp_unlock();
         {
@@ -2049,6 +2110,12 @@ int apply_workloop(int kq, const Kev& c) {
         g_lock.lock();
       }
       --g_wl_waiters[i];
+      if (thread_ending()) {
+        // There may be no owner left to wake us during exec. A waker
+        // could already have deleted and recycled the slot.
+        if (mine()) detach_knote(i);
+        return d::EINTR_;
+      }
     }
     if (mine()) g_knotes[i].wl_woken = false;
     return 0;
@@ -2237,7 +2304,7 @@ void fd_replaced(int fd) {
   for (int i = 0; i < g_knote_end; ++i) {
     auto& k = g_knotes[i];
     if (!k.used || k.edge_fd != fd) continue;
-    k.edge_token = 0;
+    k.watch_key = 0;
     if (int err = register_edge(i, fd))
       ILOG(kMissing, "kevent: restoring edge fd %d failed: errno %d", fd, err);
     break;

@@ -64,7 +64,8 @@ public class BootStatsTest {
         if (!filtered.equals(java.util.Arrays.asList("--guest-env", "VALUE=--tweaks",
                 "--gpu", "@host", "/bin/example", "--sileo")))
             throw new AssertionError("phone-only flags must not leak to iPad or consume option values");
-        for (String flag : new String[]{"--avc-decoder", "--hevc-decoder", "--vp9-decoder", "--av1-decoder", "--pacga-trap"}) {
+        for (String flag : new String[]{"--avc-decoder", "--hevc-decoder", "--vp9-decoder", "--av1-decoder",
+                "--pacga-trap", "--home-cores"}) {
             filtered = BootStats.withoutPhonePackageFlags(java.util.Arrays.asList(
                     flag, "--sileo", "--tweaks", "--gpu", "@host"));
             if (!filtered.equals(java.util.Arrays.asList(flag, "--gpu", "@host")))
@@ -76,8 +77,10 @@ public class BootStatsTest {
             throw new AssertionError("GPU after package flag");
         if (!BootStats.requestsGpu(java.util.Arrays.asList("ikernel", "--sileo", "--tweaks", "--gpu", "@host")))
             throw new AssertionError("GPU after tweak flag");
-        for (String flag : new String[]{"--no-qos-nice", "--pacga-trap", "--avc-decoder", "--hevc-decoder",
-                "--vp9-decoder", "--av1-decoder"}) {
+        if (!BootStats.requestsGpu(java.util.Arrays.asList("ikernel", "--dynamic-island", "always", "--gpu", "@host")))
+            throw new AssertionError("GPU after the Dynamic Island's mode");
+        for (String flag : new String[]{"--no-qos-nice", "--pacga-trap", "--home-cores", "--adaptive-phase", "--no-frame-pace",
+                "--direct-lookup", "--avc-decoder", "--hevc-decoder", "--vp9-decoder", "--av1-decoder"}) {
             if (BootStats.optionWidth(flag) != 1) throw new AssertionError("expected width 1 for " + flag);
             if (!BootStats.requestsGpu(java.util.Arrays.asList("ikernel", flag, "--gpu", "@host")))
                 throw new AssertionError("GPU host after " + flag);
@@ -144,6 +147,8 @@ public class BootStatsTest {
         checkPanelSpec(base, java.util.Arrays.asList(
                 "--sileo", "--panel", "1920x1080@160"), "1920x1080@160");
         checkPanelSpec(base, java.util.Arrays.asList(
+                "--home-cores", "--panel", "1920x1080@160"), "1920x1080@160");
+        checkPanelSpec(base, java.util.Arrays.asList(
                 "--only", "--panel", "1920x1080@160"), base);
         checkPanelSpec(base, java.util.Arrays.asList(
                 "/bin/example", "--panel", "1920x1080@160"), base);
@@ -176,6 +181,25 @@ public class BootStatsTest {
             checkPanelSpec(base, java.util.Arrays.asList(
                     flag, "0", "1", "2", "3", "uuid", "name", "--panel", "1920x1080@160"), "1920x1080@160");
         }
+        if (!"off".equals(BootStats.resolveDynamicIslandMode(null, java.util.Collections.<String>emptyList()))
+                || !"off".equals(BootStats.resolveDynamicIslandMode("bogus", java.util.Collections.<String>emptyList()))
+                || !"always".equals(BootStats.resolveDynamicIslandMode("always", java.util.Collections.<String>emptyList()))
+                || !"always".equals(BootStats.resolveDynamicIslandMode("off", java.util.Arrays.asList("--dynamic-island", "always")))
+                || !"activities".equals(BootStats.resolveDynamicIslandMode("always",
+                        java.util.Arrays.asList("--dynamic-island", "always", "--dynamic-island", "activities")))
+                || !"always".equals(BootStats.resolveDynamicIslandMode("always",
+                        java.util.Arrays.asList("--only", "--dynamic-island", "activities")))
+                || !"always".equals(BootStats.resolveDynamicIslandMode("always",
+                        java.util.Arrays.asList("/bin/example", "--dynamic-island", "activities")))
+                || !"always".equals(BootStats.resolveDynamicIslandMode("off",
+                        java.util.Arrays.asList("--keyboard", "0", "1", "2", "3", "uuid", "name", "--dynamic-island", "always")))
+                || !"always".equals(BootStats.resolveDynamicIslandMode("off",
+                        java.util.Arrays.asList("--no-frame-pace", "--dynamic-island", "always")))
+                || !"activities".equals(BootStats.resolveDynamicIslandMode("always",
+                        java.util.Arrays.asList("--adaptive-phase", "--dynamic-island", "activities")))
+                || BootStats.dynamicIslandOverride(java.util.Arrays.asList("--only", "--dynamic-island")) != null
+                || !"always".equals(BootStats.dynamicIslandOverride(java.util.Arrays.asList("--dynamic-island", "always"))))
+            throw new AssertionError("dynamic island mode resolution");
         System.out.println("BootStats OK");
     }
 }

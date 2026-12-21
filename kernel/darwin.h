@@ -60,6 +60,23 @@ inline constexpr int AT_REMOVEDIR_DATALESS_ = 0x100;
 // a small mbuf pool lowers it (a 6 MiB Mac in CI); the socket options and the sysctl agree.
 inline constexpr int kSbMax = 8 * 1024 * 1024;
 
+// A kauth_filesec (sys/kauth.h), what the *_extended calls and setattrlist's
+// ATTR_CMN_EXTENDED_SECURITY carry: a magic, the owner's and the group's 16-byte ids, then an
+// ACL: an entry count, flags and the entries of 24 bytes. A count of kFilesecNoAcl is no ACL,
+// and no entries. XNU refuses (EINVAL) another magic, or more than kAclMaxEntries entries.
+inline constexpr uint32_t kFilesecMagic = 0x012cc16du;
+inline constexpr size_t kFilesecHeader = 44;
+inline constexpr uint32_t kFilesecNoAcl = 0xffffffffu;
+inline constexpr uint32_t kAclMaxEntries = 128;
+inline constexpr size_t kAclEntrySize = 24;
+// The whole size of the filesec whose header (kFilesecHeader bytes) these are, or 0 if XNU
+// refuses it.
+inline size_t filesec_size(uint32_t magic, uint32_t count) {
+  if (magic != kFilesecMagic) return 0;
+  if (count == kFilesecNoAcl) return kFilesecHeader;
+  return count > kAclMaxEntries ? 0 : kFilesecHeader + count * kAclEntrySize;
+}
+
 // struct stat64 (Darwin, 144 bytes).
 struct timespec_ { int64_t sec; int64_t nsec; };
 struct stat64_ {
@@ -168,6 +185,16 @@ extern bool g_macos_ssv;
 bool is_macos_sealed_guest_path(const char* guest_path);
 bool is_macos_sealed_host_path(const char* host_path);
 bool is_macos_sealed_fd(int fd);
+// A Mac's sealed System volume has whole-second times (its files carry the build's, with no
+// nanoseconds); the host's copies carry the time of their unpacking, nanoseconds and all.
+// secinitd keeps an app's compiled sandbox profile with the modification times of the
+// profiles it was compiled from, and compiles it again when one differs: with the host's
+// nanoseconds it did at every launch. whole_second_times drops them from a stat;
+// sealed_volume_times does that for a file of the sealed volume and leaves any other alone.
+// Applied wherever a time of such a file reaches the guest (stat, fstat, getattrlist,
+// proc_info, clonefile's copy).
+void whole_second_times(struct ::stat& st);
+void sealed_volume_times(const char* host_path, struct ::stat& st);
 // True when a write to the file must fail with EROFS: one on the sealed System volume, or on
 // an attached disk image's volume (read-only: kernel/diskimage.h).
 bool is_read_only_host_path(const char* host_path);

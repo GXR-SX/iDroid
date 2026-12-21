@@ -143,6 +143,7 @@ enum : uint32_t {
   MACH_RCV_TOO_LARGE = 0x10004004,
   MACH_RCV_INTERRUPTED = 0x10004005,
   MACH_RCV_PORT_CHANGED = 0x10004006,
+  MACH_RCV_INVALID_DATA = 0x10004008,
   MACH_RCV_PORT_DIED = 0x10004009,
 };
 
@@ -211,6 +212,11 @@ int port_request_notification(uint32_t name, int32_t msgid, uint32_t sync, uint3
 int port_get_attributes(uint32_t name, int32_t flavor, uint64_t info, uint64_t count_ptr);
 int port_set_attributes(uint32_t name, int32_t flavor, const int32_t* info, uint32_t count);
 int port_get_context(uint32_t name, uint64_t* context);
+// mach_port_peek: the queued message at *seqno (0: the head) of `name`'s receive right in
+// task's space, if task is still expected_pid's (-1: any). 0, or KERN_FAILURE when there is
+// none there, or the error XNU returns.
+int port_peek(int task, int32_t expected_pid, uint32_t name, uint32_t trailer_type, uint32_t* seqno,
+              uint32_t* size, int32_t* id, uint8_t trailer[68], uint32_t* trailer_bytes);
 int port_set_context(uint32_t name, uint64_t context);
 bool port_is_receive(uint32_t name);
 // Threads blocked receiving on the port or port set `name` is in task's space (-1: neither
@@ -228,6 +234,7 @@ struct MsgArgs {
   uint32_t rcv_size;
   uint32_t rcv_name;
   uint64_t timeout_ms;
+  uint64_t aux;       // vector receive's auxiliary buffer (empty aux header), 0 if none
 };
 uint64_t mach_msg(trap::Ctx& c, const MsgArgs& m);
 
@@ -247,16 +254,20 @@ bool io_interest_alive(uint64_t key);
 bool io_interest_notify(uint64_t key, uint32_t msg_id, const void* body, uint32_t size);
 
 // Receive readiness for kevent: does the port or port set have a message, and its size.
-bool peek(uint32_t name, uint32_t* size, uint32_t* member_name = nullptr);
+// A nonzero key binds a knote to the original port generation, checked under the IPC lock.
+bool peek(uint32_t name, uint32_t* size, uint32_t* member_name = nullptr, uint64_t key = 0);
 // Receives into buf (kevent's MACH_RCV_MSG); returns a mach_msg return code.
 uint64_t receive_into(uint32_t name, uint64_t options, uint64_t buf, uint32_t size,
                       uint32_t* out_size, uint32_t* out_member = nullptr,
-                      bool* out_more = nullptr);
+                      bool* out_more = nullptr, uint64_t key = 0);
 
 // kevent hooks: a knote is told when its port or set gets a message.
 using ReadyHook = void (*)(uint64_t cookie);
 using ReadyBatchHook = void (*)(const uint64_t* cookies, int n);
-void set_ready_hook(uint32_t name, ReadyHook hook, uint64_t cookie);
+// Current receive or port-set identity, or zero. Never changes or posts a hook.
+uint64_t ready_hook_key(uint32_t name);
+// Returns the watched port identity, including its generation (0 if the name is invalid).
+uint64_t set_ready_hook(uint32_t name, ReadyHook hook, uint64_t cookie);
 void set_ready_batch_hook(ReadyBatchHook hook);
 void clear_ready_hook(uint32_t name, uint64_t cookie);
 
