@@ -2892,6 +2892,19 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         if (held < 0) { *out = Sys::fail(d::err(errno)); return true; }
       }
       *out = change_flags(held, a[1], false);
+      if (std::string_view(g_exe_path).ends_with("/fileproviderd") ||
+          std::string_view(g_exe_path).ends_with("/bird")) {
+        struct stat cst{};
+        if (fstat(held, &cst) == 0 && (a[1] & d::UF_COMPRESSED_) == 0) {
+          static std::atomic<uint32_t> n_cf{0};
+          if (n_cf.fetch_add(1, std::memory_order_relaxed) < 8u) {
+            logf("ikernel: %s %s ino=%llu req_fl=%#llx err=%d",
+                 std::string_view(g_exe_path).ends_with("/fileproviderd") ? "fpd" : "bird",
+                 bsd_name(n), static_cast<unsigned long long>(cst.st_ino),
+                 static_cast<unsigned long long>(a[1]), out->err);
+          }
+        }
+      }
       close(held);
       return true;
     }
@@ -2955,7 +2968,17 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         struct stat st{};
         if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
           AttrHold hold(st);
+          uint32_t fl_before = 0;
+          d::read_guest_flags(nullptr, fd, true, &fl_before, nullptr);
           d::clear_dataless_on_truncate(nullptr, fd, true);
+          if (fl_before & d::UF_COMPRESSED_) {
+            static std::atomic<uint32_t> n_ft{0};
+            if (n_ft.fetch_add(1, std::memory_order_relaxed) < 8u) {
+              logf("ikernel: ftruncate clear_dl ino=%llu len=%lld fl=%#x",
+                   static_cast<unsigned long long>(st.st_ino),
+                   static_cast<long long>(a[1]), fl_before);
+            }
+          }
         }
       }
       return true;
@@ -3453,11 +3476,13 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       if ((a[5] & 6) == 6) { *out = Sys::fail(d::EINVAL_); return true; }
       if (!(a[5] & 0x20) && !strcmp(nm, d::kDecmpfsAttr)) {
         uint32_t h0 = 0, h1 = 0;
+        uint64_t usz = 0;
         bool valid_dl = false;
         if (a[2] && a[3] >= d::kDecmpfsHdrSize && a[3] <= d::kDecmpfsMaxSize &&
             vm::range_in_guest(a[2], a[3])) {
           memcpy(&h0, gp<uint8_t>(a[2]), 4);
           memcpy(&h1, gp<uint8_t>(a[2]) + 4, 4);
+          memcpy(&usz, gp<uint8_t>(a[2]) + 8, 8);
           valid_dl = d::validate_dataless_cmpfs_hdr(gp<uint8_t>(a[2]), a[3]) == 0;
         }
         std::string_view exe(g_exe_path);
@@ -3468,9 +3493,10 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         if (tag) {
           static std::atomic<uint32_t> n_dl{0};
           if (n_dl.fetch_add(1, std::memory_order_relaxed) < 16u) {
-            logf("ikernel: %s decmpfs %s opts=%#llx len=%llu h=%#x,%#x valid=%d",
+            logf("ikernel: %s decmpfs %s opts=%#llx len=%llu h=%#x,%#x usz=%llu valid=%d",
                  tag, bsd_name(n), static_cast<unsigned long long>(a[5]),
-                 static_cast<unsigned long long>(a[3]), h0, h1, valid_dl ? 1 : 0);
+                 static_cast<unsigned long long>(a[3]), h0, h1,
+                 static_cast<unsigned long long>(usz), valid_dl ? 1 : 0);
           }
         }
         if (!tag || !valid_dl) { *out = Sys::fail(d::ENOTSUP_); return true; }
@@ -3539,6 +3565,13 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       }
       if (r < 0 && (errno == ENODATA || errno == ENOTSUP || errno == EOPNOTSUPP)) { *out = Sys::fail(d::ENOATTR_); return true; }
       *out = host(r);
+      if (!strcmp(nm, d::kDecmpfsAttr)) {
+        static std::atomic<uint32_t> n_rm{0};
+        if (n_rm.fetch_add(1, std::memory_order_relaxed) < 8u) {
+          logf("ikernel: decmpfs %s opts=%#llx err=%d",
+               bsd_name(n), static_cast<unsigned long long>(a[2]), out->err);
+        }
+      }
       return true;
     }
     case B_listxattr: case B_flistxattr: {
@@ -4185,6 +4218,7 @@ Sys fsctl_call(int n, const uint64_t* a) {
           std::string_view(gpth_resolved).starts_with("/private/var/")) {
         uint32_t gflags = 0;
         d::read_guest_flags(fd >= 0 ? nullptr : hp, fd, follow, &gflags, nullptr);
+        const uint32_t raw_fl = gflags;
         d::apply_dataless_stat(fd >= 0 ? nullptr : hp, fd, follow, true, &gflags);
         if (!(gflags & d::SF_DATALESS_) && find_sync_root_inode(gpth_resolved, false) != 0) {
           // TEMPORARY diagnostic test matching EF_IS_PURGEABLE above:
@@ -4192,6 +4226,18 @@ Sys fsctl_call(int n, const uint64_t* a) {
           // Use observed iOS 26 regular-file base bits with 0x100 | 0x800 -> 0x10905
           // until real per-inode purgeable flag persistence replaces both branches.
           pf = 0x10905ull;
+          if (st.st_size == 0) {
+            uint8_t xb[64];
+            ssize_t xl = fd >= 0 ? fs_fd_getxattr(fd, d::kDecmpfsAttr, xb, sizeof xb)
+                                 : (follow ? getxattr(hp, d::kDecmpfsAttr, xb, sizeof xb)
+                                           : lgetxattr(hp, d::kDecmpfsAttr, xb, sizeof xb));
+            int xe = xl < 0 ? errno : 0;
+            static std::atomic<uint32_t> n_z{0};
+            if (n_z.fetch_add(1, std::memory_order_relaxed) < 8u) {
+              logf("ikernel: fpd 0x40084a47 sz0 ino=%llu raw=%#x gf=%#x xlen=%zd xerr=%d",
+                   static_cast<unsigned long long>(st.st_ino), raw_fl, gflags, xl, xe);
+            }
+          }
         }
       }
       memset(gp<uint8_t>(data), 0, len);
