@@ -43,3 +43,16 @@ without pushing a partial tree. Resolve the conflict locally with normal Git too
 push the merge, then run the sync workflow again or create the next tag by hand.
 Keep the updater repository identity, signing workflow and any changes to files also
 modified by upstream in separate, reviewed commits to make those conflicts rare.
+
+The first sync attempt after the initial `v0.11.0.1` release found conflicts in the
+GPU series, kernel filesystem/Darwin/IPC/process files and fwprep launchd tests.
+That merge was kept on a separate experimental branch and not published: the
+workflow's fail-closed behaviour is intentional, and upstream is not considered
+merged until those conflicts have been reviewed and tested on a build.
+
+## Release history
+
+- `v0.11.0.1` — first signed patched port; installed fresh over the upstream key.
+- `v0.11.0.2` — documentation-only revision used to verify an in-place signed update
+  and preservation of the downloaded guest firmware and data. The app code is the
+  same as `v0.11.0.1`; only the version and release notes differ.
